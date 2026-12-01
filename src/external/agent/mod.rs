@@ -215,9 +215,8 @@ pub struct LaunchOutcome {
 }
 
 /// Launch an agent session for an issue.
-/// Creates a tmux session with two windows:
-///   1. The agent launched at the project root with issue context
-///   2. A bare terminal
+/// Creates a tmux session with one window: the agent, launched at the project
+/// root with issue context.
 ///
 /// The pane only gets a short `bork issue launch <id>` line; that command
 /// (`exec_launch`) runs setup, builds the agent command and execs it. The
@@ -260,7 +259,7 @@ pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome
             (BORK_ISSUE_ID_VAR, &issue.id),
         ],
     )?;
-    let started = start_in_session(&session_name, cwd, &launch_cmd, &handoff);
+    let started = start_in_session(&session_name, &launch_cmd, &handoff);
     let (session_id, setup_ran, replaced_lost_session) = match started {
         Ok(started) => started,
         Err(err) => {
@@ -294,19 +293,15 @@ pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome
 /// How much of a failed launch's pane goes into `.bork/errors.log`.
 const FAILED_PANE_LINES: usize = 200;
 
-/// Type the launch command into the new session, add the terminal window and
-/// wait for the command's report. Returns `(session_id, setup_ran,
-/// replaced_lost_session)` once the agent is about to start.
+/// Type the launch command into the new session and wait for the command's
+/// report. Returns `(session_id, setup_ran, replaced_lost_session)` once the
+/// agent is about to start.
 fn start_in_session(
     session_name: &str,
-    cwd: &Path,
     launch_cmd: &str,
     handoff: &handoff::Handoff,
 ) -> Result<(Option<String>, bool, bool), AppError> {
     tmux::send_keys(session_name, launch_cmd)?;
-
-    // Second window: bare terminal for ad-hoc commands
-    tmux::create_window(session_name, "terminal", cwd)?;
 
     match handoff.wait(|| tmux::is_pane_alive(session_name))? {
         handoff::Report::Started {
