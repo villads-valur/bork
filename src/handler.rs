@@ -1015,7 +1015,10 @@ fn handle_normal(
             let Some(issue) = project.selected_issue(&q) else {
                 return PostAction::None;
             };
-            if project.detail_members(issue).len() > 1 {
+            let stack_usable = issue.github_stack.is_some()
+                && !project.live.gh_missing
+                && !project.live.stacks_unsupported;
+            if stack_usable || project.detail_members(issue).len() > 1 {
                 let issue_id = issue.id.clone();
                 open_stack_details(app, ctx, issue_id);
                 return PostAction::None;
@@ -5935,6 +5938,19 @@ mod tests {
         let details = app.stack_details.as_ref().unwrap();
         assert_eq!(details.issue_id, "bork-1");
         assert_eq!(details.selected, 0);
+    }
+
+    #[test]
+    fn open_pr_on_a_stack_that_is_still_loading_opens_the_picker() {
+        let mut app = stack_test_app(0);
+        app.project_mut().live.github_stacks.clear();
+        app.project_mut().live.stacks_available = false;
+        app.project_mut().issues.push(Issue {
+            github_stack: Some(42),
+            ..test_issue("bork-1", Column::Todo)
+        });
+        act(&mut app, Action::OpenPR);
+        assert_eq!(app.input_mode, InputMode::StackDetails);
     }
 
     #[test]

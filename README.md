@@ -281,7 +281,7 @@ bork update --check   # force a fresh check without pulling
 | `P` | Force-sync PR statuses from GitHub |
 | `Shift+B` | Back up now (see [Backups](#backups)) |
 | `o` | Open the issue's PR in browser; with several PRs or a stack, open the PR picker to choose one |
-| `O` | Open all of the issue's open PRs in browser (or all marked issues' PRs) |
+| `O` | Open all PRs attached to the issue in browser, or a stack's open PRs (with marks: all marked issues' PRs) |
 | `t` | Open project-root terminal in tmux |
 | `/` | Search / filter board |
 | `?` | Show keybinding help overlay |
