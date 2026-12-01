@@ -415,6 +415,19 @@ pub struct LinkedLinear {
     pub imported: bool,
 }
 
+impl LinkedLinear {
+    /// A link known only by its identifier, for when Linear can't be asked
+    /// for the rest. `Project::linear_url` works out a URL for these.
+    pub fn bare(identifier: &str) -> Self {
+        Self {
+            id: String::new(),
+            identifier: identifier.to_uppercase(),
+            url: String::new(),
+            imported: false,
+        }
+    }
+}
+
 /// A Linear project tied to an orchestrator issue. Projects have no
 /// `VIL-123`-style identifier; `slug` is the `slugId` from the project URL.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -4,7 +4,7 @@ use std::process::{Command, Stdio};
 use serde::Deserialize;
 
 use crate::error::AppError;
-use crate::types::LinkedLinearProject;
+use crate::types::{LinkedLinear, LinkedLinearProject};
 
 const API_ENDPOINT: &str = "https://api.linear.app/graphql";
 const API_KEY_ENV: &str = "LINEAR_API_KEY";
@@ -132,6 +132,40 @@ pub fn fetch_project(reference: &str) -> Result<LinearProject, AppError> {
         .into_iter()
         .next()
         .ok_or_else(|| AppError::Linear(format!("no Linear project with slug '{slug}'")))
+}
+
+/// Look up one issue by its identifier (e.g. `ENG-123`) for linking.
+pub fn fetch_issue_link(identifier: &str) -> Result<LinkedLinear, AppError> {
+    // The identifier is spliced into the query, so only accept `TEAM-123`.
+    let valid = identifier.split_once('-').is_some_and(|(team, number)| {
+        !team.is_empty()
+            && team.chars().all(|c| c.is_ascii_alphanumeric())
+            && !number.is_empty()
+            && number.chars().all(|c| c.is_ascii_digit())
+    });
+    if !valid {
+        return Err(AppError::Linear(format!(
+            "'{identifier}' is not a Linear issue identifier"
+        )));
+    }
+    let query = format!("{{ issue(id: \"{identifier}\") {{ id identifier url }} }}");
+    parse_issue_link(&run_query(&query)?)
+}
+
+fn parse_issue_link(body: &str) -> Result<LinkedLinear, AppError> {
+    let value = checked_response(body)?;
+    let field = |name: &str| {
+        value["data"]["issue"][name]
+            .as_str()
+            .map(str::to_string)
+            .ok_or_else(|| AppError::Linear("unexpected Linear response shape".to_string()))
+    };
+    Ok(LinkedLinear {
+        id: field("id")?,
+        identifier: field("identifier")?,
+        url: field("url")?,
+        imported: false,
+    })
 }
 
 /// Pull the `slugId` out of a project reference. Project URLs look like
@@ -507,6 +541,35 @@ mod tests {
         assert_eq!(issues[0].branch_name, "eng-1-fix-it");
         assert_eq!(issues[0].state_name, "In Progress");
         assert_eq!(issues[0].team_key, "ENG");
+    }
+
+    #[test]
+    fn parse_issue_link_reads_the_id_and_url() {
+        let body = r#"{"data":{"issue":{"id":"abc","identifier":"ENG-1",
+            "url":"https://linear.app/acme/issue/ENG-1/fix-it"}}}"#;
+
+        let link = parse_issue_link(body).expect("should parse");
+
+        assert_eq!(link.id, "abc");
+        assert_eq!(link.identifier, "ENG-1");
+        assert_eq!(link.url, "https://linear.app/acme/issue/ENG-1/fix-it");
+        assert!(!link.imported);
+    }
+
+    #[test]
+    fn parse_issue_link_reports_an_unknown_issue() {
+        let body = r#"{"errors":[{"message":"Entity not found: Issue"}],"data":null}"#;
+
+        let err = parse_issue_link(body).expect_err("unknown issue");
+
+        assert!(err.to_string().contains("Entity not found"), "got: {err}");
+    }
+
+    #[test]
+    fn fetch_issue_link_rejects_anything_but_an_identifier() {
+        for bad in ["ENG", "ENG-", "-1", "ENG-1\") { id } }", "eng 1-2"] {
+            assert!(fetch_issue_link(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

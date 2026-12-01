@@ -771,27 +771,27 @@ pub fn show_issue(project_root: &Path, issue_id: &str, json: bool) -> anyhow::Re
 pub fn attach_linear(
     project_root: &Path,
     issue_id: &str,
-    linear_identifier: &str,
+    link: crate::types::LinkedLinear,
 ) -> anyhow::Result<Issue> {
     let mut state = config::load_state(project_root);
 
     let idx = find_issue_index(&state.issues, issue_id)
         .ok_or_else(|| anyhow::anyhow!("Issue '{}' not found", issue_id))?;
 
-    let identifier = linear_identifier.to_uppercase();
     let issue = &mut state.issues[idx];
 
-    if !issue
+    let existing = issue
         .linear_links
-        .iter()
-        .any(|l| l.identifier == identifier)
-    {
-        issue.linear_links.push(crate::types::LinkedLinear {
-            id: String::new(),
-            identifier,
-            url: String::new(),
-            imported: false,
-        });
+        .iter_mut()
+        .find(|known| known.identifier == link.identifier);
+    match existing {
+        // Re-attaching fills in a link that was stored without its URL.
+        Some(known) if known.url.is_empty() && !link.url.is_empty() => {
+            known.id = link.id;
+            known.url = link.url;
+        }
+        Some(_) => {}
+        None => issue.linear_links.push(link),
     }
 
     let updated = issue.clone();
@@ -1079,6 +1079,7 @@ pub fn dump_state(project_root: &Path) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::LinkedLinear;
     use std::fs;
     use tempfile::TempDir;
 
@@ -2441,9 +2442,38 @@ mod tests {
         )
         .unwrap();
 
-        let updated = attach_linear(root, "test-1", "VIL-456").unwrap();
+        let updated = attach_linear(root, "test-1", LinkedLinear::bare("vil-456")).unwrap();
         assert_eq!(updated.linear_links.len(), 1);
         assert_eq!(updated.linear_links[0].identifier, "VIL-456");
+    }
+
+    #[test]
+    fn attach_linear_again_fills_in_a_missing_url() {
+        let dir = setup_project();
+        let root = dir.path();
+        create_issue(
+            root,
+            CreateOptions {
+                title: "Link to Linear".into(),
+                column: None,
+                agent_kind: None,
+                agent_mode: None,
+                prompt: None,
+                model: None,
+                kind: None,
+            },
+        )
+        .unwrap();
+        attach_linear(root, "test-1", LinkedLinear::bare("VIL-456")).unwrap();
+
+        let found = LinkedLinear {
+            id: "uuid".into(),
+            url: "https://linear.app/acme/issue/VIL-456/title".into(),
+            ..LinkedLinear::bare("VIL-456")
+        };
+        let updated = attach_linear(root, "test-1", found.clone()).unwrap();
+
+        assert_eq!(updated.linear_links, vec![found]);
     }
 
     #[test]
@@ -2733,8 +2763,8 @@ mod tests {
         let dir = setup_project();
         let root = dir.path();
         seed_issues(root, &["test-1"]);
-        attach_linear(root, "test-1", "VIL-1").unwrap();
-        attach_linear(root, "test-1", "VIL-2").unwrap();
+        attach_linear(root, "test-1", LinkedLinear::bare("VIL-1")).unwrap();
+        attach_linear(root, "test-1", LinkedLinear::bare("VIL-2")).unwrap();
 
         let updated = detach_linear(root, "test-1", "vil-1").unwrap();
 
@@ -2777,8 +2807,8 @@ mod tests {
         let dir = setup_project();
         let root = dir.path();
         seed_issues(root, &["test-1"]);
-        attach_linear(root, "test-1", "VIL-1").unwrap();
-        attach_linear(root, "test-1", "VIL-2").unwrap();
+        attach_linear(root, "test-1", LinkedLinear::bare("VIL-1")).unwrap();
+        attach_linear(root, "test-1", LinkedLinear::bare("VIL-2")).unwrap();
         attach_pr(root, "test-1", 42).unwrap();
 
         let updated = clear_linear(root, "test-1").unwrap();
