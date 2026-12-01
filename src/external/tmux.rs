@@ -73,9 +73,9 @@ pub fn ensure_bork_session(project_name: &str) -> Result<EnsureResult, AppError>
 
         configure_extended_keys(session_name);
 
-        // Ctrl+q (scoped to this tmux server, not the user's outer tmux):
-        // an agent session detaches back to the board, while the board gets
-        // the key itself so it can close a modal or ask before closing.
+        // Ctrl+q (scoped to this tmux server, not the user's outer tmux)
+        // detaches an agent session, but the board handles the key itself.
+        let on_board = format!("#{{==:#{{session_name}},{session_name}}}");
         let _ = tmux()
             .args([
                 "bind-key",
@@ -83,7 +83,7 @@ pub fn ensure_bork_session(project_name: &str) -> Result<EnsureResult, AppError>
                 "C-q",
                 "if-shell",
                 "-F",
-                &board_session_condition(session_name),
+                &on_board,
                 "send-keys C-q",
                 "detach-client",
             ])
@@ -113,26 +113,18 @@ pub fn ensure_bork_session(project_name: &str) -> Result<EnsureResult, AppError>
     })
 }
 
-/// tmux format that is true for a client attached to the board's session.
-fn board_session_condition(session_name: &str) -> String {
-    format!("#{{==:#{{session_name}},{session_name}}}")
+/// False when bork was started inside the user's own tmux.
+pub fn runs_in_wrapper_session() -> bool {
+    current_session_name().as_deref() == Some(BORK_TUI_SESSION)
 }
 
-/// Detach every client from the wrapper session, which closes the bork window
-/// and leaves bork running. Returns false when bork isn't running in the
-/// wrapper session (started inside the user's own tmux), so nothing detached.
-pub fn detach_board_window() -> bool {
-    if current_session_name().as_deref() != Some(BORK_TUI_SESSION) {
-        return false;
-    }
-    tmux()
+pub fn detach_wrapper_clients() {
+    let _ = tmux()
         .args(["detach-client", "-s", BORK_TUI_SESSION])
         .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .status();
 }
 
-/// Name of the tmux session this process runs in.
 fn current_session_name() -> Option<String> {
     let pane = std::env::var("TMUX_PANE").ok()?;
     let output = tmux()

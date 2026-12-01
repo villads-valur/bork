@@ -2064,7 +2064,7 @@ pub enum ConfirmAction {
     },
     /// Unregister the project. Its files stay on disk.
     RemoveProject { project_id: ProjectId },
-    /// Close the bork window (Ctrl+q).
+    /// Close the bork window. bork keeps running in its tmux session.
     CloseWindow,
 }
 
@@ -2354,8 +2354,6 @@ pub struct App {
     pub dialog: Option<DialogState>,
     pub prune_dialog: Option<PruneDialogState>,
     pub should_quit: bool,
-    /// Set once the user confirmed closing the bork window. The event loop
-    /// detaches the window, or quits when bork isn't in its own tmux session.
     pub close_window_requested: bool,
     pub message: Option<(String, MessageKind)>,
     pub message_set_at: Option<Instant>,

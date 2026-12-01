@@ -9,9 +9,16 @@ pub fn map_key_to_action(
     dialog_field: Option<DialogField>,
     swimlane_count: usize,
 ) -> Action {
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
-        return map_close_key(mode);
+    let is_ctrl_q = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q');
+    if is_ctrl_q && mode == InputMode::Normal {
+        return Action::CloseWindow;
     }
+    // Ctrl+q closes whatever Esc closes in a modal.
+    let key = if is_ctrl_q {
+        KeyEvent::from(KeyCode::Esc)
+    } else {
+        key
+    };
     match mode {
         InputMode::Normal => map_normal_key(key, swimlane_count),
         InputMode::Confirm => map_confirm_key(key),
@@ -41,24 +48,6 @@ pub fn map_key_to_action(
         // Rename is a one-line text field, same as search.
         InputMode::SidebarRename => map_search_key(key),
         InputMode::PruneDialog => map_prune_dialog_key(key),
-    }
-}
-
-/// Ctrl+q closes whatever is open on top of the board. On the bare board it
-/// asks to close the bork window.
-fn map_close_key(mode: InputMode) -> Action {
-    match mode {
-        InputMode::Normal => Action::CloseWindow,
-        InputMode::Confirm => Action::ConfirmNo,
-        InputMode::Dialog => Action::DialogCancel,
-        InputMode::Search | InputMode::SidebarRename => Action::SearchCancel,
-        InputMode::LinearPicker => Action::LinearPickerClose,
-        InputMode::StackDetails => Action::CloseStack,
-        InputMode::LinkPicker => Action::LinkPickerClose,
-        InputMode::Help => Action::CloseHelp,
-        InputMode::DebugInspector => Action::DebugInspectorClose,
-        InputMode::Sidebar => Action::ToggleSidebar,
-        InputMode::PruneDialog => Action::PruneCancel,
     }
 }
 

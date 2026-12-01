@@ -3134,9 +3134,9 @@ fn run_tui() -> anyhow::Result<()> {
 
         if app.close_window_requested {
             app.close_window_requested = false;
-            // Outside the wrapper session there is no window to detach, so
-            // closing means quitting.
-            if !external::tmux::detach_board_window() {
+            if external::tmux::runs_in_wrapper_session() {
+                external::tmux::detach_wrapper_clients();
+            } else {
                 app.should_quit = true;
             }
         }

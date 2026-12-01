@@ -3,7 +3,6 @@ use crossterm::event::KeyEvent;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Quit,
-    /// Ask to close the bork window (Ctrl+q on the bare board).
     CloseWindow,
     MoveUp,
     MoveDown,
