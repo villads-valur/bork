@@ -280,12 +280,13 @@ bork update --check   # force a fresh check without pulling
 | `Ctrl+P` | Toggle project sidebar |
 | `P` | Force-sync PR statuses from GitHub |
 | `Shift+B` | Back up now (see [Backups](#backups)) |
-| `o` | Open PR in browser (if issue has a matching PR, or all marked issues' PRs) |
+| `o` | Open the issue's PR in browser; with several PRs or a stack, open the PR picker to choose one |
+| `O` | Open all of the issue's open PRs in browser (or all marked issues' PRs) |
 | `t` | Open project-root terminal in tmux |
 | `/` | Search / filter board |
 | `?` | Show keybinding help overlay |
 | `I` | Import issue from Linear |
-| `O` | Open linked Linear issue in browser (or all marked issues' Linear issues) |
+| `i` | Open linked Linear issue in browser (or all marked issues' Linear issues) |
 | `q` / `Ctrl+c` | Quit |
 
 ### Issue Management
@@ -307,7 +308,7 @@ bork update --check   # force a fresh check without pulling
 | `Space` | Mark / unmark issue |
 | `m` | Mark linked group |
 
-With issues marked, `H`, `L`, `D`, `T`, `Shift+Enter`, `o`, `O`, `x`, `d` and `A` act on all marked issues instead of the one under the cursor. `x`, `d` and `A` ask once for the whole batch. `Esc` clears the marks.
+With issues marked, `H`, `L`, `D`, `T`, `Shift+Enter`, `O`, `i`, `x`, `d` and `A` act on all marked issues instead of the one under the cursor. `x`, `d` and `A` ask once for the whole batch. `Esc` clears the marks.
 
 ### Dialog Mode
 
@@ -639,8 +640,8 @@ no CLI extension is required. Without `gh`, live GitHub details are hidden and
 saved links remain editable. Loading is separate from errors. Failed refreshes
 keep cached status and show the error in the picker or stack details.
 
-- **s** expands the stack into a scrollable panel; **j/k** navigates and **Esc** closes.
-- **o** opens the selected PR; **O** opens all open PRs in the attached stack, in stack order.
+- **s** (or **o** on the board) expands the stack into a scrollable panel; **j/k** navigates and **Esc** closes.
+- **o** opens the selected PR; **O** opens all open PRs in the attached stack, in stack order. **O** does the same from the board.
 - **R** reviews each open PR separately with `tuicr pr <number>`. After exiting a
   review, press Enter for the next PR or `q` to stop. This needs a tuicr version
   with the `pr` subcommand; an issue worktree is not required.
@@ -678,7 +679,7 @@ With a key set, bork polls your assigned issues and open projects every 45 secon
 - **Import issues** &mdash; Press `I` to open a fuzzy-search picker of your assigned Linear issues. Imported issues use the Linear identifier as the bork issue ID (e.g. `BORK-14` becomes `bork-14`).
 - **Attach issues to a card** &mdash; In the issue dialog, the Linear field opens a multi-select picker; Enter toggles selection, Backspace removes the last item. `bork integration attach-linear <issue-id> <identifier>` does the same from the CLI, and one card can hold several Linear issues.
 - **Linear projects on orchestrators** &mdash; The picker's Projects tab imports a Linear project as an orchestrator issue named after it. On an orchestrator, the dialog's Projects field attaches more. The orchestrator's prompt lists its projects and tells it to read their description, documents, milestones and tickets for context, and to link a ticket with `bork issue start --linear <ticket>` when an issue it starts covers one. Only orchestrators carry projects; switching an issue to another kind drops them.
-- **Open in Linear** &mdash; Press `O` to open all linked Linear issues in your browser.
+- **Open in Linear** &mdash; Press `i` to open all linked Linear issues in your browser.
 - **State refresh** &mdash; Linear issue state is re-read on each poll cycle, and imported issues follow their Linear title. Nothing is written back to Linear.
 
 Unlike GitHub PRs, Linear issues are never auto-imported — the poll only fills

@@ -345,6 +345,17 @@ fn spawn_open_prs(
     });
 }
 
+/// Show the PR picker (stack members or linked PRs) for one issue.
+fn open_stack_details(app: &mut App, ctx: &ActionContext, issue_id: String) {
+    app.stack_details = Some(crate::app::StackDetailsState {
+        project_id: ctx.project_id.clone(),
+        issue_id,
+        selected: 0,
+    });
+    app.message = None;
+    app.input_mode = InputMode::StackDetails;
+}
+
 /// Open `(label, url)` links in the browser off the main thread. `noun`
 /// names what is opened ("Linear issue"), `loading` is the status shown
 /// meanwhile, and `note` is appended to the summary message.
@@ -542,13 +553,8 @@ fn handle_normal(
                 return PostAction::None;
             }
             if issue.has_pr() {
-                app.stack_details = Some(crate::app::StackDetailsState {
-                    project_id: ctx.project_id.clone(),
-                    issue_id: issue.id.clone(),
-                    selected: 0,
-                });
-                app.message = None;
-                app.input_mode = InputMode::StackDetails;
+                let issue_id = issue.id.clone();
+                open_stack_details(app, ctx, issue_id);
             } else {
                 app.set_message("Attach a stack with Ctrl+s in the GitHub picker");
             }
@@ -1003,7 +1009,29 @@ fn handle_normal(
             PostAction::None
         }
 
+        // One PR opens straight away; several open the picker, so `o` never
+        // floods the browser. `O` is the deliberate "open them all".
         Action::OpenPR => {
+            let project = app.context_project(ctx);
+            let Some(issue) = project.selected_issue(&q) else {
+                return PostAction::None;
+            };
+            if project.detail_members(issue).len() > 1 {
+                let issue_id = issue.id.clone();
+                open_stack_details(app, ctx, issue_id);
+                return PostAction::None;
+            }
+            match project.open_pr_numbers(issue) {
+                Ok(numbers) => {
+                    let main_worktree = project.config.project_root.join("main");
+                    spawn_open_prs(app, ch, main_worktree, numbers, String::new());
+                }
+                Err(message) => app.set_warning(message),
+            }
+            PostAction::None
+        }
+
+        Action::OpenAllPRs => {
             let project = app.context_project(ctx);
             let issues = project.target_issues(&q);
             let mut numbers: Vec<u32> = Vec::new();
@@ -1039,17 +1067,28 @@ fn handle_normal(
             let issues = project.target_issues(&q);
             let mut links: Vec<(String, String)> = Vec::new();
             let mut skipped = 0;
+            let mut unresolved: Option<&str> = None;
             for issue in &issues {
                 if issue.linear_links.is_empty() {
                     skipped += 1;
                 }
                 for link in &issue.linear_links {
-                    if !links.iter().any(|(_, url)| *url == link.url) {
-                        links.push((link.identifier.clone(), link.url.clone()));
+                    let Some(url) = project.linear_url(link) else {
+                        unresolved.get_or_insert(&link.identifier);
+                        continue;
+                    };
+                    if !links.iter().any(|(_, known)| *known == url) {
+                        links.push((link.identifier.clone(), url));
                     }
                 }
             }
             if links.is_empty() {
+                if let Some(identifier) = unresolved {
+                    app.set_warning(format!(
+                        "No Linear URL known for {identifier}; re-attach it from the picker"
+                    ));
+                    return PostAction::None;
+                }
                 match issues.len() {
                     0 => {}
                     1 => app.set_warning("No Linear issue linked"),
@@ -5877,6 +5916,52 @@ mod tests {
         act(&mut app, Action::OpenPR);
         let (msg, kind) = app.message.as_ref().unwrap();
         assert!(msg.contains("No PR found"));
+        assert_eq!(*kind, MessageKind::Warning);
+    }
+
+    #[test]
+    fn open_pr_with_several_linked_prs_opens_the_picker() {
+        let mut app = app_with_issues();
+        for number in [41, 42] {
+            app.project_mut().issues[0]
+                .github_pr_links
+                .push(LinkedGithubPr {
+                    number,
+                    imported: false,
+                    import_source: None,
+                });
+        }
+        act(&mut app, Action::OpenPR);
+        assert_eq!(app.input_mode, InputMode::StackDetails);
+        let details = app.stack_details.as_ref().unwrap();
+        assert_eq!(details.issue_id, "bork-1");
+        assert_eq!(details.selected, 0);
+    }
+
+    #[test]
+    fn open_all_prs_no_pr_shows_warning() {
+        let mut app = app_with_issues();
+        act(&mut app, Action::OpenAllPRs);
+        let (msg, kind) = app.message.as_ref().unwrap();
+        assert!(msg.contains("No PR found"));
+        assert_eq!(*kind, MessageKind::Warning);
+        assert_eq!(app.input_mode, InputMode::Normal);
+    }
+
+    #[test]
+    fn open_linear_without_any_known_url_says_which_link() {
+        let mut app = app_with_issues();
+        app.project_mut().issues[0]
+            .linear_links
+            .push(crate::types::LinkedLinear {
+                id: String::new(),
+                identifier: "VIL-9".into(),
+                url: String::new(),
+                imported: false,
+            });
+        act(&mut app, Action::OpenLinear);
+        let (msg, kind) = app.message.as_ref().unwrap();
+        assert!(msg.contains("No Linear URL known for VIL-9"), "{msg}");
         assert_eq!(*kind, MessageKind::Warning);
     }
 
