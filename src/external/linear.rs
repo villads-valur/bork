@@ -134,7 +134,6 @@ pub fn fetch_project(reference: &str) -> Result<LinearProject, AppError> {
         .ok_or_else(|| AppError::Linear(format!("no Linear project with slug '{slug}'")))
 }
 
-/// Look up one issue by its identifier (e.g. `ENG-123`) for linking.
 pub fn fetch_issue_link(identifier: &str) -> Result<LinkedLinear, AppError> {
     // The identifier is spliced into the query, so only accept `TEAM-123`.
     let valid = identifier.split_once('-').is_some_and(|(team, number)| {
@@ -153,17 +152,13 @@ pub fn fetch_issue_link(identifier: &str) -> Result<LinkedLinear, AppError> {
 }
 
 fn parse_issue_link(body: &str) -> Result<LinkedLinear, AppError> {
-    let value = checked_response(body)?;
-    let field = |name: &str| {
-        value["data"]["issue"][name]
-            .as_str()
-            .map(str::to_string)
-            .ok_or_else(|| AppError::Linear("unexpected Linear response shape".to_string()))
-    };
+    let response: IssueLinkResponse = serde_json::from_value(checked_response(body)?)
+        .map_err(|e| AppError::Linear(format!("unexpected Linear response shape: {e}")))?;
+    let issue = response.data.issue;
     Ok(LinkedLinear {
-        id: field("id")?,
-        identifier: field("identifier")?,
-        url: field("url")?,
+        id: issue.id,
+        identifier: issue.identifier,
+        url: issue.url,
         imported: false,
     })
 }
@@ -423,6 +418,23 @@ struct IssueState {
 #[derive(Deserialize)]
 struct IssueTeam {
     key: String,
+}
+
+#[derive(Deserialize)]
+struct IssueLinkResponse {
+    data: IssueLinkData,
+}
+
+#[derive(Deserialize)]
+struct IssueLinkData {
+    issue: IssueLinkNode,
+}
+
+#[derive(Deserialize)]
+struct IssueLinkNode {
+    id: String,
+    identifier: String,
+    url: String,
 }
 
 #[derive(Deserialize)]

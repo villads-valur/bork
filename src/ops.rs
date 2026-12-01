@@ -2451,19 +2451,7 @@ mod tests {
     fn attach_linear_again_fills_in_a_missing_url() {
         let dir = setup_project();
         let root = dir.path();
-        create_issue(
-            root,
-            CreateOptions {
-                title: "Link to Linear".into(),
-                column: None,
-                agent_kind: None,
-                agent_mode: None,
-                prompt: None,
-                model: None,
-                kind: None,
-            },
-        )
-        .unwrap();
+        seed_issues(root, &["test-1"]);
         attach_linear(root, "test-1", LinkedLinear::bare("VIL-456")).unwrap();
 
         let found = LinkedLinear {

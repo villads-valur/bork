@@ -7484,21 +7484,12 @@ mod tests {
     // Search: expanded field matching (linear, branch, PR title)
     // ================================================================
 
-    fn cli_linear_link(identifier: &str) -> crate::types::LinkedLinear {
-        crate::types::LinkedLinear {
-            id: String::new(),
-            identifier: identifier.into(),
-            url: String::new(),
-            imported: false,
-        }
-    }
-
     #[test]
     fn linear_url_prefers_the_stored_url() {
         let app = test_app(vec![]);
-        let link = crate::types::LinkedLinear {
+        let link = LinkedLinear {
             url: "https://linear.app/acme/issue/VIL-1/some-title".into(),
-            ..cli_linear_link("VIL-1")
+            ..LinkedLinear::bare("VIL-1")
         };
         assert_eq!(
             app.project().linear_url(&link).as_deref(),
@@ -7512,7 +7503,7 @@ mod tests {
         app.project_mut().live.linear_issues = vec![test_linear_issue("id", "VIL-7", "Polled")];
         assert_eq!(
             app.project()
-                .linear_url(&cli_linear_link("vil-7"))
+                .linear_url(&LinkedLinear::bare("vil-7"))
                 .as_deref(),
             Some("https://linear.app/test/issue/VIL-7")
         );
@@ -7521,14 +7512,14 @@ mod tests {
     #[test]
     fn linear_url_for_a_cli_link_borrows_the_workspace_of_a_known_url() {
         let mut other = test_issue("bork-1", Column::Todo);
-        other.linear_links.push(crate::types::LinkedLinear {
+        other.linear_links.push(LinkedLinear {
             url: "https://linear.app/acme/issue/VIL-1/some-title".into(),
-            ..cli_linear_link("VIL-1")
+            ..LinkedLinear::bare("VIL-1")
         });
         let app = test_app(vec![other]);
         assert_eq!(
             app.project()
-                .linear_url(&cli_linear_link("ENG-22"))
+                .linear_url(&LinkedLinear::bare("ENG-22"))
                 .as_deref(),
             Some("https://linear.app/acme/issue/ENG-22")
         );
@@ -7537,7 +7528,7 @@ mod tests {
     #[test]
     fn linear_url_is_unknown_without_any_linear_url_to_go_by() {
         let app = test_app(vec![]);
-        assert_eq!(app.project().linear_url(&cli_linear_link("VIL-1")), None);
+        assert_eq!(app.project().linear_url(&LinkedLinear::bare("VIL-1")), None);
     }
 
     #[test]

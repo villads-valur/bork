@@ -345,7 +345,6 @@ fn spawn_open_prs(
     });
 }
 
-/// Show the PR picker (stack members or linked PRs) for one issue.
 fn open_stack_details(app: &mut App, ctx: &ActionContext, issue_id: String) {
     app.stack_details = Some(crate::app::StackDetailsState {
         project_id: ctx.project_id.clone(),
@@ -5953,12 +5952,7 @@ mod tests {
         let mut app = app_with_issues();
         app.project_mut().issues[0]
             .linear_links
-            .push(crate::types::LinkedLinear {
-                id: String::new(),
-                identifier: "VIL-9".into(),
-                url: String::new(),
-                imported: false,
-            });
+            .push(crate::types::LinkedLinear::bare("VIL-9"));
         act(&mut app, Action::OpenLinear);
         let (msg, kind) = app.message.as_ref().unwrap();
         assert!(msg.contains("No Linear URL known for VIL-9"), "{msg}");
