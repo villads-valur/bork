@@ -114,8 +114,9 @@ fn map_normal_key(key: KeyEvent, swimlane_count: usize) -> Action {
         KeyCode::Char('P') => Action::SyncPRs,
         KeyCode::Char('B') => Action::BackupNow,
         KeyCode::Char('o') => Action::OpenPR,
+        KeyCode::Char('O') => Action::OpenAllPRs,
         KeyCode::Char('s') => Action::ExpandStack,
-        KeyCode::Char('O') => Action::OpenLinear,
+        KeyCode::Char('i') => Action::OpenLinear,
         KeyCode::Char('w') => Action::AssignWorktree,
         KeyCode::Char('W') => Action::OpenPruneDialog,
 
@@ -483,6 +484,10 @@ mod tests {
         assert_eq!(map_normal_key(key(KeyCode::Char('o')), 1), Action::OpenPR);
         assert_eq!(
             map_normal_key(key(KeyCode::Char('O')), 1),
+            Action::OpenAllPRs
+        );
+        assert_eq!(
+            map_normal_key(key(KeyCode::Char('i')), 1),
             Action::OpenLinear
         );
         assert_eq!(

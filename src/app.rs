@@ -25,8 +25,8 @@ use crate::prune::{PruneAction, PruneCandidate};
 use crate::types::{
     cloud_card_status, AgentKind, AgentStatus, AgentStatusInfo, ChecksStatus, CloudAgent,
     CloudRunInfo, Column, DeletedIssue, GithubStack, Issue, IssueKind, LinkedGithubPr,
-    MergeBlocker, PrImportBaseline, PrImportSource, PrState, PrStatus, ReviewDecision,
-    WorktreeStatus,
+    LinkedLinear, MergeBlocker, PrImportBaseline, PrImportSource, PrState, PrStatus,
+    ReviewDecision, WorktreeStatus,
 };
 use crate::undo::UndoEntry;
 use crate::worktree::ForceRequired;
@@ -1141,6 +1141,39 @@ impl Project {
             Some(MergeBlocker::Computing) => None,
             None => Some(Attention::ReadyToMerge),
         }
+    }
+
+    /// Browser URL for a Linear link. Links attached from the CLI
+    /// (`bork issue start --linear`, `bork integration attach-linear`) carry
+    /// only the identifier, so fall back to the polled issue, then to the
+    /// workspace prefix of any Linear URL this project already knows.
+    pub fn linear_url(&self, link: &LinkedLinear) -> Option<String> {
+        if !link.url.is_empty() {
+            return Some(link.url.clone());
+        }
+        let polled = self
+            .live
+            .linear_issues
+            .iter()
+            .find(|polled| polled.identifier.eq_ignore_ascii_case(&link.identifier));
+        if let Some(polled) = polled {
+            return Some(polled.url.clone());
+        }
+        let known_urls = self
+            .live
+            .linear_issues
+            .iter()
+            .map(|polled| polled.url.as_str())
+            .chain(
+                self.issues
+                    .iter()
+                    .flat_map(|issue| &issue.linear_links)
+                    .map(|known| known.url.as_str()),
+            );
+        known_urls
+            .filter_map(|url| url.split_once("/issue/"))
+            .map(|(workspace, _)| format!("{workspace}/issue/{}", link.identifier))
+            .next()
     }
 
     pub fn pr_for(&self, issue: &Issue) -> Option<&PrStatus> {
@@ -7450,6 +7483,53 @@ mod tests {
     // ================================================================
     // Search: expanded field matching (linear, branch, PR title)
     // ================================================================
+
+    #[test]
+    fn linear_url_prefers_the_stored_url() {
+        let app = test_app(vec![]);
+        let link = LinkedLinear {
+            url: "https://linear.app/acme/issue/VIL-1/some-title".into(),
+            ..LinkedLinear::bare("VIL-1")
+        };
+        assert_eq!(
+            app.project().linear_url(&link).as_deref(),
+            Some("https://linear.app/acme/issue/VIL-1/some-title")
+        );
+    }
+
+    #[test]
+    fn linear_url_for_a_cli_link_uses_the_polled_issue() {
+        let mut app = test_app(vec![]);
+        app.project_mut().live.linear_issues = vec![test_linear_issue("id", "VIL-7", "Polled")];
+        assert_eq!(
+            app.project()
+                .linear_url(&LinkedLinear::bare("vil-7"))
+                .as_deref(),
+            Some("https://linear.app/test/issue/VIL-7")
+        );
+    }
+
+    #[test]
+    fn linear_url_for_a_cli_link_borrows_the_workspace_of_a_known_url() {
+        let mut other = test_issue("bork-1", Column::Todo);
+        other.linear_links.push(LinkedLinear {
+            url: "https://linear.app/acme/issue/VIL-1/some-title".into(),
+            ..LinkedLinear::bare("VIL-1")
+        });
+        let app = test_app(vec![other]);
+        assert_eq!(
+            app.project()
+                .linear_url(&LinkedLinear::bare("ENG-22"))
+                .as_deref(),
+            Some("https://linear.app/acme/issue/ENG-22")
+        );
+    }
+
+    #[test]
+    fn linear_url_is_unknown_without_any_linear_url_to_go_by() {
+        let app = test_app(vec![]);
+        assert_eq!(app.project().linear_url(&LinkedLinear::bare("VIL-1")), None);
+    }
 
     #[test]
     fn search_matches_linear_identifier() {

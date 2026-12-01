@@ -2106,7 +2106,7 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
     )?;
     // Linked before launch so the ticket lands in the agent's prompt.
     if let Some(identifier) = opts.linear.as_deref() {
-        issue = ops::attach_linear(project_root, &issue.id, identifier)?;
+        issue = ops::attach_linear(project_root, &issue.id, linear_link(identifier))?;
     }
 
     let worktree_dir = if opts.no_worktree {
@@ -2188,6 +2188,26 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
     })
 }
 
+/// The link to store for a Linear identifier given on the command line, with
+/// its URL when Linear can be asked. Linking works without Linear set up, so
+/// a failed lookup only warns and stores the bare identifier.
+fn linear_link(identifier: &str) -> types::LinkedLinear {
+    let bare = types::LinkedLinear::bare(identifier);
+    if !external::linear::check_available() {
+        return bare;
+    }
+    match external::linear::fetch_issue_link(&bare.identifier) {
+        Ok(found) => found,
+        Err(error) => {
+            eprintln!(
+                "Warning: could not look up {} in Linear: {error}",
+                bare.identifier
+            );
+            bare
+        }
+    }
+}
+
 fn run_integration_command(command: IntegrationCommand) -> anyhow::Result<()> {
     let project_root = config::find_project_root();
 
@@ -2196,7 +2216,8 @@ fn run_integration_command(command: IntegrationCommand) -> anyhow::Result<()> {
             issue_id,
             linear_identifier,
         } => {
-            let issue = ops::attach_linear(&project_root, &issue_id, &linear_identifier)?;
+            let issue =
+                ops::attach_linear(&project_root, &issue_id, linear_link(&linear_identifier))?;
             println!(
                 "Linked {} to Linear {}",
                 issue.id,
