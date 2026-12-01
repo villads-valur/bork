@@ -58,9 +58,7 @@ fn resume_tuicr(target: &str, cwd: &Path, pr: Option<u32>) -> Result<(), AppErro
 pub fn launch_review_session(session: &str, cwd: &Path, pr: Option<u32>) -> Result<(), AppError> {
     tmux::create_session(session, cwd)?;
     tmux::rename_window(session, TUICR_WINDOW)?;
-    start_tuicr(session, pr)?;
-    tmux::create_window(session, "terminal", cwd)?;
-    Ok(())
+    start_tuicr(session, pr)
 }
 
 fn start_tuicr(target: &str, pr: Option<u32>) -> Result<(), AppError> {
@@ -551,7 +549,7 @@ fn main() {
 
         launched.unwrap();
         opened.unwrap();
-        assert_eq!(windows, ["tuicr", "terminal"]);
+        assert_eq!(windows, ["tuicr"]);
     }
 
     #[test]

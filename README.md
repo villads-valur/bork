@@ -788,7 +788,7 @@ myproject/                   # Container directory (bork's working directory)
     └── src/
 ```
 
-Each issue gets its own git worktree. Tmux sessions are named `bork-{issue-id}` with two windows: one for the AI agent and one bare terminal.
+Each issue gets its own git worktree. Tmux sessions are named `bork-{issue-id}` with a single window running the AI agent.
 
 ## Built With
 
