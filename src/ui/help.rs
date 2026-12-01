@@ -97,6 +97,7 @@ const SECTIONS: &[Section] = &[
             ("I", "Import from Linear"),
             ("w", "Assign worktree"),
             ("q", "Quit"),
+            ("Ctrl+q", "Close window or modal"),
         ],
     },
 ];

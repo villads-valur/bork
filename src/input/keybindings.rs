@@ -9,6 +9,9 @@ pub fn map_key_to_action(
     dialog_field: Option<DialogField>,
     swimlane_count: usize,
 ) -> Action {
+    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
+        return map_close_key(mode);
+    }
     match mode {
         InputMode::Normal => map_normal_key(key, swimlane_count),
         InputMode::Confirm => map_confirm_key(key),
@@ -38,6 +41,24 @@ pub fn map_key_to_action(
         // Rename is a one-line text field, same as search.
         InputMode::SidebarRename => map_search_key(key),
         InputMode::PruneDialog => map_prune_dialog_key(key),
+    }
+}
+
+/// Ctrl+q closes whatever is open on top of the board. On the bare board it
+/// asks to close the bork window.
+fn map_close_key(mode: InputMode) -> Action {
+    match mode {
+        InputMode::Normal => Action::CloseWindow,
+        InputMode::Confirm => Action::ConfirmNo,
+        InputMode::Dialog => Action::DialogCancel,
+        InputMode::Search | InputMode::SidebarRename => Action::SearchCancel,
+        InputMode::LinearPicker => Action::LinearPickerClose,
+        InputMode::StackDetails => Action::CloseStack,
+        InputMode::LinkPicker => Action::LinkPickerClose,
+        InputMode::Help => Action::CloseHelp,
+        InputMode::DebugInspector => Action::DebugInspectorClose,
+        InputMode::Sidebar => Action::ToggleSidebar,
+        InputMode::PruneDialog => Action::PruneCancel,
     }
 }
 
@@ -814,6 +835,47 @@ mod tests {
             map_key_to_action(k, InputMode::Search, None, 1),
             Action::SearchChar('q'),
         );
+    }
+
+    #[test]
+    fn ctrl_q_asks_to_close_the_window_on_the_bare_board() {
+        assert_eq!(
+            map_key_to_action(ctrl('q'), InputMode::Normal, None, 1),
+            Action::CloseWindow,
+        );
+    }
+
+    #[test]
+    fn ctrl_q_closes_the_open_modal_instead_of_the_window() {
+        let cases = [
+            (InputMode::Confirm, None, Action::ConfirmNo),
+            (
+                InputMode::Dialog,
+                Some(DialogField::Title),
+                Action::DialogCancel,
+            ),
+            (
+                InputMode::Dialog,
+                Some(DialogField::Prompt),
+                Action::DialogCancel,
+            ),
+            (InputMode::Search, None, Action::SearchCancel),
+            (InputMode::SidebarRename, None, Action::SearchCancel),
+            (InputMode::LinearPicker, None, Action::LinearPickerClose),
+            (InputMode::StackDetails, None, Action::CloseStack),
+            (InputMode::LinkPicker, None, Action::LinkPickerClose),
+            (InputMode::Help, None, Action::CloseHelp),
+            (InputMode::DebugInspector, None, Action::DebugInspectorClose),
+            (InputMode::Sidebar, None, Action::ToggleSidebar),
+            (InputMode::PruneDialog, None, Action::PruneCancel),
+        ];
+        for (mode, field, expected) in cases {
+            assert_eq!(
+                map_key_to_action(ctrl('q'), mode, field, 1),
+                expected,
+                "{mode:?}"
+            );
+        }
     }
 
     #[test]
