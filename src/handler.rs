@@ -563,6 +563,13 @@ fn handle_normal(
             app.should_quit = true;
             PostAction::None
         }
+        Action::CloseWindow => {
+            app.start_confirm(
+                "Close the bork window? (y/n)".to_string(),
+                ConfirmAction::CloseWindow,
+            );
+            PostAction::None
+        }
 
         Action::MoveUp => {
             app.context_project_mut(ctx).move_selection_up();
@@ -2558,6 +2565,7 @@ fn handle_confirm(
                     ConfirmAction::RemoveProject { project_id } => {
                         unregister_sidebar_project(app, project_id)
                     }
+                    ConfirmAction::CloseWindow => app.close_window_requested = true,
                     ConfirmAction::ForcePrune {
                         project_id,
                         targets,
@@ -5789,6 +5797,37 @@ mod tests {
         let mut app = test_app();
         act(&mut app, Action::Quit);
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn close_window_asks_before_closing() {
+        let mut app = test_app();
+        act(&mut app, Action::CloseWindow);
+        assert_eq!(app.input_mode, InputMode::Confirm);
+        assert_eq!(
+            app.confirm_message.as_deref(),
+            Some("Close the bork window? (y/n)")
+        );
+        assert!(!app.close_window_requested);
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn close_window_closes_once_confirmed() {
+        let mut app = test_app();
+        act(&mut app, Action::CloseWindow);
+        act(&mut app, Action::ConfirmYes);
+        assert!(app.close_window_requested);
+        assert_eq!(app.input_mode, InputMode::Normal);
+    }
+
+    #[test]
+    fn close_window_stays_open_when_declined() {
+        let mut app = test_app();
+        act(&mut app, Action::CloseWindow);
+        act(&mut app, Action::ConfirmNo);
+        assert!(!app.close_window_requested);
+        assert_eq!(app.input_mode, InputMode::Normal);
     }
 
     #[test]

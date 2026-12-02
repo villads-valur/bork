@@ -3132,6 +3132,15 @@ fn run_tui() -> anyhow::Result<()> {
             },
         }
 
+        if app.close_window_requested {
+            app.close_window_requested = false;
+            if external::tmux::runs_in_wrapper_session() {
+                external::tmux::detach_wrapper_clients();
+            } else {
+                app.should_quit = true;
+            }
+        }
+
         if app.should_quit || lock::signal_received() {
             break;
         }

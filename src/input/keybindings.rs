@@ -9,6 +9,16 @@ pub fn map_key_to_action(
     dialog_field: Option<DialogField>,
     swimlane_count: usize,
 ) -> Action {
+    let is_ctrl_q = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q');
+    if is_ctrl_q && mode == InputMode::Normal {
+        return Action::CloseWindow;
+    }
+    // Ctrl+q closes whatever Esc closes in a modal.
+    let key = if is_ctrl_q {
+        KeyEvent::from(KeyCode::Esc)
+    } else {
+        key
+    };
     match mode {
         InputMode::Normal => map_normal_key(key, swimlane_count),
         InputMode::Confirm => map_confirm_key(key),
@@ -814,6 +824,47 @@ mod tests {
             map_key_to_action(k, InputMode::Search, None, 1),
             Action::SearchChar('q'),
         );
+    }
+
+    #[test]
+    fn ctrl_q_asks_to_close_the_window_on_the_bare_board() {
+        assert_eq!(
+            map_key_to_action(ctrl('q'), InputMode::Normal, None, 1),
+            Action::CloseWindow,
+        );
+    }
+
+    #[test]
+    fn ctrl_q_closes_the_open_modal_instead_of_the_window() {
+        let cases = [
+            (InputMode::Confirm, None, Action::ConfirmNo),
+            (
+                InputMode::Dialog,
+                Some(DialogField::Title),
+                Action::DialogCancel,
+            ),
+            (
+                InputMode::Dialog,
+                Some(DialogField::Prompt),
+                Action::DialogCancel,
+            ),
+            (InputMode::Search, None, Action::SearchCancel),
+            (InputMode::SidebarRename, None, Action::SearchCancel),
+            (InputMode::LinearPicker, None, Action::LinearPickerClose),
+            (InputMode::StackDetails, None, Action::CloseStack),
+            (InputMode::LinkPicker, None, Action::LinkPickerClose),
+            (InputMode::Help, None, Action::CloseHelp),
+            (InputMode::DebugInspector, None, Action::DebugInspectorClose),
+            (InputMode::Sidebar, None, Action::ToggleSidebar),
+            (InputMode::PruneDialog, None, Action::PruneCancel),
+        ];
+        for (mode, field, expected) in cases {
+            assert_eq!(
+                map_key_to_action(ctrl('q'), mode, field, 1),
+                expected,
+                "{mode:?}"
+            );
+        }
     }
 
     #[test]

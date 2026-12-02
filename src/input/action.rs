@@ -3,6 +3,7 @@ use crossterm::event::KeyEvent;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
     Quit,
+    CloseWindow,
     MoveUp,
     MoveDown,
     #[allow(dead_code)]

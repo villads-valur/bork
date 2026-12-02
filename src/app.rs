@@ -2064,6 +2064,8 @@ pub enum ConfirmAction {
     },
     /// Unregister the project. Its files stay on disk.
     RemoveProject { project_id: ProjectId },
+    /// Close the bork window. bork keeps running in its tmux session.
+    CloseWindow,
 }
 
 impl ConfirmAction {
@@ -2352,6 +2354,7 @@ pub struct App {
     pub dialog: Option<DialogState>,
     pub prune_dialog: Option<PruneDialogState>,
     pub should_quit: bool,
+    pub close_window_requested: bool,
     pub message: Option<(String, MessageKind)>,
     pub message_set_at: Option<Instant>,
     pub message_ttl: Duration,
@@ -2412,6 +2415,7 @@ impl App {
             dialog: None,
             prune_dialog: None,
             should_quit: false,
+            close_window_requested: false,
             message: None,
             message_set_at: None,
             message_ttl: MESSAGE_TTL,

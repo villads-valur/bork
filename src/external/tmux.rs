@@ -73,9 +73,20 @@ pub fn ensure_bork_session(project_name: &str) -> Result<EnsureResult, AppError>
 
         configure_extended_keys(session_name);
 
-        // Bind Ctrl+q to detach (scoped to this tmux server, not the user's outer tmux)
+        // Ctrl+q (scoped to this tmux server, not the user's outer tmux)
+        // detaches an agent session, but the board handles the key itself.
+        let on_board = format!("#{{==:#{{session_name}},{session_name}}}");
         let _ = tmux()
-            .args(["bind-key", "-n", "C-q", "detach-client"])
+            .args([
+                "bind-key",
+                "-n",
+                "C-q",
+                "if-shell",
+                "-F",
+                &on_board,
+                "send-keys C-q",
+                "detach-client",
+            ])
             .stderr(Stdio::null())
             .status();
     }
@@ -100,6 +111,31 @@ pub fn ensure_bork_session(project_name: &str) -> Result<EnsureResult, AppError>
     Ok(EnsureResult::Wrapped {
         exit_code: status.code().unwrap_or(0),
     })
+}
+
+/// False when bork was started inside the user's own tmux.
+pub fn runs_in_wrapper_session() -> bool {
+    current_session_name().as_deref() == Some(BORK_TUI_SESSION)
+}
+
+pub fn detach_wrapper_clients() {
+    let _ = tmux()
+        .args(["detach-client", "-s", BORK_TUI_SESSION])
+        .stderr(Stdio::null())
+        .status();
+}
+
+fn current_session_name() -> Option<String> {
+    let pane = std::env::var("TMUX_PANE").ok()?;
+    let output = tmux()
+        .args(["display-message", "-p", "-t", &pane, "#{session_name}"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!name.is_empty()).then_some(name)
 }
 
 pub fn session_exists(name: &str) -> bool {
