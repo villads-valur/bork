@@ -621,8 +621,8 @@ fn take_corrupt_flag(path: &Path) -> bool {
 /// `fsync` it, then `rename` over the destination. The fsync is the durability
 /// guarantee the design relies on: without it a crash or power loss could leave
 /// a truncated file behind the journaled rename. The temp file is cleaned up on
-/// any failure. The temp name (`<stem>.tmp.<pid>`) is what `sweep_stale_tmp_files`
-/// reclaims, so all writers share it.
+/// any failure. Each write gets its own temp, `<stem>.tmp.<pid>-<seq>`, which is
+/// the name `sweep_stale_tmp_files` reclaims and backups skip.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     // The TUI saves from its main loop and from background threads, so the
     // pid alone would give two concurrent writers the same temp file.
@@ -671,7 +671,8 @@ pub fn save_state(state: &AppState, project_root: &Path) -> anyhow::Result<()> {
     atomic_write(&path, json.as_bytes())
 }
 
-/// Remove leftover `*.tmp.<pid>` files from any [`atomic_write`] caller that
+/// Remove leftover `*.tmp.<pid>-<seq>` files (and the `*.tmp.<pid>` ones older
+/// versions wrote) from any [`atomic_write`] caller that
 /// crashed before the atomic rename (e.g. `state.tmp.*`, `config.tmp.*`,
 /// `projects.tmp.*`). Called once per project at TUI startup.
 pub fn sweep_stale_tmp_files(project_root: &Path) {
@@ -704,7 +705,7 @@ pub fn sweep_stale_tmp_files(project_root: &Path) {
 
 /// True if `name` looks like an [`atomic_write`] temp file: a `.tmp.<pid>-<seq>`
 /// suffix, or the `.tmp.<pid>` that older versions wrote, with all-digit parts.
-fn is_stale_tmp_name(name: &str) -> bool {
+pub(crate) fn is_stale_tmp_name(name: &str) -> bool {
     let Some(suffix) = name.rsplit_once(".tmp.").map(|(_, rest)| rest) else {
         return false;
     };
