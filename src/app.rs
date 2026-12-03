@@ -692,6 +692,36 @@ impl Project {
             .collect()
     }
 
+    /// Starting a session on a Done card means work on it resumed, so it goes
+    /// back to In Progress; left in Done, the Done-TTL cleanup would kill the
+    /// new session.
+    pub fn reopen_started_from_done(&mut self, issue_ids: &[String], query: &str) {
+        let selected = self.selected_issue(query).map(|issue| issue.id.clone());
+        let reopened: Vec<usize> = (0..self.issues.len())
+            .filter(|&idx| {
+                self.issues[idx].column == Column::Done && issue_ids.contains(&self.issues[idx].id)
+            })
+            .collect();
+        if reopened.is_empty() {
+            return;
+        }
+        for idx in reopened {
+            self.move_issue_to_column(idx, Column::InProgress);
+        }
+        self.mark_dirty();
+
+        let row = selected.filter(|id| issue_ids.contains(id)).and_then(|id| {
+            self.issues_in_column(Column::InProgress, query)
+                .iter()
+                .position(|(_, issue)| issue.id == id)
+        });
+        if let Some(row) = row {
+            self.selected_column = Column::InProgress.index();
+            self.selected_row[self.selected_column] = row;
+        }
+        self.clamp_all_rows(query);
+    }
+
     pub fn move_issue_right(&mut self, query: &str) -> usize {
         if !self.marked_issues.is_empty() {
             return self.move_marked(query, |column| column.next());

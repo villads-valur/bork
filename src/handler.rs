@@ -272,7 +272,10 @@ fn start_marked_sessions(
 
     let launches = spawn_launches(app, ch, startable, config);
     let skipped = marked.len() - launches.len();
-    app.context_project_mut(ctx).clear_marks();
+    let query = app.search_query.clone();
+    let project = app.context_project_mut(ctx);
+    project.clear_marks();
+    project.reopen_started_from_done(&launched_ids(&launches), &query);
 
     if launches.is_empty() {
         app.set_warning("No marked issues could be started");
@@ -467,6 +470,13 @@ fn run_confirmed(
         let summary = format!("{done} {}", count_of(issues.len(), noun));
         let _ = tx.send(combine_results(results, summary));
     });
+}
+
+fn launched_ids(launches: &[(String, String)]) -> Vec<String> {
+    launches
+        .iter()
+        .map(|(issue_id, _)| issue_id.clone())
+        .collect()
 }
 
 /// Launch sessions for `issues` on one background thread, one after another,
@@ -924,6 +934,9 @@ fn handle_normal(
                 app.set_message("Session launch already in progress");
                 return PostAction::None;
             }
+
+            app.context_project_mut(ctx)
+                .reopen_started_from_done(&launched_ids(&launches), &q);
 
             app.set_message(if open_popup {
                 "Launching session..."
@@ -4134,6 +4147,56 @@ mod tests {
             }
         ));
         assert_eq!(app.busy_count, 1);
+    }
+
+    #[test]
+    fn starting_a_card_long_in_done_moves_it_back_to_in_progress() {
+        let mut app = test_app();
+        app.project_mut().issues.push(crate::types::Issue {
+            worktree: Some("main".to_string()),
+            done_at: Some(1_000),
+            ..test_issue_titled("bork-1", "Work", Column::Done)
+        });
+        app.project_mut().selected_column = Column::Done.index();
+
+        let ctx = app.action_context();
+        let post = handle_action(&mut app, Action::StartSession, &ctx, &test_channels());
+
+        assert!(matches!(post, PostAction::Launch { .. }));
+        let issue = &app.project().issues[0];
+        assert_eq!(issue.column, Column::InProgress);
+        assert_eq!(issue.done_at, None);
+        assert_eq!(app.project().selected_column, Column::InProgress.index());
+
+        let session_name = issue.session_name(&app.project().config.project_name);
+        app.project_mut().live.active_sessions.insert(session_name);
+        let now = crate::app::unix_now();
+        assert!(app.project().issues_needing_session_cleanup(now).is_empty());
+    }
+
+    #[test]
+    fn starting_marked_cards_moves_the_done_ones_back_to_in_progress() {
+        let mut app = test_app();
+        for (id, column) in [("bork-1", Column::Done), ("bork-2", Column::CodeReview)] {
+            app.project_mut().issues.push(crate::types::Issue {
+                worktree: Some("main".to_string()),
+                done_at: (column == Column::Done).then_some(1_000),
+                ..test_issue_titled(id, "Work", column)
+            });
+            app.project_mut().marked_issues.insert(id.to_string());
+        }
+
+        let ctx = app.action_context();
+        let post = handle_action(&mut app, Action::StartSession, &ctx, &test_channels());
+
+        assert!(matches!(post, PostAction::Launch { .. }));
+        let columns: Vec<Column> = app
+            .project()
+            .issues
+            .iter()
+            .map(|issue| issue.column)
+            .collect();
+        assert_eq!(columns, [Column::InProgress, Column::CodeReview]);
     }
 
     #[test]
