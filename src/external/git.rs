@@ -1,5 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -119,9 +120,13 @@ pub struct GitPoller {
     project_root: std::path::PathBuf,
     pool: GitStatusPool,
     /// Configured base branch, used as the fallback for the base-sync
-    /// indicator when the main checkout is on a detached HEAD.
-    base_branch: String,
+    /// indicator when the main checkout is on a detached HEAD. `None` turns
+    /// base tracking off (one-shot callers like `bork prune` shouldn't fetch).
+    base_branch: Option<String>,
     base_fetch_interval: Duration,
+    /// Set while a background `git fetch` runs, so a slow network never
+    /// stacks up fetches or blocks the poll cycle.
+    base_fetch_in_flight: Arc<AtomicBool>,
     /// Monotonic cycle counter driving cold-worktree scheduling.
     cycle: u32,
     /// Per-worktree schedule + cached status, keyed by directory name.
@@ -137,13 +142,10 @@ pub struct GitPoller {
 }
 
 impl GitPoller {
+    /// A poller without base-branch tracking: it never fetches and reports
+    /// no `base`.
     pub fn new(project_root: std::path::PathBuf, pool: GitStatusPool) -> Self {
-        Self::with_base_branch(
-            project_root,
-            pool,
-            crate::config::DEFAULT_BASE_BRANCH.to_string(),
-            Duration::from_secs(crate::config::DEFAULT_BASE_FETCH_INTERVAL_SECS),
-        )
+        Self::build(project_root, pool, None, Duration::ZERO)
     }
 
     pub fn with_base_branch(
@@ -152,11 +154,21 @@ impl GitPoller {
         base_branch: String,
         base_fetch_interval: Duration,
     ) -> Self {
+        Self::build(project_root, pool, Some(base_branch), base_fetch_interval)
+    }
+
+    fn build(
+        project_root: std::path::PathBuf,
+        pool: GitStatusPool,
+        base_branch: Option<String>,
+        base_fetch_interval: Duration,
+    ) -> Self {
         GitPoller {
             project_root,
             pool,
             base_branch,
             base_fetch_interval,
+            base_fetch_in_flight: Arc::new(AtomicBool::new(false)),
             cycle: 0,
             worktrees: HashMap::new(),
             branch_fallback: HashMap::new(),
@@ -240,10 +252,12 @@ impl GitPoller {
         }
     }
 
-    /// Refresh the base-branch position: fetch the main checkout's branch
-    /// from origin when the fetch interval has elapsed, then recompute the
-    /// behind-count locally.
+    /// Refresh the base-branch position: start a background fetch of the main
+    /// checkout's branch when the fetch interval has elapsed, then recompute
+    /// the behind-count from local refs. The fetch's result shows up on a
+    /// later cycle, so the network never holds up worktree statuses.
     fn poll_base(&mut self) -> Option<BaseSync> {
+        let base_branch = self.base_branch.as_ref()?;
         let main_dir = self.project_root.join("main");
 
         // Follow the checkout's actual branch (e.g. 'master' while the
@@ -251,15 +265,21 @@ impl GitPoller {
         // pull; fall back to the configured base branch there.
         let branch = match git_output(&main_dir, &["rev-parse", "--abbrev-ref", "HEAD"]) {
             Some(head) if head.trim() != "HEAD" => head.trim().to_string(),
-            _ => self.base_branch.clone(),
+            _ => base_branch.clone(),
         };
 
         let fetch_due = self
             .last_base_fetch
             .is_none_or(|last| last.elapsed() >= self.base_fetch_interval);
-        if fetch_due {
-            let _ = git_output(&main_dir, &["fetch", "--quiet", "origin", &branch]);
+        if fetch_due && !self.base_fetch_in_flight.swap(true, Ordering::AcqRel) {
             self.last_base_fetch = Some(Instant::now());
+            let in_flight = Arc::clone(&self.base_fetch_in_flight);
+            let fetch_dir = main_dir.clone();
+            let fetch_branch = branch.clone();
+            std::thread::spawn(move || {
+                let _ = git_output(&fetch_dir, &["fetch", "--quiet", "origin", &fetch_branch]);
+                in_flight.store(false, Ordering::Release);
+            });
         }
 
         let behind = base_behind(&main_dir, &branch)?;
@@ -884,6 +904,53 @@ detached
             .expect("base sync");
         assert_eq!(sync.branch, "master");
         assert_eq!(sync.behind, 0);
+    }
+
+    #[test]
+    fn poll_does_not_wait_for_a_slow_base_fetch() {
+        let (_tmp, _origin, main) = fixture_repo();
+        // Make the fetch hang well past what a poll cycle may take.
+        let out = crate::external::git_command()
+            .arg("-C")
+            .arg(&main)
+            .args([
+                "config",
+                "remote.origin.uploadpack",
+                "sleep 10; git-upload-pack",
+            ])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+
+        let mut poller = GitPoller::with_base_branch(
+            main.parent().unwrap().to_path_buf(),
+            GitStatusPool::new(1),
+            "main".to_string(),
+            Duration::from_secs(900),
+        );
+
+        let started = Instant::now();
+        let sync = poller.poll(&|_| PollClass::Skip, false).base;
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "poll took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(
+            sync,
+            Some(BaseSync {
+                branch: "main".to_string(),
+                behind: 0
+            })
+        );
+    }
+
+    #[test]
+    fn poller_without_a_base_branch_reports_no_base() {
+        let (_tmp, _origin, main) = fixture_repo();
+        let mut poller =
+            GitPoller::new(main.parent().unwrap().to_path_buf(), GitStatusPool::new(1));
+        assert_eq!(poller.poll(&|_| PollClass::Skip, false).base, None);
     }
 
     #[test]
