@@ -119,11 +119,7 @@ pub fn is_ephemeral(name: &str) -> bool {
     if name.ends_with(".lock") || name.ends_with(".tmp") || name.ends_with(".corrupt") {
         return true;
     }
-    // `atomic_write` temps: `<stem>.tmp.<pid>`.
-    if let Some((_, pid)) = name.rsplit_once(".tmp.") {
-        return !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit());
-    }
-    false
+    crate::config::is_stale_tmp_name(name)
 }
 
 /// Relative paths (files and symlinks) under `project_root` to back up,
@@ -250,6 +246,7 @@ mod tests {
             "projects.lock",
             "x.tmp",
             "state.tmp.1234",
+            "state.tmp.1234-5",
             "state.json.corrupt",
         ] {
             assert!(is_ephemeral(name), "{name}");
