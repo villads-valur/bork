@@ -61,6 +61,7 @@ src/
 ├── toml_lite.rs      # Shared minimal TOML reader for config files
 ├── handler.rs        # Action dispatch, state mutations, dialog submit/confirm
 ├── undo.rs           # Single-slot undo (UndoEntry + Change variants: column moves, deletes; 10s window)
+├── rex_sync.rs       # Rex only: keeps the Rex sidebar, agent tab names and needs-you records in step with the board
 ├── config.rs         # Config/state persistence (atomic writes)
 ├── global_config.rs  # Global project registry (~/.config/bork/projects.json)
 ├── types.rs          # Domain types (Issue, Column, AgentKind, IssueKind, PrStatus, etc.)

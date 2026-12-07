@@ -483,7 +483,7 @@ bork can host agent sessions in [Rex](https://www.superlogical.com/rex) instead 
 multiplexer = "auto"   # "tmux" (default), "rex", or "auto": Rex when bork runs in a Rex terminal outside tmux
 ```
 
-With Rex, bork runs straight in your Rex tab without the `bork-tui` wrapper session. Each card's agent gets its own Rex session, and opening a card switches the Rex app to that session.
+With Rex, bork runs straight in your Rex tab without the `bork-tui` wrapper session. Each card's agent gets its own Rex session, with its first tab named after the card, and opening a card switches the Rex app to that session. The board keeps Rex's sidebar in step (agent sessions right after the board's session, in column order, Done collapsed), and reports cards that need you as blocked tasks on the board's tab (`OSC 7501`), so Rex marks the board in its session picker and tab header.
 
 `bork install` writes a marked block into Rex's `init.lua` (`REX_CONFIG`, else `~/.config/rex/init.lua`) and reloads Rex's config; `bork uninstall` removes it. The block ([`src/external/rex_board.lua`](src/external/rex_board.lua)) binds Ctrl+q to switch back to the board's session, which bork records in `~/.config/bork/rex-board-session`. If the file already defines `bork_board` outside the block, `bork install` leaves it alone.
 

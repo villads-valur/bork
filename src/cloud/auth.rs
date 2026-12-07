@@ -191,8 +191,9 @@ fn parse_find_output(output: Output) -> Result<Option<ApiKey>, CloudError> {
 }
 
 /// Standard base64 with padding. Only used to recognise the key in a Basic
-/// auth header so it can be redacted, so no crate is pulled in for it.
-fn base64(input: &[u8]) -> String {
+/// auth header so it can be redacted, and in Rex status reports, so no
+/// crate is pulled in for it.
+pub(crate) fn base64(input: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
