@@ -43,7 +43,10 @@ fn config_path() -> PathBuf {
 /// Write the binding block when the `multiplexer` setting picks Rex and
 /// Rex is installed, so tmux users' Rex config is left alone.
 pub fn install_board_binding() -> anyhow::Result<()> {
-    let wants_rex = crate::config::multiplexer_setting().as_deref() == Some("rex");
+    let wants_rex = matches!(
+        crate::config::multiplexer_setting().as_deref(),
+        Some("rex" | "auto")
+    );
     if !wants_rex || !crate::agent_config::command_exists("rex") {
         return Ok(());
     }

@@ -1,22 +1,33 @@
 //! Rex backend for `external::mux`: agent sessions are Rex sessions, driven
 //! through the `rex` CLI.
 //!
-//! Sessions are named by their Rex session label, and a session's pane is
-//! its first window's first block, where the agent runs. A Rex session
-//! outlives its last window, so a session with no windows counts as gone,
-//! and creating a session reaps empty ones with its label.
+//! Targets use the same shape as tmux's: `session` or `session:window`, where
+//! `session` is a Rex session label and `window` is a window label or a Rex
+//! window ID. A target without a window means the session's first window, and
+//! a pane target means that window's first block.
+//!
+//! Differences from tmux that callers don't see:
+//! - A Rex session outlives its last window, so a session with no windows
+//!   counts as gone, and creating a session reaps empty ones with its label.
+//! - Rex has no window options, so `set_window_option` keeps values in files
+//!   under the temp dir, keyed by window ID.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 
 use crate::error::AppError;
+use crate::external::{ports, process};
 
 /// Rex sets this in every terminal it opens. It names the block (pane).
 const REX_BLOCK_ENV: &str = "REX_BLOCK";
+
+/// Lines `capture_pane_history(_, 0)` returns when the screen height is
+/// unknown.
+const FALLBACK_SCREEN_ROWS: usize = 50;
 
 /// The Rex block bork runs in, or `None` outside Rex. Inside tmux the
 /// variable is only inherited from the Rex terminal tmux runs in, so it
@@ -49,7 +60,7 @@ for _, s in ipairs(rex.call("session.list").sessions or {}) do
         table.insert(blocks, b.block_id)
       end
     end
-    table.insert(windows, { blocks = blocks })
+    table.insert(windows, { window_id = w.window_id, label = w.label or "", blocks = blocks })
   end
   table.insert(out, {
     session_id = s.session_id,
@@ -77,6 +88,9 @@ struct Session {
 
 #[derive(Debug, Deserialize)]
 struct Window {
+    window_id: String,
+    #[serde(default)]
+    label: String,
     #[serde(default, deserialize_with = "list_or_empty_object")]
     blocks: Vec<String>,
 }
@@ -126,6 +140,42 @@ fn parse_snapshot(output: &str) -> Result<Snapshot, AppError> {
         .map_err(|e| AppError::Rex(format!("unexpected rex snapshot output: {e}")))
 }
 
+impl Session {
+    fn window(&self, window: Option<&str>) -> Option<&Window> {
+        let Some(name) = window else {
+            return self.windows.first();
+        };
+        self.windows
+            .iter()
+            .find(|w| w.window_id == name || w.label == name)
+    }
+}
+
+/// Split a target into its session label and optional window. Rex window
+/// IDs contain a colon themselves, so only the first one separates.
+fn split_target(target: &str) -> (&str, Option<&str>) {
+    match target.split_once(':') {
+        Some((session, window)) if !window.is_empty() => (session, Some(window)),
+        Some((session, _)) => (session, None),
+        None => (target, None),
+    }
+}
+
+/// The window a target names, with its session.
+fn resolve_window<'a>(
+    snapshot: &'a Snapshot,
+    target: &str,
+) -> Result<(&'a Session, &'a Window), AppError> {
+    let (label, window) = split_target(target);
+    let session = snapshot
+        .live(label)
+        .ok_or_else(|| AppError::Rex(format!("rex session '{label}' not found")))?;
+    let window = session
+        .window(window)
+        .ok_or_else(|| AppError::Rex(format!("rex window '{target}' not found")))?;
+    Ok((session, window))
+}
+
 /// A block with the session holding it. Block commands need both: without
 /// `-s`, rex looks for the block in the caller's own session, which is the
 /// board's when bork runs in Rex.
@@ -144,23 +194,20 @@ impl Pane {
     }
 }
 
-/// The session's pane: its first window's first block.
-fn resolve_pane(session: &str) -> Result<Pane, AppError> {
-    pane_in(&Snapshot::load()?, session)
+/// The pane a target names: its window's first block.
+fn resolve_pane(target: &str) -> Result<Pane, AppError> {
+    pane_in(&Snapshot::load()?, target)
 }
 
-fn pane_in(snapshot: &Snapshot, session: &str) -> Result<Pane, AppError> {
-    let found = snapshot
-        .live(session)
-        .ok_or_else(|| AppError::Rex(format!("rex session '{session}' not found")))?;
-    let block = found
-        .windows
+fn pane_in(snapshot: &Snapshot, target: &str) -> Result<Pane, AppError> {
+    let (session, window) = resolve_window(snapshot, target)?;
+    let block = window
+        .blocks
         .first()
-        .and_then(|window| window.blocks.first())
         .cloned()
-        .ok_or_else(|| AppError::Rex(format!("rex session '{session}' has no pane")))?;
+        .ok_or_else(|| AppError::Rex(format!("rex window '{target}' has no pane")))?;
     Ok(Pane {
-        session_id: found.session_id.clone(),
+        session_id: session.session_id.clone(),
         block,
     })
 }
@@ -171,11 +218,13 @@ fn pane_in(snapshot: &Snapshot, session: &str) -> Result<Pane, AppError> {
 #[derive(Debug, Deserialize)]
 struct ProcessInfo {
     child: Option<ProcessEntry>,
+    foreground: Option<ProcessEntry>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ProcessEntry {
     pid: u32,
+    name: String,
 }
 
 fn process_info(pane: &Pane) -> Option<ProcessInfo> {
@@ -274,6 +323,9 @@ pub fn kill_session(name: &str) -> Result<bool, AppError> {
     for session in snapshot.sessions.iter().filter(|s| s.label == name) {
         rex(&["kill", session.session_id.as_str()])?;
         killed |= !session.windows.is_empty();
+        for window in &session.windows {
+            let _ = fs::remove_dir_all(option_dir(&window.window_id));
+        }
     }
     Ok(killed)
 }
@@ -296,8 +348,8 @@ pub fn pane_pids(name: &str) -> Result<Vec<i32>, AppError> {
         .collect())
 }
 
-pub fn send_keys(session: &str, keys: &str) -> Result<(), AppError> {
-    let pane = resolve_pane(session)?;
+pub fn send_keys(target: &str, keys: &str) -> Result<(), AppError> {
+    let pane = resolve_pane(target)?;
     pane.run(&["send"], &["--", keys])?;
     pane.run(&["send-key"], &["enter"])?;
     Ok(())
@@ -325,20 +377,241 @@ pub fn forget_board_session(config_dir: &Path) {
     let _ = fs::remove_file(config_dir.join(BOARD_SESSION_FILE));
 }
 
-pub fn capture_pane_history(session: &str, lines: usize) -> String {
-    let Ok(pane) = resolve_pane(session) else {
+/// The pane's running program. Rex reports the foreground process group's
+/// leader, which can be a shell wrapper around the real program, so look
+/// through such shells to the program they run, as tmux reports it.
+pub fn pane_current_command(target: &str) -> Option<String> {
+    let pane = resolve_pane(target).ok()?;
+    let info = process_info(&pane)?;
+    let child = info.child.as_ref().map(|child| child.pid);
+    let process = info.foreground.or(info.child)?;
+    if !process::is_shell(&process.name) {
+        return Some(process.name);
+    }
+    // The block's child is `login`. A shell started right under it is the
+    // user's shell, idle at its prompt: its children are prompt helpers, not
+    // the program it runs.
+    let table = ports::build_process_table();
+    let parent = table.get(&process.pid).map(|info| info.ppid);
+    if parent.is_some() && parent == child {
+        return Some(process.name);
+    }
+    Some(program_under_shells(process.pid, &process.name, &table))
+}
+
+/// Starting at shell `pid`, follow each shell's newest child until reaching
+/// a program that isn't a shell. A shell with no children is the answer.
+fn program_under_shells(pid: u32, name: &str, table: &HashMap<u32, ports::ProcessInfo>) -> String {
+    let mut pid = pid;
+    let mut name = name.to_string();
+    while process::is_shell(&name) {
+        let Some((child, info)) = table
+            .iter()
+            .filter(|(_, info)| info.ppid == pid)
+            .max_by_key(|(child, _)| **child)
+        else {
+            break;
+        };
+        pid = *child;
+        name = info
+            .name
+            .rsplit('/')
+            .next()
+            .unwrap_or(&info.name)
+            .to_string();
+    }
+    name
+}
+
+pub fn capture_pane_history(target: &str, lines: usize) -> String {
+    let Ok(pane) = resolve_pane(target) else {
         return String::new();
     };
     let Ok(output) = pane.run(&["capture"], &["--trim", "--unwrap"]) else {
         return String::new();
     };
-    last_lines(&output, lines)
+    // tmux reads 0 as "the visible screen".
+    let wanted = if lines == 0 {
+        screen_rows(&pane).unwrap_or(FALLBACK_SCREEN_ROWS)
+    } else {
+        lines
+    };
+    last_lines(&output, wanted)
+}
+
+fn screen_rows(pane: &Pane) -> Option<usize> {
+    #[derive(Deserialize)]
+    struct Size {
+        rows: usize,
+    }
+    let output = pane.run(&["block", "call"], &["size"]).ok()?;
+    let size: Size = serde_json::from_str(&output).ok()?;
+    Some(size.rows)
 }
 
 fn last_lines(text: &str, count: usize) -> String {
     let lines: Vec<&str> = text.trim_end().lines().collect();
     let start = lines.len().saturating_sub(count);
     lines[start..].join("\n")
+}
+
+pub fn create_window(session: &str, window_name: &str, cwd: &Path) -> Result<(), AppError> {
+    rex(&new_window_args(
+        session,
+        window_name,
+        cwd,
+        &["--focus=false"],
+    )?)?;
+    Ok(())
+}
+
+pub fn create_command_window(
+    session: &str,
+    name: &str,
+    cwd: &Path,
+    command: &str,
+) -> Result<(), AppError> {
+    rex(&new_window_args(
+        session,
+        name,
+        cwd,
+        &["--", "sh", "-c", command],
+    )?)?;
+    Ok(())
+}
+
+/// `rex window new` in `session`.
+fn new_window_args(
+    session: &str,
+    name: &str,
+    cwd: &Path,
+    rest: &[&str],
+) -> Result<Vec<String>, AppError> {
+    let snapshot = Snapshot::load()?;
+    let session_id = &snapshot
+        .live(session)
+        .ok_or_else(|| AppError::Rex(format!("rex session '{session}' not found")))?
+        .session_id;
+    let mut args: Vec<String> = ["window", "new", "-s", session_id.as_str(), name, "-c"]
+        .iter()
+        .map(|arg| arg.to_string())
+        .collect();
+    args.push(cwd.to_str().unwrap_or(".").to_string());
+    args.extend(rest.iter().map(|arg| arg.to_string()));
+    Ok(args)
+}
+
+pub fn window_ids(session: &str, name: &str) -> Result<Vec<String>, AppError> {
+    let snapshot = Snapshot::load()?;
+    let session = snapshot
+        .live(session)
+        .ok_or_else(|| AppError::Rex(format!("rex session '{session}' not found")))?;
+    Ok(session
+        .windows
+        .iter()
+        .filter(|window| window.label == name)
+        .map(|window| window.window_id.clone())
+        .collect())
+}
+
+/// Name the session's first window `window_name`, unless it already has
+/// that name. tmux renames the active window, which is the first one for
+/// every caller: a session bork just created.
+pub fn rename_window(session: &str, window_name: &str) -> Result<(), AppError> {
+    let snapshot = Snapshot::load()?;
+    let found = snapshot
+        .live(session)
+        .ok_or_else(|| AppError::Rex(format!("rex session '{session}' not found")))?;
+    let Some(window) = found.windows.first() else {
+        return Err(AppError::Rex(format!("rex session '{session}' not found")));
+    };
+    if window.label == window_name {
+        return Ok(());
+    }
+    rex(&[
+        "window",
+        "rename",
+        "-s",
+        found.session_id.as_str(),
+        window.window_id.as_str(),
+        window_name,
+    ])?;
+    Ok(())
+}
+
+pub fn select_window(session: &str, window_name: &str) -> Result<(), AppError> {
+    let snapshot = Snapshot::load()?;
+    let (found, window) = resolve_window(&snapshot, &format!("{session}:{window_name}"))?;
+    rex(&[
+        "focus",
+        "-s",
+        found.session_id.as_str(),
+        window.window_id.as_str(),
+    ])?;
+    Ok(())
+}
+
+pub fn window_option(target: &str, option: &str) -> Option<String> {
+    let snapshot = Snapshot::load().ok()?;
+    let (_, window) = resolve_window(&snapshot, target).ok()?;
+    let value = fs::read_to_string(option_path(&window.window_id, option)).ok()?;
+    let value = value.trim().to_string();
+    (!value.is_empty()).then_some(value)
+}
+
+pub fn set_window_option(target: &str, option: &str, value: &str) -> Result<(), AppError> {
+    let snapshot = Snapshot::load()?;
+    let (_, window) = resolve_window(&snapshot, target)?;
+    let path = option_path(&window.window_id, option);
+    let write = || -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(&path, value)
+    };
+    write().map_err(|e| AppError::Rex(format!("failed to save {option} for '{target}': {e}")))
+}
+
+/// Where the Rex backend keeps what Rex itself can't store.
+fn state_dir() -> PathBuf {
+    std::env::temp_dir().join("bork-rex-options")
+}
+
+fn option_dir(window_id: &str) -> PathBuf {
+    state_dir().join(file_safe(window_id))
+}
+
+fn option_path(window_id: &str, option: &str) -> PathBuf {
+    option_dir(window_id).join(file_safe(option))
+}
+
+fn file_safe(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// Replace the target's pane with a fresh shell in `cwd`, as
+/// `tmux respawn-pane -k`: open the new block beside the old one, then close
+/// the old one so the window keeps a single pane.
+pub fn respawn_pane(target: &str, cwd: &Path) -> Result<(), AppError> {
+    let old = resolve_pane(target)?;
+    let cwd = cwd.to_str().unwrap_or(".");
+    old.run(&["split"], &["-c", cwd, "--focus=false"])?;
+    rex(&[
+        "block",
+        "close",
+        "-s",
+        old.session_id.as_str(),
+        old.block.as_str(),
+    ])?;
+    Ok(())
 }
 
 /// Show `session` in the Rex app that shows the board. The board keeps
@@ -474,6 +747,31 @@ mod tests {
     }
 
     #[test]
+    fn targets_split_on_the_first_colon_only() {
+        assert_eq!(split_target("proj-proj-1"), ("proj-proj-1", None));
+        assert_eq!(
+            split_target("proj-proj-1:tuicr"),
+            ("proj-proj-1", Some("tuicr"))
+        );
+        assert_eq!(
+            split_target("proj-proj-1:window:a2"),
+            ("proj-proj-1", Some("window:a2"))
+        );
+    }
+
+    #[test]
+    fn a_target_resolves_to_its_window_by_label_or_id() {
+        let snapshot = snapshot();
+        let (_, first) = resolve_window(&snapshot, "proj-proj-1").unwrap();
+        assert_eq!(first.window_id, "window:a1");
+        let (_, by_label) = resolve_window(&snapshot, "proj-proj-1:tuicr").unwrap();
+        assert_eq!(by_label.window_id, "window:a2");
+        let (_, by_id) = resolve_window(&snapshot, "proj-proj-1:window:a2").unwrap();
+        assert_eq!(by_id.label, "tuicr");
+        assert!(resolve_window(&snapshot, "proj-proj-2").is_err());
+    }
+
+    #[test]
     fn finds_the_session_holding_a_block() {
         let snapshot = snapshot();
         assert_eq!(
@@ -503,6 +801,16 @@ mod tests {
     }
 
     #[test]
+    fn looks_through_shell_wrappers_to_the_agent() {
+        let table = ports::parse_ps_output(
+            "PID PPID COMM\n100 1 /bin/sh\n101 100 claude\n102 101 npx\n103 101 pnpm\n200 1 -zsh\n104 100 /Applications/My App/bin/tool\n",
+        );
+        assert_eq!(program_under_shells(100, "bash", &table), "tool");
+        assert_eq!(program_under_shells(101, "claude", &table), "claude");
+        assert_eq!(program_under_shells(200, "zsh", &table), "zsh");
+    }
+
+    #[test]
     fn keeps_the_last_lines_of_a_capture() {
         assert_eq!(last_lines("a\nb\nc\n\n", 2), "b\nc");
         assert_eq!(last_lines("a\nb", 5), "a\nb");
@@ -523,6 +831,12 @@ mod tests {
             Some("client:board")
         );
         assert_eq!(pick_client(&list, None).as_deref(), Some("client:other"));
+    }
+
+    #[test]
+    fn option_files_have_safe_names() {
+        assert_eq!(file_safe("window:01a2-x"), "window_01a2-x");
+        assert_eq!(file_safe("@bork-tuicr-mode"), "_bork-tuicr-mode");
     }
 
     /// Drives a real Rex server: creates and kills a throwaway session.
@@ -549,9 +863,27 @@ mod tests {
         assert!(create_session_with_env(&name, &cwd, &[]).is_err());
         assert!(list_sessions().contains(&name));
         assert!(is_pane_alive(&name));
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let command = pane_current_command(&name).unwrap_or_default();
+        assert!(process::is_shell(&command), "got {command}");
+
         send_keys(&name, "echo \"marker-$BORK_SESSION\"").unwrap();
         std::thread::sleep(std::time::Duration::from_secs(1));
         assert!(capture_pane_history(&name, 20).contains(&format!("marker-{name}")));
+
+        create_command_window(&name, "envcheck", &cwd, "echo later-window; exec cat").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        assert!(capture_pane_history(&format!("{name}:envcheck"), 5).contains("later-window"));
+
+        create_window(&name, "tuicr", &cwd).unwrap();
+        assert_eq!(window_ids(&name, "tuicr").unwrap().len(), 1);
+        let tuicr = format!("{name}:tuicr");
+        set_window_option(&tuicr, "@mode", "pr-7").unwrap();
+        assert_eq!(window_option(&tuicr, "@mode").as_deref(), Some("pr-7"));
+        respawn_pane(&tuicr, &cwd).unwrap();
+        select_window(&name, "tuicr").unwrap();
+        rename_window(&name, "review").unwrap();
+        assert_eq!(window_ids(&name, "review").unwrap().len(), 1);
 
         assert!(!pane_pids(&name).unwrap().is_empty());
         assert!(kill_session(&name).unwrap());

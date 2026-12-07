@@ -10,9 +10,9 @@ pub struct PortPollResult {
 }
 
 /// A row from `ps`: parent PID and executable name.
-struct ProcessInfo {
-    ppid: u32,
-    name: String,
+pub(crate) struct ProcessInfo {
+    pub(crate) ppid: u32,
+    pub(crate) name: String,
 }
 
 /// Detect listening TCP ports for each alive tmux session.
@@ -200,7 +200,7 @@ fn extract_port_from_name(name: &str) -> Option<u16> {
 }
 
 /// Build a PID -> (parent PID, command) table from `ps -eo pid,ppid,comm`.
-fn build_process_table() -> HashMap<u32, ProcessInfo> {
+pub(crate) fn build_process_table() -> HashMap<u32, ProcessInfo> {
     let output = Command::new("ps").args(["-eo", "pid,ppid,comm"]).output();
 
     let Ok(output) = output else {
@@ -215,7 +215,7 @@ fn build_process_table() -> HashMap<u32, ProcessInfo> {
 
 /// Parse `ps -eo pid,ppid,comm` output (with header). `comm` is the last
 /// column and may contain spaces (macOS app bundle paths).
-fn parse_ps_output(output: &str) -> HashMap<u32, ProcessInfo> {
+pub(crate) fn parse_ps_output(output: &str) -> HashMap<u32, ProcessInfo> {
     let mut map = HashMap::new();
     for line in output.lines().skip(1) {
         let mut parts = line.split_whitespace();
