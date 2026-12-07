@@ -17,6 +17,7 @@ mod lock;
 mod ops;
 mod prune;
 mod review_import;
+mod rex_sync;
 mod stack;
 mod toml_lite;
 mod types;
@@ -3001,6 +3002,10 @@ fn run_tui() -> anyhow::Result<()> {
     // The full backup's record as last seen by that poll, so writes for
     // other archives (`bork backup --project`) are ignored.
     let mut last_full_backup_record = backup::full_backup_record();
+    // Only a board running inside Rex has a Rex sidebar and tab to sync.
+    let mut rex_sync = (external::mux::backend() == external::mux::Backend::Rex
+        && external::rex::current_block().is_some())
+    .then(rex_sync::RexSync::default);
 
     // --- Main event loop ---
     loop {
@@ -3353,6 +3358,10 @@ fn run_tui() -> anyhow::Result<()> {
                     needs_redraw = true;
                 }
             }
+        }
+
+        if let Some(rex_sync) = &mut rex_sync {
+            rex_sync.tick(&app, terminal.backend_mut());
         }
 
         // --- Shared: port data (distributed to all projects) ---

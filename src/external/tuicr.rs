@@ -50,8 +50,7 @@ fn resume_tuicr(target: &str, cwd: &Path, pr: Option<u32>) -> Result<(), AppErro
 /// Create a fresh agent-less session whose first window runs tuicr.
 /// Used when there is no agent session for the issue but the user wants to review.
 pub fn launch_review_session(session: &str, cwd: &Path, pr: Option<u32>) -> Result<(), AppError> {
-    mux::create_session(session, cwd)?;
-    mux::rename_window(session, TUICR_WINDOW)?;
+    mux::create_named_session(session, cwd, TUICR_WINDOW)?;
     start_tuicr(session, pr)
 }
 

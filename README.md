@@ -485,7 +485,7 @@ multiplexer = "auto"   # "tmux" (default), "rex", or "auto": Rex when bork runs 
 
 Or run `bork config set multiplexer auto --global`. Any other value means tmux.
 
-With Rex, bork runs straight in your Rex tab without the `bork-tui` wrapper session. Each card's agent gets its own Rex session, and opening a card switches the Rex app to that session.
+With Rex, bork runs straight in your Rex tab without the `bork-tui` wrapper session. Each card's agent gets its own Rex session, with its first tab named after the card, and opening a card switches the Rex app to that session. The board keeps Rex's sidebar in step (agent sessions right after the board's session, in column order, Done collapsed), and reports cards that need you as blocked tasks on the board's tab (`OSC 7501`), so Rex marks the board in its session picker and tab header.
 
 Rex tells bork when sessions change, so the session list refreshes at once (with a 30s poll as a safety net). Claude Code and Pi report their state to their terminal (`OSC 7501`), and bork reads those reports on top of its hook files, so their cards' status comes from the agent itself.
 

@@ -105,6 +105,18 @@ pub fn create_session(name: &str, cwd: &Path) -> Result<(), AppError> {
     }
 }
 
+/// Create a session whose first window is named `window`. Rex names it as
+/// it creates the session, so a sync pass can't rename it first.
+pub fn create_named_session(name: &str, cwd: &Path, window: &str) -> Result<(), AppError> {
+    match backend() {
+        Backend::Tmux => {
+            tmux::create_session(name, cwd)?;
+            tmux::rename_window(name, window)
+        }
+        Backend::Rex => rex::create_named_session(name, cwd, window),
+    }
+}
+
 pub fn create_session_with_env(
     name: &str,
     cwd: &Path,
@@ -180,13 +192,6 @@ pub fn window_ids(session: &str, name: &str) -> Result<Vec<String>, AppError> {
     match backend() {
         Backend::Tmux => tmux::window_ids(session, name),
         Backend::Rex => rex::window_ids(session, name),
-    }
-}
-
-pub fn rename_window(session: &str, window_name: &str) -> Result<(), AppError> {
-    match backend() {
-        Backend::Tmux => tmux::rename_window(session, window_name),
-        Backend::Rex => rex::rename_window(session, window_name),
     }
 }
 

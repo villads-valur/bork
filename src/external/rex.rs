@@ -21,6 +21,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
+use crate::cloud::auth::base64;
 use crate::error::AppError;
 use crate::external::{ports, process};
 use crate::types::{AgentStatus, AgentStatusInfo};
@@ -278,6 +279,21 @@ pub fn create_session_with_env(
     cwd: &Path,
     env: &[(&str, &str)],
 ) -> Result<(), AppError> {
+    create_session_in(name, cwd, env, None)
+}
+
+/// Create a session whose first window is already named `window`, so
+/// nothing can see it under another name in between.
+pub fn create_named_session(name: &str, cwd: &Path, window: &str) -> Result<(), AppError> {
+    create_session_in(name, cwd, &[], Some(window))
+}
+
+fn create_session_in(
+    name: &str,
+    cwd: &Path,
+    env: &[(&str, &str)],
+    window: Option<&str>,
+) -> Result<(), AppError> {
     let snapshot = Snapshot::load()?;
     // tmux refuses a duplicate session name; Rex would happily make two.
     if snapshot.live(name).is_some() {
@@ -286,11 +302,16 @@ pub fn create_session_with_env(
         )));
     }
     reap_empty_sessions(&snapshot, name)?;
-    rex(&new_session_args(name, cwd, env))?;
+    rex(&new_session_args(name, cwd, env, window))?;
     Ok(())
 }
 
-fn new_session_args(name: &str, cwd: &Path, env: &[(&str, &str)]) -> Vec<String> {
+fn new_session_args(
+    name: &str,
+    cwd: &Path,
+    env: &[(&str, &str)],
+    window: Option<&str>,
+) -> Vec<String> {
     let mut args = vec![
         "new".to_string(),
         name.to_string(),
@@ -300,6 +321,10 @@ fn new_session_args(name: &str, cwd: &Path, env: &[(&str, &str)]) -> Vec<String>
     for (key, value) in env {
         args.push("--env".to_string());
         args.push(format!("{key}={value}"));
+    }
+    if let Some(window) = window {
+        args.push("--window".to_string());
+        args.push(window.to_string());
     }
     args
 }
@@ -537,25 +562,32 @@ pub fn window_ids(session: &str, name: &str) -> Result<Vec<String>, AppError> {
         .collect())
 }
 
-/// Name the session's first window `window_name`, unless it already has
-/// that name. tmux renames the active window, which is the first one for
-/// every caller: a session bork just created.
-pub fn rename_window(session: &str, window_name: &str) -> Result<(), AppError> {
+/// Name each `(session, name)`'s first window, from one snapshot. A
+/// session that is gone is skipped: there is nothing left to name. Returns
+/// the failures.
+pub fn rename_windows(names: &[(String, String)]) -> Result<Vec<AppError>, AppError> {
     let snapshot = Snapshot::load()?;
-    let found = snapshot
-        .live(session)
-        .ok_or_else(|| AppError::Rex(format!("rex session '{session}' not found")))?;
-    let Some(window) = found.windows.first() else {
-        return Err(AppError::Rex(format!("rex session '{session}' not found")));
+    Ok(names
+        .iter()
+        .filter_map(|(session, name)| rename_first_window(snapshot.live(session)?, name).err())
+        .collect())
+}
+
+/// Name the session's first window `window_name`, unless it already has
+/// that name or is a review session's tuicr window, which tuicr finds by
+/// its name.
+fn rename_first_window(session: &Session, window_name: &str) -> Result<(), AppError> {
+    let Some(window) = session.windows.first() else {
+        return Ok(());
     };
-    if window.label == window_name {
+    if window.label == window_name || window.label == "tuicr" {
         return Ok(());
     }
     rex(&[
         "window",
         "rename",
         "-s",
-        found.session_id.as_str(),
+        session.session_id.as_str(),
         window.window_id.as_str(),
         window_name,
     ])?;
@@ -670,6 +702,139 @@ fn select_args(session_id: &str, active_window_id: Option<&str>) -> Vec<String> 
         args.push(format!("window_id={window}"));
     }
     args
+}
+
+/// An `OSC 7501` program-status report marking record `id` blocked, which
+/// Rex shows on the board's tab and session. Writing it to the board's own
+/// terminal is enough; Rex drops blocked records when bork exits.
+pub fn blocked_status(id: &str, title: &str, message: &str) -> String {
+    format!(
+        "\x1b]7501;state=blocked:app=bork:id={}:title={}:msg={}\x1b\\",
+        status_id(id),
+        base64(title.as_bytes()),
+        base64(message.as_bytes())
+    )
+}
+
+/// An `OSC 7501` report removing record `id`.
+pub fn clear_status(id: &str) -> String {
+    format!("\x1b]7501;state=clear:id={}\x1b\\", status_id(id))
+}
+
+/// Record ids allow only `[A-Za-z0-9_.,+/=-]`.
+fn status_id(id: &str) -> String {
+    id.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "_.,+/=-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+/// An agent session's place in the Rex sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SidebarEntry {
+    pub session: String,
+    pub collapsed: bool,
+}
+
+/// Order the agent sessions in Rex's sidebar as `entries` lists them, right
+/// after the board's session, and collapse or expand each one. Sessions that
+/// aren't in `entries` keep their place.
+pub fn arrange_sidebar(entries: &[SidebarEntry]) -> Result<(), AppError> {
+    let snapshot = Snapshot::load()?;
+    let board = snapshot.board().map(|board| board.session_id.clone());
+    let wanted: Vec<(&str, bool)> = entries
+        .iter()
+        .filter_map(|entry| {
+            let session = snapshot.live(&entry.session)?;
+            Some((session.session_id.as_str(), entry.collapsed))
+        })
+        .collect();
+
+    let mut moves = Vec::new();
+    if let Some(board) = &board {
+        let order: Vec<&str> = snapshot
+            .sessions
+            .iter()
+            .map(|s| s.session_id.as_str())
+            .collect();
+        let ids: Vec<&str> = wanted.iter().map(|(id, _)| *id).collect();
+        moves = plan_moves(&order, board, &ids);
+    }
+    if moves.is_empty() && wanted.is_empty() {
+        return Ok(());
+    }
+
+    let client = board_client(board.as_deref())?;
+    let script = sidebar_script(&moves, &wanted);
+    rex(&["-C", client.as_str(), "do", "-e", script.as_str()])?;
+    Ok(())
+}
+
+/// One Lua script that applies every sidebar move and collapse, so a
+/// reorder costs one `rex` process instead of one per session.
+fn sidebar_script(moves: &[(&str, Option<&str>)], collapse: &[(&str, bool)]) -> String {
+    let mut script = String::new();
+    for (session, before) in moves {
+        let before = before.map_or(String::new(), |b| {
+            format!(", before_session_id = {}", lua_string(b))
+        });
+        script.push_str(&format!(
+            "rex.call(\"session.move\", {{ session_id = {}{before} }})\n",
+            lua_string(session)
+        ));
+    }
+    for (session, collapsed) in collapse {
+        let action = if *collapsed {
+            "session.collapse"
+        } else {
+            "session.expand"
+        };
+        script.push_str(&format!(
+            "rex.client.queue(\"{action}\", {{ session_id = {} }})\n",
+            lua_string(session)
+        ));
+    }
+    script
+}
+
+fn lua_string(text: &str) -> String {
+    let mut out = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '\n' => out.push_str("\\n"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Moves that put `wanted` right after `board`, in order: each as
+/// `(session, before)`, where `before` is the session to place it in front
+/// of (`None` for the end). Empty when they're already there.
+fn plan_moves<'a>(
+    order: &[&'a str],
+    board: &str,
+    wanted: &[&'a str],
+) -> Vec<(&'a str, Option<&'a str>)> {
+    let Some(board_at) = order.iter().position(|id| *id == board) else {
+        return Vec::new();
+    };
+    let after_board = &order[board_at + 1..];
+    if after_board.starts_with(wanted) {
+        return Vec::new();
+    }
+    let anchor = after_board.iter().find(|id| !wanted.contains(id)).copied();
+    wanted.iter().map(|id| (*id, anchor)).collect()
 }
 
 /// What a `rex events --json` line is about.
@@ -1120,6 +1285,22 @@ mod tests {
     }
 
     #[test]
+    fn sidebar_script_batches_moves_and_collapses() {
+        let script = sidebar_script(
+            &[("s:a", Some("s:b")), ("s:c", None)],
+            &[("s:a", true), ("s:c", false)],
+        );
+        assert_eq!(
+            script,
+            "rex.call(\"session.move\", { session_id = \"s:a\", before_session_id = \"s:b\" })\n\
+             rex.call(\"session.move\", { session_id = \"s:c\" })\n\
+             rex.client.queue(\"session.collapse\", { session_id = \"s:a\" })\n\
+             rex.client.queue(\"session.expand\", { session_id = \"s:c\" })\n"
+        );
+        assert_eq!(lua_string("a\"b"), "\"a\\\"b\"");
+    }
+
+    #[test]
     fn a_long_lived_child_does_not_keep_other_pipes_open() {
         // Another thread's pipe, caught before it was marked close-on-exec.
         let mut fds = [0; 2];
@@ -1384,7 +1565,8 @@ mod tests {
             new_session_args(
                 "proj-proj-1",
                 Path::new("/w"),
-                &[("BORK_SESSION", "proj-proj-1")]
+                &[("BORK_SESSION", "proj-proj-1")],
+                None
             ),
             [
                 "new",
@@ -1394,6 +1576,10 @@ mod tests {
                 "--env",
                 "BORK_SESSION=proj-proj-1"
             ]
+        );
+        assert_eq!(
+            new_session_args("proj-review", Path::new("/w"), &[], Some("tuicr")),
+            ["new", "proj-review", "-c", "/w", "--window", "tuicr"]
         );
     }
 
@@ -1405,6 +1591,38 @@ mod tests {
         assert_eq!(program_under_shells(100, "bash", &table), "tool");
         assert_eq!(program_under_shells(101, "claude", &table), "claude");
         assert_eq!(program_under_shells(200, "zsh", &table), "zsh");
+    }
+
+    #[test]
+    fn sidebar_moves_put_agents_right_after_the_board() {
+        let order = ["other", "agent-2", "board", "notes", "agent-1"];
+        assert_eq!(
+            plan_moves(&order, "board", &["agent-1", "agent-2"]),
+            [("agent-1", Some("notes")), ("agent-2", Some("notes"))]
+        );
+        let settled = ["other", "board", "agent-1", "agent-2", "notes"];
+        assert!(plan_moves(&settled, "board", &["agent-1", "agent-2"]).is_empty());
+        assert_eq!(
+            plan_moves(
+                &["board", "agent-2", "agent-1"],
+                "board",
+                &["agent-1", "agent-2"]
+            ),
+            [("agent-1", None), ("agent-2", None)]
+        );
+        assert!(plan_moves(&["agent-1"], "board", &["agent-1"]).is_empty());
+    }
+
+    #[test]
+    fn status_reports_follow_osc_7501() {
+        assert_eq!(
+            blocked_status("proj/x 1", "f", "fo"),
+            "\x1b]7501;state=blocked:app=bork:id=proj/x_1:title=Zg==:msg=Zm8=\x1b\\"
+        );
+        assert_eq!(
+            clear_status("proj/x-1"),
+            "\x1b]7501;state=clear:id=proj/x-1\x1b\\"
+        );
     }
 
     #[test]
@@ -1434,6 +1652,55 @@ mod tests {
     fn option_files_have_safe_names() {
         assert_eq!(file_safe("window:01a2-x"), "window_01a2-x");
         assert_eq!(file_safe("@bork-tuicr-mode"), "_bork-tuicr-mode");
+    }
+
+    /// Drives a real Rex server and the Rex app (needs Remote Control):
+    /// orders throwaway sessions after a throwaway board.
+    #[test]
+    #[ignore]
+    fn live_sidebar_arrangement() {
+        let tag = std::process::id();
+        let cwd = std::env::temp_dir();
+        let names = [
+            format!("bork-test-board-{tag}"),
+            format!("bork-test-b-{tag}"),
+            format!("bork-test-a-{tag}"),
+        ];
+        for name in &names {
+            create_session_with_env(name, &cwd, &[]).unwrap();
+        }
+        let snapshot = Snapshot::load().unwrap();
+        let board_block = snapshot.live(&names[0]).unwrap().windows[0].blocks[0].clone();
+        std::env::set_var(REX_BLOCK_ENV, &board_block);
+
+        let entries = [
+            SidebarEntry {
+                session: names[2].clone(),
+                collapsed: false,
+            },
+            SidebarEntry {
+                session: names[1].clone(),
+                collapsed: true,
+            },
+        ];
+        let result = arrange_sidebar(&entries);
+
+        let labels: Vec<String> = Snapshot::load()
+            .unwrap()
+            .sessions
+            .into_iter()
+            .map(|s| s.label)
+            .filter(|label| label.ends_with(&format!("-{tag}")))
+            .collect();
+        std::env::remove_var(REX_BLOCK_ENV);
+        for name in &names {
+            let _ = kill_session(name);
+        }
+        result.unwrap();
+        assert_eq!(
+            labels,
+            [names[0].clone(), names[2].clone(), names[1].clone()]
+        );
     }
 
     /// Drives a real Rex server: creates and kills a throwaway session.
@@ -1479,7 +1746,8 @@ mod tests {
         assert_eq!(window_option(&tuicr, "@mode").as_deref(), Some("pr-7"));
         respawn_pane(&tuicr, &cwd).unwrap();
         select_window(&name, "tuicr").unwrap();
-        rename_window(&name, "review").unwrap();
+        let renamed = rename_windows(&[(name.clone(), "review".to_string())]).unwrap();
+        assert!(renamed.is_empty(), "{renamed:?}");
         assert_eq!(window_ids(&name, "review").unwrap().len(), 1);
 
         assert!(!pane_pids(&name).unwrap().is_empty());
