@@ -947,6 +947,71 @@ pub fn watch_sessions(
 }
 
 // ---------------------------------------------------------------------------
+// Listening ports, from Rex's per-terminal `ports` method.
+
+/// Lists the TCP ports every terminal's programs listen on, per session.
+const PORTS_SCRIPT: &str = r#"
+local terminal = "com.superlogical.terminal"
+local out = {}
+for _, s in ipairs(rex.call("session.list").sessions or {}) do
+  rex.call("session.attach", { session_id = s.session_id })
+  local view = rex.call("session.view", { session_id = s.session_id })
+  rex.call("session.detach", { session_id = s.session_id })
+  local ports = {}
+  for _, w in ipairs(view.windows or {}) do
+    for _, layer in ipairs(w.layers or {}) do
+      for _, b in ipairs(layer.blocks or {}) do
+        local r = rex.block.call(terminal, "ports", { session_id = s.session_id, block_id = b.block_id })
+        for _, p in ipairs(r and r.ports or {}) do
+          table.insert(ports, { port = p.port, pid = p.pid })
+        end
+      end
+    end
+  end
+  table.insert(out, { label = s.label, ports = ports })
+end
+return { sessions = out }
+"#;
+
+#[derive(Debug, Default, Deserialize)]
+struct PortsSnapshot {
+    #[serde(default, deserialize_with = "list_or_empty_object")]
+    sessions: Vec<SessionPorts>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionPorts {
+    label: String,
+    #[serde(default, deserialize_with = "list_or_empty_object")]
+    ports: Vec<ListeningPort>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ListeningPort {
+    port: u16,
+    #[serde(default)]
+    pid: Option<u32>,
+}
+
+/// Listening `(port, pid)` pairs by session label.
+pub type SessionPortMap = HashMap<String, Vec<(u16, Option<u32>)>>;
+
+/// Every session's listening `(port, pid)` pairs, keyed by session label.
+pub fn listening_ports() -> Result<SessionPortMap, AppError> {
+    let output = rex(&["do", "--json", "-e", PORTS_SCRIPT])?;
+    let snapshot: PortsSnapshot = serde_json::from_str(&output)
+        .map_err(|e| AppError::Rex(format!("unexpected rex ports output: {e}")))?;
+    Ok(snapshot
+        .sessions
+        .into_iter()
+        .map(|session| {
+            let ports = session.ports.into_iter().map(|p| (p.port, p.pid)).collect();
+            (session.label, ports)
+        })
+        .collect())
+}
+
+// ---------------------------------------------------------------------------
 // Agent status from Rex's program status records (OSC 7501).
 //
 // Claude Code and Pi report what they are doing to their terminal, and Rex
@@ -1298,6 +1363,16 @@ mod tests {
              rex.client.queue(\"session.expand\", { session_id = \"s:c\" })\n"
         );
         assert_eq!(lua_string("a\"b"), "\"a\\\"b\"");
+    }
+
+    #[test]
+    fn ports_snapshot_parses_with_empty_lua_tables() {
+        let snapshot: PortsSnapshot = serde_json::from_str(
+            r#"{"sessions":[{"label":"a","ports":[{"port":3000,"pid":7}]},{"label":"b","ports":{}}]}"#,
+        )
+        .unwrap();
+        assert_eq!(snapshot.sessions[0].ports[0].port, 3000);
+        assert!(snapshot.sessions[1].ports.is_empty());
     }
 
     #[test]

@@ -811,7 +811,11 @@ enum BackupCommand {
 #[derive(Subcommand)]
 enum ProjectCommand {
     /// List all registered projects
-    List,
+    List {
+        /// Print the registry as JSON: name, path and (when renamed) label
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Register a project (defaults to current directory)
     Add {
@@ -1567,10 +1571,12 @@ fn format_size(bytes: u64) -> String {
 
 fn run_project_command(command: ProjectCommand) -> anyhow::Result<()> {
     match command {
-        ProjectCommand::List => {
+        ProjectCommand::List { json } => {
             global_config::prune_stale_projects();
             let projects = global_config::list_projects();
-            if projects.is_empty() {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&projects)?);
+            } else if projects.is_empty() {
                 println!("No projects registered.");
                 println!("Run 'bork init' or 'bork project add' to register a project.");
             } else {

@@ -133,7 +133,7 @@ bork --help
 | `bork install` | Install agent status hooks |
 | `bork worktree <id> [slug]` | Create a git worktree for an issue |
 | `bork uninstall` | Remove agent status hooks |
-| `bork project list` | List all registered projects |
+| `bork project list [--json]` | List all registered projects (`--json`: name, path and sidebar label) |
 | `bork project add [path]` | Register a project (defaults to current directory) |
 | `bork project remove [path]` | Unregister a project |
 | `bork issue list` | List all issues (`--json` for structured output) |
@@ -199,7 +199,7 @@ Bork ships with hooks that report agent status (Idle, Busy, Waiting, Error) back
 - **Pi**: Installs a status extension to `~/.pi/agent/extensions/bork-status.ts`
 - **Cursor**: Installs nothing, on purpose. `cursor-agent` never fires a `stop` event, so there is no Idle signal, and hooks that only ever write Busy would leave every Cursor card stuck on Busy (bork never expires an old status). With no status file, bork shows a live Cursor session as Idle instead.
 
-`bork install` also deploys the `worktree` and `bork-cli` skills into the project at `.claude/skills/` (Claude Code) and `.agents/skills/` (the cross-agent standard read by Pi and others). When `multiplexer` is `rex` or `auto` and `rex` is on `PATH`, it adds the [Rex Ctrl+q binding](#rex-terminal-experimental) to Rex's `init.lua` as well.
+`bork install` also deploys the `worktree` and `bork-cli` skills into the project at `.claude/skills/` (Claude Code) and `.agents/skills/` (the cross-agent standard read by Pi and others). When `multiplexer` is `rex` or `auto` and `rex` is on `PATH`, it adds the [Rex Ctrl+q binding and palette actions](#rex-terminal-experimental) to Rex's `init.lua` as well.
 
 These are installed automatically by `bork init`. Use `bork install` / `bork uninstall` to manage them manually.
 
@@ -487,11 +487,11 @@ Or run `bork config set multiplexer auto --global`. Any other value means tmux.
 
 With Rex, bork runs straight in your Rex tab without the `bork-tui` wrapper session. Each card's agent gets its own Rex session, with its first tab named after the card, and opening a card switches the Rex app to that session. The board keeps Rex's sidebar in step (agent sessions right after the board's session, in column order, Done collapsed), and reports cards that need you as blocked tasks on the board's tab (`OSC 7501`), so Rex marks the board in its session picker and tab header.
 
-Rex tells bork when sessions change, so the session list refreshes at once (with a 30s poll as a safety net). Claude Code and Pi report their state to their terminal (`OSC 7501`), and bork reads those reports on top of its hook files, so their cards' status comes from the agent itself.
+Rex tells bork when sessions change, so the session list refreshes at once (with a 30s poll as a safety net). Claude Code and Pi report their state to their terminal (`OSC 7501`), and bork reads those reports on top of its hook files, so their cards' status comes from the agent itself. Port badges come from each Rex terminal's own ports report.
 
-`bork install` writes a marked block into Rex's `init.lua` (`REX_CONFIG`, else `~/.config/rex/init.lua`) and reloads Rex's config; `bork uninstall` removes it. The block ([`src/external/rex_board.lua`](src/external/rex_board.lua)) binds Ctrl+q to switch back to the board's session, which bork records in `~/.config/bork/rex-board-session`. If the file already defines `bork_board` outside the block, `bork install` leaves it alone.
+`bork install` writes a marked block into Rex's `init.lua` (`REX_CONFIG`, else `~/.config/rex/init.lua`) and reloads Rex's config; `bork uninstall` removes it. The block ([`src/external/rex_board.lua`](src/external/rex_board.lua)) binds Ctrl+q to switch back to the board's session, which bork records in `~/.config/bork/rex-board-session`, and adds two palette actions: `New bork Card…` and `bork Card Actions…` (from an agent session: open its PR, or move the card). The actions run the `bork` on your shell's `PATH` when `bork install` runs (else the binary that ran it), since Rex.app's `PATH` may not find it; `bork install` prints which. If the file already defines `bork_board` outside the block, `bork install` leaves it alone.
 
-Requirements and limits: the `rex` CLI must be on `PATH`, and Rex.app needs Remote Control turned on (Settings → General) so bork can switch it to a card's session. Sessions started under tmux aren't visible to a Rex board, and the other way round. Listening ports aren't supported with Rex yet. With `auto`, each bork process picks for itself, so a `bork issue start` run outside Rex starts its agent in tmux; use `rex` if you also run bork from other terminals.
+Requirements and limits: the `rex` CLI must be on `PATH`, and Rex.app needs Remote Control turned on (Settings → General) so bork can switch it to a card's session. Sessions started under tmux aren't visible to a Rex board, and the other way round. With `auto`, each bork process picks for itself, so a `bork issue start` run outside Rex starts its agent in tmux; use `rex` if you also run bork from other terminals.
 
 ### Worktree Setup & Teardown Scripts
 

@@ -15,16 +15,22 @@ const END: &str = "-- <<< bork <<<";
 
 /// Ctrl+q in an agent session switches back to the board session that bork
 /// records in `rex-board-session`; on the board it passes Ctrl+q through so
-/// bork can close its modals.
+/// bork can close its modals. Also adds the `New bork Card…` and `bork Card
+/// Actions…` palette actions.
 const BINDING: &str = include_str!("rex_board.lua");
 
-/// The binding block's Lua, reading the board session from `board_file`,
-/// resolved here because Rex.app may not see the shell's
-/// `XDG_CONFIG_HOME`.
-fn binding(board_file: &Path) -> String {
-    let path = board_file.to_string_lossy();
-    let quoted = format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""));
-    BINDING.replace("BORK_BOARD_FILE", &quoted)
+/// The binding block's Lua, reading the board session from `board_file`
+/// and running `bork_exe`, both resolved here because Rex.app may not see
+/// the shell's `XDG_CONFIG_HOME` or `PATH`.
+fn binding(board_file: &Path, bork_exe: &Path) -> String {
+    BINDING
+        .replace("BORK_BOARD_FILE", &lua_path(board_file))
+        .replace("BORK_EXE", &lua_path(bork_exe))
+}
+
+fn lua_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    format!("\"{}\"", path.replace('\\', "\\\\").replace('"', "\\\""))
 }
 
 /// Rex's config file: `REX_CONFIG`, else `rex/init.lua` in the config dir.
@@ -58,7 +64,11 @@ pub fn install_board_binding() -> anyhow::Result<()> {
     };
     let board_file =
         crate::global_config::global_config_dir().join(crate::external::rex::BOARD_SESSION_FILE);
-    let Some(updated) = with_block(&existing, &binding(&board_file)) else {
+    let bork_exe = match bork_on_path(std::env::var_os("PATH")) {
+        Some(path) => path,
+        None => std::env::current_exe()?,
+    };
+    let Some(updated) = with_block(&existing, &binding(&board_file, &bork_exe)) else {
         println!(
             "  Rex Ctrl+q binding: {} already defines bork_board (skipped)",
             path.display()
@@ -74,8 +84,26 @@ pub fn install_board_binding() -> anyhow::Result<()> {
     }
     crate::config::atomic_write(&path, updated.as_bytes())?;
     reload();
-    println!("  Rex Ctrl+q binding installed in {}", path.display());
+    println!(
+        "  Rex Ctrl+q binding installed in {} (runs {})",
+        path.display(),
+        bork_exe.display()
+    );
     Ok(())
+}
+
+/// The `bork` the shell's `PATH` finds. Preferred over the running binary,
+/// which can be a worktree's debug build that goes away with the worktree.
+/// Relative entries are skipped: Rex would resolve them against its own
+/// working directory.
+fn bork_on_path(paths: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    std::env::split_paths(&paths?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("bork"))
+        .find(|path| {
+            fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
 }
 
 /// Remove the binding block, if bork wrote one.
@@ -141,6 +169,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_config_runs_the_bork_on_path() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (plain, bin) = (dir.path().join("plain"), dir.path().join("bin"));
+        fs::create_dir_all(&plain).unwrap();
+        fs::create_dir_all(&bin).unwrap();
+        // Not executable, so not the one PATH would run.
+        fs::write(plain.join("bork"), "").unwrap();
+        let bork = bin.join("bork");
+        fs::write(&bork, "").unwrap();
+        fs::set_permissions(&bork, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let paths = std::env::join_paths([&plain, &bin]).unwrap();
+        assert_eq!(bork_on_path(Some(paths)), Some(bork));
+        assert_eq!(bork_on_path(Some(plain.into_os_string())), None);
+        // A relative entry that does hold an executable `bork` is still
+        // skipped, so the absolute one after it wins.
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir_all(&elsewhere).unwrap();
+        let other = elsewhere.join("bork");
+        fs::write(&other, "").unwrap();
+        fs::set_permissions(&other, fs::Permissions::from_mode(0o755)).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let up: PathBuf = cwd.components().skip(1).map(|_| "..").collect();
+        let relative = up.join(elsewhere.strip_prefix("/").unwrap());
+        assert!(relative.is_relative() && relative.join("bork").is_file());
+        let paths = std::env::join_paths([&relative, &bin]).unwrap();
+        assert_eq!(bork_on_path(Some(paths)), Some(bin.join("bork")));
+        assert_eq!(bork_on_path(None), None);
+    }
+
+    #[test]
     fn adds_block_to_empty_config() {
         let updated = with_block("", BINDING).unwrap();
         assert!(updated.starts_with(BEGIN));
@@ -167,11 +227,15 @@ mod tests {
 
     #[test]
     fn the_board_file_path_is_written_into_the_block() {
-        let block = binding(Path::new("/Users/a \"b\"/bork/rex-board-session"));
+        let block = binding(
+            Path::new("/Users/a \"b\"/bork/rex-board-session"),
+            Path::new("/opt/bin/bork"),
+        );
         assert!(
             block.contains(r#"local bork_board_file = "/Users/a \"b\"/bork/rex-board-session""#)
         );
-        assert!(!block.contains("BORK_BOARD_FILE"));
+        assert!(block.contains(r#"return "/opt/bin/bork""#));
+        assert!(!block.contains("BORK_BOARD_FILE") && !block.contains("BORK_EXE"));
     }
 
     #[test]
