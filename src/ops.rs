@@ -803,14 +803,14 @@ pub fn attach_linear(
     link: crate::types::LinkedLinear,
 ) -> anyhow::Result<Issue> {
     config::with_state_lock(project_root, || {
-        attach_linear_locked(project_root, issue_id, linear_identifier)
+        attach_linear_locked(project_root, issue_id, link)
     })
 }
 
 fn attach_linear_locked(
     project_root: &Path,
     issue_id: &str,
-    linear_identifier: &str,
+    link: crate::types::LinkedLinear,
 ) -> anyhow::Result<Issue> {
     let mut state = config::load_state(project_root);
 
