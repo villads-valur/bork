@@ -16,11 +16,14 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
 use crate::error::AppError;
 use crate::external::{ports, process};
+use crate::types::{AgentStatus, AgentStatusInfo};
 
 /// Rex sets this in every terminal it opens. It names the block (pane).
 const REX_BLOCK_ENV: &str = "REX_BLOCK";
@@ -669,6 +672,347 @@ fn select_args(session_id: &str, active_window_id: Option<&str>) -> Vec<String> 
     args
 }
 
+/// What a `rex events --json` line is about.
+#[derive(Debug, PartialEq, Eq)]
+enum EventKind {
+    /// Sessions, their labels or their windows changed.
+    Structure,
+    /// A program in some terminal reported or dropped a status.
+    Status,
+    Other,
+}
+
+fn classify_event(line: &str) -> EventKind {
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+        return EventKind::Other;
+    };
+    match value["type"].as_str() {
+        Some("session_created" | "session_destroyed" | "session_label_changed") => {
+            EventKind::Structure
+        }
+        Some("session_event") => {
+            let event = &value["payload"]["event"];
+            match event["type"].as_str() {
+                Some("session_label_changed" | "session_view_changed") => EventKind::Structure,
+                Some("block_event")
+                    if event["payload"]["name"]
+                        .as_str()
+                        .is_some_and(|name| name.starts_with("program_status")) =>
+                {
+                    EventKind::Status
+                }
+                _ => EventKind::Other,
+            }
+        }
+        _ => EventKind::Other,
+    }
+}
+
+/// Close every fd but stdio in `command`'s child before it execs. Another
+/// thread can be starting a process at the same moment, and on macOS its
+/// pipes are open without close-on-exec for a short while. A long-lived
+/// child that inherits one keeps it open, and whoever reads that pipe never
+/// sees EOF: `rex events` once held a snapshot's stdout this way, and the
+/// session poller hung for good.
+fn without_inherited_fds(command: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    // Read the limit here: the child may only make async-signal-safe calls.
+    let max_fd = match unsafe { libc::sysconf(libc::_SC_OPEN_MAX) } {
+        n if n > 0 => n.min(65_536) as libc::c_int,
+        _ => 1024,
+    };
+    // SAFETY: the hook only calls close(2), which is async-signal-safe.
+    unsafe {
+        command.pre_exec(move || {
+            for fd in 3..max_fd {
+                libc::close(fd);
+            }
+            Ok(())
+        });
+    }
+}
+
+/// Follow `rex events` and send `()` on `wake` whenever sessions or their
+/// windows change, so the session poller refreshes at once. Program status
+/// reports refresh the native agent statuses (see `overlay_native_statuses`).
+/// Reconnects when the stream ends, and stops when `wake` is closed.
+pub fn watch_sessions(
+    wake: std::sync::mpsc::Sender<()>,
+    suspended: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    use std::io::{BufRead, BufReader};
+    let (status_tx, status_rx) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || native_status_loop(&status_rx, &suspended));
+    std::thread::spawn(move || {
+        let mut backoff = std::time::Duration::from_secs(1);
+        loop {
+            let mut command = Command::new("rex");
+            command
+                .args(["--autostart=false", "events", "--all", "--json"])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            without_inherited_fds(&mut command);
+            let child = command.spawn();
+            if let Ok(mut child) = child {
+                if let Some(stdout) = child.stdout.take() {
+                    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                        backoff = std::time::Duration::from_secs(1);
+                        let sent = match classify_event(&line) {
+                            EventKind::Structure => wake.send(()).is_ok(),
+                            EventKind::Status => status_tx.send(()).is_ok(),
+                            EventKind::Other => true,
+                        };
+                        if !sent {
+                            let _ = child.kill();
+                            return;
+                        }
+                    }
+                }
+                let _ = child.wait();
+            }
+            // The stream dropped: refresh once, then retry with backoff.
+            if wake.send(()).is_err() || status_tx.send(()).is_err() {
+                return;
+            }
+            std::thread::sleep(backoff);
+            backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Agent status from Rex's program status records (OSC 7501).
+//
+// Claude Code and Pi report what they are doing to their terminal, and Rex
+// keeps the records. Reading them replaces the hook files for those agents:
+// the file worker overlays the latest native statuses on what it read.
+
+/// Reads every session's first terminal (where its agent runs) and returns
+/// the program status records it holds.
+const STATUS_SCRIPT: &str = r#"
+local terminal = "com.superlogical.terminal"
+local out = {}
+for _, s in ipairs(rex.call("session.list").sessions or {}) do
+  rex.call("session.attach", { session_id = s.session_id })
+  local view = rex.call("session.view", { session_id = s.session_id })
+  rex.call("session.detach", { session_id = s.session_id })
+  local w = (view.windows or {})[1]
+  local layer = w and (w.layers or {})[1]
+  local b = layer and (layer.blocks or {})[1]
+  if b then
+    local r = rex.block.call(terminal, "program_status", { session_id = s.session_id, block_id = b.block_id })
+    table.insert(out, { label = s.label, records = r and r.records or {} })
+  end
+end
+return { sessions = out }
+"#;
+
+#[derive(Debug, Default, Deserialize)]
+struct StatusSnapshot {
+    #[serde(default, deserialize_with = "list_or_empty_object")]
+    sessions: Vec<SessionStatus>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionStatus {
+    label: String,
+    #[serde(default, deserialize_with = "list_or_empty_object")]
+    records: Vec<StatusRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+struct StatusRecord {
+    state: String,
+    kind: Option<String>,
+    msg: Option<String>,
+}
+
+/// The agent status a terminal's records add up to: the one that needs the
+/// user most wins. `None` when nothing is reported.
+fn native_status(records: &[StatusRecord]) -> Option<AgentStatus> {
+    let rank = |status: AgentStatus| match status {
+        AgentStatus::WaitingPermission | AgentStatus::WaitingInput => 3,
+        AgentStatus::Error => 2,
+        AgentStatus::Busy => 1,
+        _ => 0,
+    };
+    records
+        .iter()
+        .filter_map(|record| match record.state.as_str() {
+            "blocked" => Some(match record.kind.as_deref() {
+                Some("permission") => AgentStatus::WaitingPermission,
+                _ => AgentStatus::WaitingInput,
+            }),
+            "error" => Some(AgentStatus::Error),
+            "working" => Some(AgentStatus::Busy),
+            "done" | "idle" => Some(AgentStatus::Idle),
+            _ => None,
+        })
+        .max_by_key(|status| rank(*status))
+}
+
+/// Widest activity text taken from a status message, in terminal columns.
+const MAX_ACTIVITY_WIDTH: usize = 28;
+
+/// The card activity the records give. A working agent's message says what
+/// it is doing. A blocked record names its prompt (message, else kind), so
+/// the wait isn't taken for a leftover hook file, which has no activity.
+fn native_activity(records: &[StatusRecord]) -> Option<String> {
+    let text = |record: &StatusRecord| {
+        record
+            .msg
+            .as_deref()
+            .map(fit_activity)
+            .filter(|msg| !msg.is_empty())
+    };
+    if let Some(blocked) = records.iter().find(|record| record.state == "blocked") {
+        let kind = blocked.kind.as_deref().map(fit_activity);
+        let named = text(blocked).or(kind.filter(|kind| !kind.is_empty()));
+        return Some(named.unwrap_or_else(|| "blocked".to_string()));
+    }
+    records
+        .iter()
+        .filter(|record| record.state == "working")
+        .find_map(text)
+}
+
+/// `msg` without control characters, cut to `MAX_ACTIVITY_WIDTH` columns.
+/// Agents write these messages, so they are free text: wide characters
+/// count double, and an escape sequence would reach the terminal.
+fn fit_activity(msg: &str) -> String {
+    use ratatui::text::Span;
+    let clean: String = msg.chars().filter(|c| !c.is_control()).collect();
+    let clean = clean.trim();
+    if Span::raw(clean).width() <= MAX_ACTIVITY_WIDTH {
+        return clean.to_string();
+    }
+    let mut cut = String::new();
+    for c in clean.chars() {
+        cut.push(c);
+        if Span::raw(cut.as_str()).width() > MAX_ACTIVITY_WIDTH - 1 {
+            cut.pop();
+            break;
+        }
+    }
+    format!("{}…", cut.trim_end())
+}
+
+/// Latest native status per session label: the status, when it last changed
+/// (unix milliseconds) and what a working agent says it does.
+type NativeStatuses = HashMap<String, (AgentStatus, u64, Option<String>)>;
+
+fn native_statuses() -> &'static Mutex<NativeStatuses> {
+    static STATUSES: OnceLock<Mutex<NativeStatuses>> = OnceLock::new();
+    STATUSES.get_or_init(Default::default)
+}
+
+fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+fn refresh_native_statuses() -> Result<(), AppError> {
+    let output = rex(&["do", "--json", "-e", STATUS_SCRIPT])?;
+    let snapshot: StatusSnapshot = serde_json::from_str(&output)
+        .map_err(|e| AppError::Rex(format!("unexpected rex status output: {e}")))?;
+    let now = now_millis();
+    let mut statuses = native_statuses().lock().unwrap_or_else(|e| e.into_inner());
+    let previous = std::mem::take(&mut *statuses);
+    for session in snapshot.sessions {
+        let Some(status) = native_status(&session.records) else {
+            continue;
+        };
+        let since = match previous.get(&session.label) {
+            Some((old, since, _)) if *old == status => *since,
+            _ => now,
+        };
+        let activity = native_activity(&session.records);
+        statuses.insert(session.label, (status, since, activity));
+    }
+    Ok(())
+}
+
+/// Refresh once, then again on each signal (after a short pause that merges
+/// bursts) and at least every 10 seconds, never while `suspended` is set.
+fn native_status_loop(
+    signal: &std::sync::mpsc::Receiver<()>,
+    suspended: &std::sync::atomic::AtomicBool,
+) {
+    use std::sync::atomic::Ordering;
+    use std::sync::mpsc::RecvTimeoutError;
+    loop {
+        while suspended.load(Ordering::Relaxed) {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+        // Without fresh records, stale ones would pin cards to an old status.
+        if refresh_native_statuses().is_err() {
+            native_statuses()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clear();
+        }
+        match signal.recv_timeout(std::time::Duration::from_secs(10)) {
+            Ok(()) => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                while signal.try_recv().is_ok() {}
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// Lay the native statuses over the ones read from the hook files. A
+/// waiting status from the hooks stays when Rex also says waiting, because
+/// it can tell a plan approval from a permission prompt.
+pub fn overlay_native_statuses(statuses: &mut HashMap<String, AgentStatusInfo>) {
+    let native = native_statuses().lock().unwrap_or_else(|e| e.into_inner());
+    overlay(statuses, &native);
+}
+
+fn overlay(statuses: &mut HashMap<String, AgentStatusInfo>, native: &NativeStatuses) {
+    for (label, (status, since, activity)) in native.iter() {
+        match statuses.get_mut(label) {
+            // The hook's wait names its prompt (plan approval vs.
+            // permission), so it stays. One without an activity is an old
+            // leftover file, and Rex's live record replaces it.
+            Some(info)
+                if is_waiting(info.status)
+                    && is_waiting(*status)
+                    && info.activity.as_deref().is_some_and(|a| !a.is_empty()) => {}
+            Some(info) if info.status == *status => {
+                if activity.is_some() {
+                    info.activity.clone_from(activity);
+                }
+            }
+            Some(info) => {
+                info.status = *status;
+                info.activity.clone_from(activity);
+                info.updated_at = *since;
+            }
+            None => {
+                statuses.insert(
+                    label.clone(),
+                    AgentStatusInfo {
+                        status: *status,
+                        activity: activity.clone(),
+                        updated_at: *since,
+                    },
+                );
+            }
+        }
+    }
+}
+
+fn is_waiting(status: AgentStatus) -> bool {
+    matches!(
+        status,
+        AgentStatus::WaitingInput | AgentStatus::WaitingPermission | AgentStatus::WaitingApproval
+    )
+}
+
 #[derive(Debug, Deserialize)]
 struct ClientList {
     #[serde(default)]
@@ -773,6 +1117,211 @@ mod tests {
             ["session_id=session:a", "window_id=window:a2"]
         );
         assert_eq!(select_args("session:c", None), ["session_id=session:c"]);
+    }
+
+    #[test]
+    fn a_long_lived_child_does_not_keep_other_pipes_open() {
+        // Another thread's pipe, caught before it was marked close-on-exec.
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+
+        let mut command = Command::new("sleep");
+        command.arg("5");
+        without_inherited_fds(&mut command);
+        let mut child = command.spawn().unwrap();
+
+        // Once our write end is closed, the reader must see EOF while the
+        // child still runs: the child holds no copy of the write end.
+        unsafe { libc::close(write_fd) };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut byte = 0u8;
+            let n = unsafe { libc::read(read_fd, (&raw mut byte).cast(), 1) };
+            let _ = tx.send(n);
+        });
+        let read = rx.recv_timeout(std::time::Duration::from_secs(2));
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(read, Ok(0), "the child kept the pipe's write end open");
+    }
+
+    #[test]
+    fn events_are_classified() {
+        assert_eq!(
+            classify_event(r#"{"type":"session_created","payload":{}}"#),
+            EventKind::Structure
+        );
+        assert_eq!(
+            classify_event(
+                r#"{"type":"session_event","payload":{"session_id":"s","event":{"type":"session_view_changed","payload":{}}}}"#
+            ),
+            EventKind::Structure
+        );
+        assert_eq!(
+            classify_event(
+                r#"{"type":"session_event","payload":{"session_id":"s","event":{"type":"block_event","payload":{"name":"program_status_changed"}}}}"#
+            ),
+            EventKind::Status
+        );
+        assert_eq!(
+            classify_event(
+                r#"{"type":"session_event","payload":{"session_id":"s","event":{"type":"client_connected","payload":{}}}}"#
+            ),
+            EventKind::Other
+        );
+        assert_eq!(classify_event("not json"), EventKind::Other);
+    }
+
+    fn record(state: &str, kind: Option<&str>) -> StatusRecord {
+        StatusRecord {
+            state: state.to_string(),
+            kind: kind.map(str::to_string),
+            msg: None,
+        }
+    }
+
+    #[test]
+    fn a_working_message_becomes_a_short_activity() {
+        let working = |msg: &str| StatusRecord {
+            state: "working".into(),
+            kind: None,
+            msg: Some(msg.into()),
+        };
+        assert_eq!(
+            native_activity(&[working("Running cargo test")]).as_deref(),
+            Some("Running cargo test")
+        );
+        let width = |text: &str| ratatui::text::Span::raw(text).width();
+        let long = native_activity(&[working("Running a very long command that goes on and on")]);
+        assert_eq!(long.as_deref().map(width), Some(MAX_ACTIVITY_WIDTH));
+        assert!(long.unwrap().ends_with('…'));
+        assert_eq!(native_activity(&[record("idle", None)]), None);
+    }
+
+    #[test]
+    fn activity_fits_the_card_in_columns_and_drops_control_characters() {
+        let width = |text: &str| ratatui::text::Span::raw(text).width();
+        let wide = fit_activity(&"検".repeat(40));
+        assert!(width(&wide) <= MAX_ACTIVITY_WIDTH, "{wide}");
+        assert!(wide.ends_with('…'));
+        assert_eq!(fit_activity("Reading\x1b[31m file\n"), "Reading[31m file");
+    }
+
+    #[test]
+    fn a_live_native_wait_replaces_an_old_hook_files_wait() {
+        let info = |status, activity: Option<&str>| AgentStatusInfo {
+            status,
+            activity: activity.map(str::to_string),
+            updated_at: 1,
+        };
+        let native = NativeStatuses::from([
+            (
+                "old".to_string(),
+                (AgentStatus::WaitingInput, 2, Some("question".to_string())),
+            ),
+            (
+                "plan".to_string(),
+                (AgentStatus::WaitingInput, 2, Some("question".to_string())),
+            ),
+        ]);
+        let mut statuses = HashMap::from([
+            ("old".to_string(), info(AgentStatus::WaitingApproval, None)),
+            (
+                "plan".to_string(),
+                info(AgentStatus::WaitingApproval, Some("ExitPlanMode")),
+            ),
+        ]);
+        overlay(&mut statuses, &native);
+        // The leftover file's approval wait gives way to Rex's live one.
+        assert_eq!(statuses["old"].status, AgentStatus::WaitingInput);
+        assert_eq!(statuses["old"].activity.as_deref(), Some("question"));
+        assert_eq!(statuses["old"].updated_at, 2);
+        // The hook's more specific wait and its activity stay.
+        assert_eq!(statuses["plan"].status, AgentStatus::WaitingApproval);
+        assert_eq!(statuses["plan"].activity.as_deref(), Some("ExitPlanMode"));
+    }
+
+    #[test]
+    fn a_native_wait_carries_an_activity() {
+        // Without one, a wait reads as a leftover hook file and shows Idle.
+        assert_eq!(
+            native_activity(&[record("blocked", Some("question"))]).as_deref(),
+            Some("question")
+        );
+        assert_eq!(
+            native_activity(&[record("blocked", None)]).as_deref(),
+            Some("blocked")
+        );
+        let asking = StatusRecord {
+            state: "blocked".into(),
+            kind: None,
+            msg: Some("Pick a database".into()),
+        };
+        assert_eq!(
+            native_activity(&[record("working", None), asking]).as_deref(),
+            Some("Pick a database")
+        );
+    }
+
+    #[test]
+    fn records_add_up_to_the_status_that_needs_you_most() {
+        assert_eq!(native_status(&[]), None);
+        assert_eq!(
+            native_status(&[record("done", None)]),
+            Some(AgentStatus::Idle)
+        );
+        assert_eq!(
+            native_status(&[record("working", None), record("idle", None)]),
+            Some(AgentStatus::Busy)
+        );
+        assert_eq!(
+            native_status(&[
+                record("working", None),
+                record("blocked", Some("permission"))
+            ]),
+            Some(AgentStatus::WaitingPermission)
+        );
+        assert_eq!(
+            native_status(&[record("blocked", Some("question"))]),
+            Some(AgentStatus::WaitingInput)
+        );
+        assert_eq!(
+            native_status(&[record("error", None)]),
+            Some(AgentStatus::Error)
+        );
+    }
+
+    #[test]
+    fn native_statuses_override_hook_files_but_keep_specific_waits() {
+        let info = |status| AgentStatusInfo {
+            status,
+            activity: Some("Bash".into()),
+            updated_at: 1,
+        };
+        *native_statuses().lock().unwrap() = HashMap::from([
+            ("a".to_string(), (AgentStatus::Idle, 9, None)),
+            ("b".to_string(), (AgentStatus::WaitingPermission, 9, None)),
+            (
+                "c".to_string(),
+                (AgentStatus::Busy, 9, Some("Running tests".to_string())),
+            ),
+            ("d".to_string(), (AgentStatus::Busy, 9, None)),
+        ]);
+        let mut statuses = HashMap::from([
+            ("a".to_string(), info(AgentStatus::Busy)),
+            ("b".to_string(), info(AgentStatus::WaitingApproval)),
+            ("c".to_string(), info(AgentStatus::Busy)),
+            ("d".to_string(), info(AgentStatus::Busy)),
+        ]);
+        overlay_native_statuses(&mut statuses);
+        assert_eq!(statuses["a"].status, AgentStatus::Idle);
+        assert_eq!(statuses["a"].activity, None);
+        assert_eq!(statuses["a"].updated_at, 9);
+        assert_eq!(statuses["b"].status, AgentStatus::WaitingApproval);
+        assert_eq!(statuses["c"].activity.as_deref(), Some("Running tests"));
+        assert_eq!(statuses["d"].activity.as_deref(), Some("Bash"));
+        native_statuses().lock().unwrap().clear();
     }
 
     #[test]
