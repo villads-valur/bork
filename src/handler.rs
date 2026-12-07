@@ -8,7 +8,7 @@ use crate::app::{
 };
 use crate::config::AppConfig;
 use crate::external::linear::LinearProject;
-use crate::external::{agent, browser, github, tmux, tuicr};
+use crate::external::{agent, browser, github, mux, tuicr};
 use crate::global_config::ReloadResult;
 use crate::input::Action;
 use crate::types::{
@@ -480,7 +480,7 @@ fn spawn_launches(
     issues: Vec<Issue>,
     config: AppConfig,
 ) -> Vec<(String, String)> {
-    // Guard against double-launch: tmux::session_exists inside the
+    // Guard against double-launch: mux::session_exists inside the
     // launch thread is check-then-act, so a second keypress before
     // the first launch completes would race it.
     let issues: Vec<Issue> = issues
@@ -852,7 +852,7 @@ fn handle_normal(
             let project_root = app.context_project(ctx).config.project_root.clone();
 
             thread::spawn(move || {
-                let result = match tmux::create_session(&session_name, &project_root) {
+                let result = match mux::create_session(&session_name, &project_root) {
                     Ok(()) => ActionResult {
                         message: format!("Terminal session '{}' ready", session_name),
                         session_to_open: Some(session_name),

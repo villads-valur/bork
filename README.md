@@ -199,7 +199,7 @@ Bork ships with hooks that report agent status (Idle, Busy, Waiting, Error) back
 - **Pi**: Installs a status extension to `~/.pi/agent/extensions/bork-status.ts`
 - **Cursor**: Installs nothing, on purpose. `cursor-agent` never fires a `stop` event, so there is no Idle signal, and hooks that only ever write Busy would leave every Cursor card stuck on Busy (bork never expires an old status). With no status file, bork shows a live Cursor session as Idle instead.
 
-`bork install` also deploys the `worktree` and `bork-cli` skills into the project at `.claude/skills/` (Claude Code) and `.agents/skills/` (the cross-agent standard read by Pi and others).
+`bork install` also deploys the `worktree` and `bork-cli` skills into the project at `.claude/skills/` (Claude Code) and `.agents/skills/` (the cross-agent standard read by Pi and others). When `multiplexer` is set to Rex and `rex` is on `PATH`, it adds the [Rex Ctrl+q binding](#rex-terminal-experimental) to Rex's `init.lua` as well.
 
 These are installed automatically by `bork init`. Use `bork install` / `bork uninstall` to manage them manually.
 
@@ -473,6 +473,21 @@ bork config set agent_kind claude --global # write to ~/.config/bork/config.toml
 ```
 
 A running TUI picks up project config changes within ~2 seconds. Restart bork after changing global defaults or the agent picker list.
+
+### Rex Terminal (experimental)
+
+bork can host agent sessions in [Rex](https://www.superlogical.com/rex) instead of tmux. Set it in the global config only, since it depends on the terminal app rather than the project:
+
+```toml
+# ~/.config/bork/config.toml
+multiplexer = "rex"   # "tmux" (default) or "rex"
+```
+
+With Rex, bork runs straight in your Rex tab without the `bork-tui` wrapper session. Each card's agent gets its own Rex session, and opening a card switches the Rex app to that session.
+
+`bork install` writes a marked block into Rex's `init.lua` (`REX_CONFIG`, else `~/.config/rex/init.lua`) and reloads Rex's config; `bork uninstall` removes it. The block ([`src/external/rex_board.lua`](src/external/rex_board.lua)) binds Ctrl+q to switch back to the board's session, which bork records in `~/.config/bork/rex-board-session`. If the file already defines `bork_board` outside the block, `bork install` leaves it alone.
+
+Requirements and limits: the `rex` CLI must be on `PATH`, and Rex.app needs Remote Control turned on (Settings → General) so bork can switch it to a card's session. Sessions started under tmux aren't visible to a Rex board, and the other way round. tuicr reviews and listening ports aren't supported with Rex yet.
 
 ### Worktree Setup & Teardown Scripts
 

@@ -84,6 +84,9 @@ src/
 │   └── keybindings.rs # KeyEvent → Action mapping (vim-style, per input mode)
 ├── external/
 │   ├── mod.rs
+│   ├── mux.rs        # Multiplexer facade: callers use this, not tmux.rs; picks tmux or Rex once per process (`multiplexer` global setting)
+│   ├── rex.rs        # Rex backend: sessions via the `rex` CLI, one Lua snapshot per query, card opening via session.select
+│   ├── rex_config.rs # `bork install`/`uninstall`: marked block from rex_board.lua in Rex's init.lua
 │   ├── tmux.rs       # Tmux session management
 │   ├── agent/        # Agent session launcher + provider registry
 │   │   ├── mod.rs    # Generic launcher, AgentProvider trait, AgentKind→provider dispatch, shared helpers
@@ -151,7 +154,7 @@ State lives in `.bork/` at the container root. Config is detected by walking up 
 
 ## Global State
 
-- `~/.config/bork/config.toml` — global config layer (agents allowlist, default_agent, default_mode, default_prompt, review_prompt, stack_review_prompt, orchestrator_prompt, setup_script, teardown_script, auto_import_reviews, auto_import_authored_prs, etc.). Same flat schema as `<project>/.bork/config.toml`; project values override global. `default_mode` (alias `agent_mode`) sets the default agent mode (plan/build/yolo) for new issues created via the TUI dialog or `bork issue create`/`bork issue start` when no `--mode` is given, and for imported cards (review/authored PRs, stacks, Linear, `bork worktree`), which go through `Project::new_issue`. Unset, new issues get yolo for agents that support it (claude, codex) and build for the rest (`ops::default_agent_mode`). Scalar keys can be read/written with `bork config get|set|list`.
+- `~/.config/bork/config.toml` — global config layer (agents allowlist, default_agent, default_mode, default_prompt, review_prompt, stack_review_prompt, orchestrator_prompt, setup_script, teardown_script, auto_import_reviews, auto_import_authored_prs, etc.). Same flat schema as `<project>/.bork/config.toml`; project values override global. `default_mode` (alias `agent_mode`) sets the default agent mode (plan/build/yolo) for new issues created via the TUI dialog or `bork issue create`/`bork issue start` when no `--mode` is given, and for imported cards (review/authored PRs, stacks, Linear, `bork worktree`), which go through `Project::new_issue`. Unset, new issues get yolo for agents that support it (claude, codex) and build for the rest (`ops::default_agent_mode`). Scalar keys can be read/written with `bork config get|set|list`. `multiplexer` (`tmux`, the default, or `rex`) is global-only and read once per process (`config::multiplexer_setting`, `external::mux::backend`).
 - `~/.config/bork/projects.json` — registry of all bork projects (auto-registered, auto-pruned). Its order is the sidebar order (Shift+J/K in the sidebar). Each entry's `name` follows the config `project_name`; an optional `label` holds a rename from the sidebar (Shift+R) and is shown in the sidebar, header, lane titles and terminal title. Issue IDs and tmux session names always use `project_name`. `--project` matches `name` or `label`. Removing from the sidebar (Shift+D, with a y/n prompt) only unregisters; files stay on disk.
 - `~/.config/bork/bork.pid` — flock-based single instance lock
 

@@ -5,7 +5,7 @@ use std::process::{Command, Stdio};
 use serde_json::Value;
 
 use crate::error::AppError;
-use crate::external::tmux;
+use crate::external::{mux, tmux};
 
 pub fn check_available() -> bool {
     Command::new("tuicr")
@@ -23,8 +23,19 @@ const SHELLS: &[&str] = &[
     "sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu",
 ];
 
+/// tuicr reviews open tmux windows, which the Rex backend doesn't offer yet.
+fn require_tmux() -> Result<(), AppError> {
+    if mux::backend() == mux::Backend::Rex {
+        return Err(AppError::Rex(
+            "tuicr reviews aren't supported with Rex yet".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Show tuicr in `session`, reusing its tuicr window when there is one.
 pub fn open_in_session(session: &str, cwd: &Path, pr: Option<u32>) -> Result<(), AppError> {
+    require_tmux()?;
     let Some(window) = tmux::window_ids(session, TUICR_WINDOW)?.into_iter().next() else {
         tmux::create_window(session, TUICR_WINDOW, cwd)?;
         start_tuicr(&format!("{session}:{TUICR_WINDOW}"), pr)?;
@@ -56,6 +67,7 @@ fn resume_tuicr(target: &str, cwd: &Path, pr: Option<u32>) -> Result<(), AppErro
 /// Create a fresh tmux session whose first window runs tuicr.
 /// Used when there is no agent session for the issue but the user wants to review.
 pub fn launch_review_session(session: &str, cwd: &Path, pr: Option<u32>) -> Result<(), AppError> {
+    require_tmux()?;
     tmux::create_session(session, cwd)?;
     tmux::rename_window(session, TUICR_WINDOW)?;
     start_tuicr(session, pr)
@@ -82,6 +94,7 @@ fn tuicr_cmd(pr: Option<u32>) -> String {
 }
 
 pub fn open_stack(session: &str, cwd: &Path, numbers: &[u32], alive: bool) -> Result<(), AppError> {
+    require_tmux()?;
     if !alive {
         tmux::create_session(session, cwd)?;
     }
