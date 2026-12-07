@@ -46,6 +46,33 @@ fn choose_backend(setting: Option<&str>, in_tmux: bool, in_rex: bool) -> Backend
     }
 }
 
+/// Wake the session poller whenever Rex reports a session change. No-op
+/// under tmux, which has no event stream.
+pub fn watch_sessions(wake: std::sync::mpsc::Sender<()>) {
+    if backend() == Backend::Rex {
+        rex::watch_sessions(wake);
+    }
+}
+
+/// Lay Rex's program status records over agent statuses read from the hook
+/// files. No-op under tmux, which has none.
+pub fn overlay_native_statuses(
+    statuses: &mut std::collections::HashMap<String, crate::types::AgentStatusInfo>,
+) {
+    if backend() == Backend::Rex {
+        rex::overlay_native_statuses(statuses);
+    }
+}
+
+/// How long the session poller sleeps between polls: Rex's event stream
+/// wakes it on changes, so it only needs a slow safety net.
+pub fn session_poll_interval() -> std::time::Duration {
+    match backend() {
+        Backend::Rex => std::time::Duration::from_secs(30),
+        Backend::Tmux => std::time::Duration::from_secs(2),
+    }
+}
+
 pub fn session_exists(name: &str) -> bool {
     match backend() {
         Backend::Tmux => tmux::session_exists(name),

@@ -13,7 +13,7 @@ Terminal kanban board for orchestrating OpenCode/Claude Code/Codex/Pi/Cursor cod
 ```
 Main Thread (50ms tick event loop)
 ├── Shared workers (one each, app-wide)
-│   ├── Tmux Session Worker (polls every 2s - one global `tmux list-sessions`)
+│   ├── Tmux Session Worker (polls every 2s - one global `tmux list-sessions`; under Rex every 30s, woken by a `rex events` follower)
 │   ├── Port Poll Worker (polls every 10s - listening TCP ports via lsof/ps)
 │   ├── Linear Worker (polls every 45s - assigned Linear issues + open projects, conditional on `linear` CLI)
 │   ├── tuicr Draft Worker (polls every 10s - unposted tuicr comments, conditional on `tuicr`)
@@ -85,7 +85,7 @@ src/
 ├── external/
 │   ├── mod.rs
 │   ├── mux.rs        # Multiplexer facade: callers use this, not tmux.rs; picks tmux or Rex once per process (`multiplexer` global setting)
-│   ├── rex.rs        # Rex backend: sessions via the `rex` CLI, one Lua snapshot per query, card opening via session.select
+│   ├── rex.rs        # Rex backend: sessions via the `rex` CLI, one Lua snapshot per query, native agent statuses from OSC 7501 records
 │   ├── rex_config.rs # `bork install`/`uninstall`: marked block from rex_board.lua in Rex's init.lua
 │   ├── tmux.rs       # Tmux session management
 │   ├── agent/        # Agent session launcher + provider registry
