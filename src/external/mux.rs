@@ -1,8 +1,8 @@
 //! The terminal multiplexer that hosts agent sessions. Callers use these
 //! functions instead of a specific backend: tmux (the default) or Rex.
 //!
-//! tmux-only behaviour, like the `bork-tui` wrapper session, popups and
-//! tuicr review windows, stays in `tmux` and isn't exposed here.
+//! tmux-only behaviour, like the `bork-tui` wrapper session and popups, stays
+//! in `tmux` and isn't exposed here.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -17,13 +17,16 @@ pub enum Backend {
 }
 
 /// The backend this process uses, picked once from the global config's
-/// `multiplexer` setting: `"rex"` uses Rex, anything else tmux.
+/// `multiplexer` setting and the terminal bork runs in.
 #[cfg(not(test))]
 pub fn backend() -> Backend {
     static BACKEND: std::sync::OnceLock<Backend> = std::sync::OnceLock::new();
-    *BACKEND.get_or_init(|| match crate::config::multiplexer_setting().as_deref() {
-        Some("rex") => Backend::Rex,
-        _ => Backend::Tmux,
+    *BACKEND.get_or_init(|| {
+        choose_backend(
+            crate::config::multiplexer_setting().as_deref(),
+            std::env::var_os("TMUX").is_some(),
+            rex::current_block().is_some(),
+        )
     })
 }
 
@@ -31,6 +34,16 @@ pub fn backend() -> Backend {
 #[cfg(test)]
 pub fn backend() -> Backend {
     Backend::Tmux
+}
+
+/// `"rex"` always uses Rex. `"auto"` uses Rex inside a Rex terminal that
+/// isn't itself running tmux. Anything else, or no setting, uses tmux.
+fn choose_backend(setting: Option<&str>, in_tmux: bool, in_rex: bool) -> Backend {
+    match setting {
+        Some("rex") => Backend::Rex,
+        Some("auto") if in_rex && !in_tmux => Backend::Rex,
+        _ => Backend::Tmux,
+    }
 }
 
 pub fn session_exists(name: &str) -> bool {
@@ -97,9 +110,103 @@ pub fn send_keys(session: &str, keys: &str) -> Result<(), AppError> {
     }
 }
 
+pub fn pane_current_command(target: &str) -> Option<String> {
+    match backend() {
+        Backend::Tmux => tmux::pane_current_command(target),
+        Backend::Rex => rex::pane_current_command(target),
+    }
+}
+
+/// The last `lines` lines of the pane. Pass a positive count: Rex has no
+/// "visible screen" meaning for 0 the way tmux does.
 pub fn capture_pane_history(target: &str, lines: usize) -> String {
     match backend() {
         Backend::Tmux => tmux::capture_pane_history(target, lines),
         Backend::Rex => rex::capture_pane_history(target, lines),
+    }
+}
+
+pub fn create_window(session: &str, window_name: &str, cwd: &Path) -> Result<(), AppError> {
+    match backend() {
+        Backend::Tmux => tmux::create_window(session, window_name, cwd),
+        Backend::Rex => rex::create_window(session, window_name, cwd),
+    }
+}
+
+pub fn create_command_window(
+    session: &str,
+    name: &str,
+    cwd: &Path,
+    command: &str,
+) -> Result<(), AppError> {
+    match backend() {
+        Backend::Tmux => tmux::create_command_window(session, name, cwd, command),
+        Backend::Rex => rex::create_command_window(session, name, cwd, command),
+    }
+}
+
+pub fn window_ids(session: &str, name: &str) -> Result<Vec<String>, AppError> {
+    match backend() {
+        Backend::Tmux => tmux::window_ids(session, name),
+        Backend::Rex => rex::window_ids(session, name),
+    }
+}
+
+pub fn rename_window(session: &str, window_name: &str) -> Result<(), AppError> {
+    match backend() {
+        Backend::Tmux => tmux::rename_window(session, window_name),
+        Backend::Rex => rex::rename_window(session, window_name),
+    }
+}
+
+pub fn select_window(session: &str, window_name: &str) -> Result<(), AppError> {
+    match backend() {
+        Backend::Tmux => tmux::select_window(session, window_name),
+        Backend::Rex => rex::select_window(session, window_name),
+    }
+}
+
+pub fn window_option(target: &str, option: &str) -> Option<String> {
+    match backend() {
+        Backend::Tmux => tmux::window_option(target, option),
+        Backend::Rex => rex::window_option(target, option),
+    }
+}
+
+pub fn set_window_option(target: &str, option: &str, value: &str) -> Result<(), AppError> {
+    match backend() {
+        Backend::Tmux => tmux::set_window_option(target, option, value),
+        Backend::Rex => rex::set_window_option(target, option, value),
+    }
+}
+
+pub fn respawn_pane(target: &str, cwd: &Path) -> Result<(), AppError> {
+    match backend() {
+        Backend::Tmux => tmux::respawn_pane(target, cwd),
+        Backend::Rex => rex::respawn_pane(target, cwd),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tmux_is_the_default() {
+        assert_eq!(choose_backend(None, false, true), Backend::Tmux);
+        assert_eq!(choose_backend(Some("tmux"), false, true), Backend::Tmux);
+        assert_eq!(choose_backend(Some("bogus"), false, true), Backend::Tmux);
+    }
+
+    #[test]
+    fn auto_picks_rex_only_in_rex_outside_tmux() {
+        assert_eq!(choose_backend(Some("auto"), false, true), Backend::Rex);
+        assert_eq!(choose_backend(Some("auto"), true, true), Backend::Tmux);
+        assert_eq!(choose_backend(Some("auto"), false, false), Backend::Tmux);
+    }
+
+    #[test]
+    fn rex_setting_always_picks_rex() {
+        assert_eq!(choose_backend(Some("rex"), true, false), Backend::Rex);
     }
 }

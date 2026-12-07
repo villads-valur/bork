@@ -1630,6 +1630,9 @@ enum ConfigKeyKind {
     Str,
     Agent,
     Mode,
+    /// `multiplexer`: tmux, rex or auto. Global only, since it picks the
+    /// backend for the whole app.
+    Multiplexer,
 }
 
 const CONFIG_KEYS: &[(&str, ConfigKeyKind)] = &[
@@ -1644,6 +1647,7 @@ const CONFIG_KEYS: &[(&str, ConfigKeyKind)] = &[
     ("review_prompt", ConfigKeyKind::Str),
     ("stack_review_prompt", ConfigKeyKind::Str),
     ("orchestrator_prompt", ConfigKeyKind::Str),
+    ("multiplexer", ConfigKeyKind::Multiplexer),
 ];
 
 fn config_key_kind(key: &str) -> Option<ConfigKeyKind> {
@@ -1673,6 +1677,13 @@ fn toml_literal_for(kind: ConfigKeyKind, value: &str) -> anyhow::Result<String> 
         ConfigKeyKind::Mode => match AgentMode::parse(value) {
             Some(mode) => Ok(format!("\"{}\"", mode)),
             None => anyhow::bail!("unknown mode '{}' (expected plan, build, or yolo)", value),
+        },
+        ConfigKeyKind::Multiplexer => match value {
+            "tmux" | "rex" | "auto" => Ok(format!("\"{}\"", value)),
+            _ => anyhow::bail!(
+                "unknown multiplexer '{}' (expected tmux, rex, or auto)",
+                value
+            ),
         },
         ConfigKeyKind::Str => {
             // toml_lite is line-based: raw newlines inside a quoted string
@@ -1705,6 +1716,7 @@ fn resolved_config_value(config: &config::AppConfig, key: &str) -> Option<String
         "review_prompt" => Some(config.review_prompt.clone().unwrap_or_default()),
         "stack_review_prompt" => Some(config.stack_review_prompt.clone().unwrap_or_default()),
         "orchestrator_prompt" => Some(config.orchestrator_prompt.clone().unwrap_or_default()),
+        "multiplexer" => Some(config::multiplexer_setting().unwrap_or_else(|| "tmux".to_string())),
         _ => None,
     }
 }
@@ -1740,6 +1752,9 @@ fn run_config_command(command: ConfigCommand) -> anyhow::Result<()> {
                         .join(", ")
                 );
             };
+            if matches!(kind, ConfigKeyKind::Multiplexer) && !global {
+                anyhow::bail!("multiplexer is a global setting; pass --global");
+            }
             let literal = toml_literal_for(kind, &value)?;
             let path = config::set_config_value(&project_root, global, &key, &literal)?;
             println!("Set {} = {} in {}", key, literal, path.display());
@@ -3942,6 +3957,21 @@ mod tests {
             table.get("orchestrator_prompt").and_then(|v| v.as_str()),
             Some("line one\nline two\twith \"quotes\"")
         );
+    }
+
+    #[test]
+    fn multiplexer_takes_only_known_backends() {
+        for value in ["tmux", "rex", "auto"] {
+            assert_eq!(
+                toml_literal_for(ConfigKeyKind::Multiplexer, value).unwrap(),
+                format!("\"{value}\"")
+            );
+        }
+        assert!(toml_literal_for(ConfigKeyKind::Multiplexer, "Rex").is_err());
+        assert!(matches!(
+            config_key_kind("multiplexer"),
+            Some(ConfigKeyKind::Multiplexer)
+        ));
     }
 
     #[test]

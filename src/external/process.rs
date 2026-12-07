@@ -17,6 +17,15 @@ pub const BORK_ISSUE_ID_VAR: &str = "BORK_ISSUE_ID";
 /// write to.
 pub const BORK_STATUS_DIR_VAR: &str = "BORK_STATUS_DIR";
 
+const SHELLS: &[&str] = &[
+    "sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu",
+];
+
+/// Whether `command` is a shell, as a pane's current command names it.
+pub fn is_shell(command: &str) -> bool {
+    SHELLS.contains(&command.trim_start_matches('-'))
+}
+
 #[cfg(not(test))]
 const TERM_GRACE: Duration = Duration::from_secs(2);
 const KILL_GRACE: Duration = Duration::from_secs(1);

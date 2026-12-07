@@ -227,11 +227,9 @@ pub fn global_config_path() -> PathBuf {
     global_config_dir().join("config.toml")
 }
 
-/// `multiplexer` from the global config file: `"tmux"` (the default) or
-/// `"rex"`. Machine-wide only, since it depends on the terminal
+/// `multiplexer` from the global config file: `"tmux"` (the default),
+/// `"rex"` or `"auto"`. Machine-wide only, since it depends on the terminal
 /// app, not the project.
-// Tests pin the backend to tmux, so only non-test builds read this.
-#[cfg_attr(test, allow(dead_code))]
 pub fn multiplexer_setting() -> Option<String> {
     let contents = fs::read_to_string(global_config_path()).ok()?;
     multiplexer_from(&contents)
@@ -856,8 +854,8 @@ mod tests {
     #[test]
     fn multiplexer_setting_reads_the_top_level_key() {
         assert_eq!(
-            multiplexer_from("multiplexer = \"rex\"\n").as_deref(),
-            Some("rex")
+            multiplexer_from("multiplexer = \"auto\"\n").as_deref(),
+            Some("auto")
         );
         assert_eq!(multiplexer_from("debug = true\n"), None);
     }
