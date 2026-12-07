@@ -8,7 +8,7 @@ use std::time::Duration;
 use crate::config::{self, AppConfig};
 use crate::error::AppError;
 use crate::external::process::{self, BORK_ISSUE_ID_VAR, BORK_SESSION_VAR, BORK_STATUS_DIR_VAR};
-use crate::external::{github, tmux};
+use crate::external::{github, mux};
 use crate::types::{
     AgentKind, AgentMode, Issue, IssueKind, LinkedGithubPr, LinkedLinear, PrImportSource,
 };
@@ -228,7 +228,7 @@ pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome
     let session_name = issue.session_name(&config.project_name);
     let cwd = &config.project_root;
 
-    if tmux::session_exists(&session_name) {
+    if mux::session_exists(&session_name) {
         return Ok(LaunchOutcome {
             session_name,
             agent_session_id: issue.current_session_id().map(str::to_string),
@@ -250,7 +250,7 @@ pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome
     // the session keeps status hooks working when the agent is restarted
     // by hand in the pane.
     let status_dir_str = status_dir.to_str().unwrap_or("");
-    tmux::create_session_with_env(
+    mux::create_session_with_env(
         &session_name,
         cwd,
         &[
@@ -263,7 +263,7 @@ pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome
     let (session_id, setup_ran, replaced_lost_session) = match started {
         Ok(started) => started,
         Err(err) => {
-            let pane_output = tmux::capture_pane_history(&session_name, FAILED_PANE_LINES);
+            let pane_output = mux::capture_pane_history(&session_name, FAILED_PANE_LINES);
             return Err(abandon_launch(
                 &config.project_root,
                 &issue.id,
@@ -301,9 +301,9 @@ fn start_in_session(
     launch_cmd: &str,
     handoff: &handoff::Handoff,
 ) -> Result<(Option<String>, bool, bool), AppError> {
-    tmux::send_keys(session_name, launch_cmd)?;
+    mux::send_keys(session_name, launch_cmd)?;
 
-    match handoff.wait(|| tmux::is_pane_alive(session_name))? {
+    match handoff.wait(|| mux::is_pane_alive(session_name))? {
         handoff::Report::Started {
             session_id,
             setup_ran,
@@ -538,7 +538,7 @@ pub fn terminate_session(project_root: &Path, session_name: &str) -> Result<bool
 
 #[cfg(not(test))]
 fn capture_process_sessions(session_name: &str) -> Result<Vec<i32>, AppError> {
-    let pane_pids = tmux::pane_pids(session_name)?;
+    let pane_pids = mux::pane_pids(session_name)?;
     Ok(process::process_session_ids(&pane_pids))
 }
 
@@ -547,11 +547,11 @@ fn capture_process_sessions(_session_name: &str) -> Result<Vec<i32>, AppError> {
     Ok(Vec::new())
 }
 
-/// `tmux::kill_session`, stubbed under test so the suite never talks to a
+/// `mux::kill_session`, stubbed under test so the suite never talks to a
 /// live tmux server.
 #[cfg(not(test))]
 fn kill_tmux_session(session_name: &str) -> Result<bool, AppError> {
-    tmux::kill_session(session_name)
+    mux::kill_session(session_name)
 }
 
 #[cfg(test)]

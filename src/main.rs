@@ -147,7 +147,7 @@ fn spawn_tmux_session_worker(
 
     thread::spawn(move || loop {
         wait_while_suspended(&suspended);
-        let sessions = external::tmux::list_sessions();
+        let sessions = external::mux::list_sessions();
         if tx.send(sessions).is_err() {
             break;
         }
@@ -675,7 +675,7 @@ enum Command {
         agent: AgentKind,
     },
 
-    /// Install agent status hooks (OpenCode/Pi plugins + Claude Code/Codex hooks)
+    /// Install agent status hooks (OpenCode/Pi plugins + Claude Code/Codex hooks) and the Rex Ctrl+q binding
     Install,
 
     /// Remove agent status hooks
@@ -2820,23 +2820,30 @@ fn run_tui() -> anyhow::Result<()> {
         config::ensure_agent_status_dir(&config.project_root);
     }
 
-    // Tmux auto-wrap: use a dedicated session name that can't collide with project names
-    match external::tmux::ensure_bork_session(external::tmux::BORK_TUI_SESSION)? {
-        external::tmux::EnsureResult::AlreadyInside => {}
-        external::tmux::EnsureResult::Wrapped { exit_code } => {
-            std::process::exit(exit_code);
+    // Tmux auto-wrap: use a dedicated session name that can't collide with project names.
+    // Rex hosts the board directly; only tmux needs the wrapper session.
+    if external::mux::backend() == external::mux::Backend::Tmux {
+        match external::tmux::ensure_bork_session(external::tmux::BORK_TUI_SESSION)? {
+            external::tmux::EnsureResult::AlreadyInside => {}
+            external::tmux::EnsureResult::Wrapped { exit_code } => {
+                std::process::exit(exit_code);
+            }
         }
     }
 
     // --- Single-instance lock (global, not per-project) ---
     let lock_root = global_config::global_config_dir();
     lock::acquire_lock(&lock_root)?;
+    if external::mux::backend() == external::mux::Backend::Rex {
+        external::rex::record_board_session(&lock_root);
+    }
 
     // --- Panic hook ---
     let panic_lock_root = lock_root.clone();
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
         lock::release_lock(&panic_lock_root);
+        external::rex::forget_board_session(&panic_lock_root);
         pop_kitty_flags(&mut io::stdout());
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen, SetTitle(""));
@@ -3033,14 +3040,14 @@ fn run_tui() -> anyhow::Result<()> {
                                 if app.project().state_dirty {
                                     flush_project_state(app.project_mut());
                                 }
-                                open_tmux_popup(
+                                show_agent_session(
                                     &mut terminal,
+                                    &mut app,
                                     &session_name,
                                     &popup_title,
-                                    app.project().display_name(),
                                     &shared.poll_suspended,
+                                    &action_tx,
                                 )?;
-                                app.message = None;
                             }
                             PostAction::Launch {
                                 launches,
@@ -3240,14 +3247,14 @@ fn run_tui() -> anyhow::Result<()> {
         if let Some((session_name, popup_title)) = pending_popup_session.take() {
             // Flush state before yielding terminal to tmux popup (could last a long time)
             flush_project_state(app.project_mut());
-            open_tmux_popup(
+            show_agent_session(
                 &mut terminal,
+                &mut app,
                 &session_name,
                 &popup_title,
-                app.project().display_name(),
                 &shared.poll_suspended,
+                &action_tx,
             )?;
-            app.message = None;
             needs_redraw = true;
         }
 
@@ -3657,6 +3664,7 @@ fn run_tui() -> anyhow::Result<()> {
         }
     }
     lock::release_lock(&lock_root);
+    external::rex::forget_board_session(&lock_root);
 
     pop_kitty_flags(terminal.backend_mut());
     disable_raw_mode()?;
@@ -3729,13 +3737,35 @@ impl Drop for SuspendGuard<'_> {
     }
 }
 
-fn open_tmux_popup(
+/// Show an agent session: a tmux popup over the board, or the session
+/// itself in the Rex app. Rex switches on an action thread, so a slow or
+/// stuck Rex server can't freeze the board; a failure comes back as an
+/// action result.
+fn show_agent_session(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
     session_name: &str,
     title: &str,
-    display_name: &str,
     suspended: &AtomicBool,
+    action_tx: &mpsc::Sender<ActionResult>,
 ) -> anyhow::Result<()> {
+    app.message = None;
+    // Rex shows the session full-window; the board keeps the terminal, so
+    // there is nothing to hand over.
+    if external::mux::backend() == external::mux::Backend::Rex {
+        app.begin_busy();
+        let session_name = session_name.to_string();
+        let tx = action_tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(rex_open_result(
+                &session_name,
+                external::rex::open_session(&session_name),
+            ));
+        });
+        return Ok(());
+    }
+
+    let display_name = app.project().display_name().to_string();
     let _guard = SuspendGuard::new(suspended);
     pop_kitty_flags(terminal.backend_mut());
     disable_raw_mode()?;
@@ -3753,6 +3783,25 @@ fn open_tmux_popup(
     terminal.clear()?;
 
     Ok(())
+}
+
+/// The status bar line for switching the Rex app to `session_name`.
+fn rex_open_result(session_name: &str, outcome: Result<(), error::AppError>) -> ActionResult {
+    let (message, message_kind) = match outcome {
+        Ok(()) => (
+            format!("Showing {session_name} in Rex"),
+            app::MessageKind::Info,
+        ),
+        Err(e) => (
+            format!("Couldn't show {session_name} in Rex: {e}"),
+            app::MessageKind::Error,
+        ),
+    };
+    ActionResult {
+        message,
+        message_kind,
+        ..Default::default()
+    }
 }
 
 fn open_external_editor(

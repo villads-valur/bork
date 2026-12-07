@@ -4,8 +4,11 @@ pub mod git;
 pub mod github;
 pub mod hooks;
 pub mod linear;
+pub mod mux;
 pub mod ports;
 pub mod process;
+pub mod rex;
+pub mod rex_config;
 pub mod tmux;
 pub mod tuicr;
 
