@@ -214,9 +214,29 @@ pub struct LaunchOutcome {
     pub replaced_lost_session: bool,
 }
 
+/// Create `session` with `env` set and its first window named after the agent.
+fn create_agent_session(
+    session: &str,
+    cwd: &Path,
+    env: &[(&str, &str)],
+    agent_name: &str,
+) -> Result<(), AppError> {
+    tmux::create_session_with_env(session, cwd, env)?;
+    name_agent_window(session, agent_name);
+    Ok(())
+}
+
+/// tmux otherwise names the window after the running command, which for a
+/// versioned install (Claude Code's `versions/2.1.322`) is the version.
+/// `:^` is the first window whatever `base-index` is and whichever window is
+/// current. Best effort: a failed rename only leaves tmux's own name.
+fn name_agent_window(session: &str, agent_name: &str) {
+    let _ = tmux::rename_window(&format!("{session}:^"), agent_name);
+}
+
 /// Launch an agent session for an issue.
-/// Creates a tmux session with one window: the agent, launched at the project
-/// root with issue context.
+/// Creates a tmux session with one window, named after the agent: the agent,
+/// launched at the project root with issue context.
 ///
 /// The pane only gets a short `bork issue launch <id>` line; that command
 /// (`exec_launch`) runs setup, builds the agent command and execs it. The
@@ -250,7 +270,7 @@ pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome
     // the session keeps status hooks working when the agent is restarted
     // by hand in the pane.
     let status_dir_str = status_dir.to_str().unwrap_or("");
-    tmux::create_session_with_env(
+    create_agent_session(
         &session_name,
         cwd,
         &[
@@ -258,6 +278,7 @@ pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome
             (BORK_STATUS_DIR_VAR, status_dir_str),
             (BORK_ISSUE_ID_VAR, &issue.id),
         ],
+        provider.display_name(),
     )?;
     let started = start_in_session(&session_name, &launch_cmd, &handoff);
     let (session_id, setup_ran, replaced_lost_session) = match started {
@@ -987,6 +1008,42 @@ mod tests {
     use super::*;
 
     const TEST_DEFAULT: &str = "The source code is in main/.";
+
+    #[test]
+    fn the_agent_names_the_first_window_even_when_another_is_current() {
+        if !tmux::tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+
+        let session = format!("bork-agent-window-{}", std::process::id());
+        let cwd = std::env::temp_dir();
+        tmux::create_session(&session, &cwd).unwrap();
+        tmux::create_window(&session, "terminal", &cwd).unwrap();
+        tmux::select_window(&session, "terminal").unwrap();
+
+        name_agent_window(&session, "Claude");
+        let windows = tmux::window_names(&session);
+        let _ = tmux::kill_session(&session);
+
+        assert_eq!(windows, ["Claude", "terminal"]);
+    }
+
+    #[test]
+    fn an_agent_session_starts_with_its_window_named_after_the_agent() {
+        if !tmux::tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+
+        let session = format!("bork-agent-session-{}", std::process::id());
+        let cwd = std::env::temp_dir();
+        create_agent_session(&session, &cwd, &[], "Codex").unwrap();
+        let windows = tmux::window_names(&session);
+        let _ = tmux::kill_session(&session);
+
+        assert_eq!(windows, ["Codex"]);
+    }
 
     fn linear(identifier: &str, url: &str) -> LinkedLinear {
         LinkedLinear {
