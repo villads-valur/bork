@@ -53,7 +53,8 @@ for _, s in ipairs(rex.call("session.list").sessions or {}) do
   local view = rex.call("session.view", { session_id = s.session_id })
   rex.call("session.detach", { session_id = s.session_id })
   local windows = {}
-  for _, w in ipairs(view.windows or {}) do
+  -- nil when the session ended after session.list.
+  for _, w in ipairs(view and view.windows or {}) do
     local blocks = {}
     for _, layer in ipairs(w.layers or {}) do
       for _, b in ipairs(layer.blocks or {}) do
@@ -65,7 +66,7 @@ for _, s in ipairs(rex.call("session.list").sessions or {}) do
   table.insert(out, {
     session_id = s.session_id,
     label = s.label,
-    active_window_id = view.active_window_id,
+    active_window_id = view and view.active_window_id,
     windows = windows,
   })
 end
@@ -920,6 +921,7 @@ pub fn watch_sessions(
             without_inherited_fds(&mut command);
             let child = command.spawn();
             if let Ok(mut child) = child {
+                *events_child().lock().unwrap_or_else(|e| e.into_inner()) = Some(child.id());
                 if let Some(stdout) = child.stdout.take() {
                     for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                         backoff = std::time::Duration::from_secs(1);
@@ -935,6 +937,7 @@ pub fn watch_sessions(
                     }
                 }
                 let _ = child.wait();
+                *events_child().lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             // The stream dropped: refresh once, then retry with backoff.
             if wake.send(()).is_err() || status_tx.send(()).is_err() {
@@ -944,6 +947,24 @@ pub fn watch_sessions(
             backoff = (backoff * 2).min(std::time::Duration::from_secs(30));
         }
     });
+}
+
+/// The pid of the running `rex events` child, so bork can stop it on quit:
+/// it would otherwise outlive bork until the next event fails to write.
+fn events_child() -> &'static Mutex<Option<u32>> {
+    static CHILD: OnceLock<Mutex<Option<u32>>> = OnceLock::new();
+    CHILD.get_or_init(|| Mutex::new(None))
+}
+
+pub fn stop_watching_sessions() {
+    if let Some(pid) = events_child()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+    {
+        // SAFETY: kill(2) on a pid we spawned and haven't reaped yet.
+        unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -958,7 +979,8 @@ for _, s in ipairs(rex.call("session.list").sessions or {}) do
   local view = rex.call("session.view", { session_id = s.session_id })
   rex.call("session.detach", { session_id = s.session_id })
   local ports = {}
-  for _, w in ipairs(view.windows or {}) do
+  -- nil when the session ended after session.list.
+  for _, w in ipairs(view and view.windows or {}) do
     for _, layer in ipairs(w.layers or {}) do
       for _, b in ipairs(layer.blocks or {}) do
         local r = rex.block.call(terminal, "ports", { session_id = s.session_id, block_id = b.block_id })

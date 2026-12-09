@@ -3702,6 +3702,7 @@ fn run_tui() -> anyhow::Result<()> {
     }
     lock::release_lock(&lock_root);
     external::rex::forget_board_session(&lock_root);
+    external::rex::stop_watching_sessions();
 
     pop_kitty_flags(terminal.backend_mut());
     disable_raw_mode()?;
