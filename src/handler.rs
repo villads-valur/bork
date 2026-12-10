@@ -784,10 +784,7 @@ fn handle_normal(
         }
         Action::ToggleRollUp => {
             match app.context_project_mut(ctx).toggle_roll_up(&q) {
-                Ok((id, true, count)) => {
-                    app.set_message(format!("Rolled up {count} linked under {id}, z to show"));
-                }
-                Ok((id, false, _)) => app.set_message(format!("Showing issues linked to {id}")),
+                Ok(message) => app.set_message(message),
                 Err(reason) => app.set_warning(reason),
             }
             PostAction::None

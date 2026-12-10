@@ -529,7 +529,7 @@ pub struct Issue {
     pub linked_issues: Vec<String>,
 
     /// Hides the issues linked to this orchestrator from the board (see
-    /// `ops::rolled_up_ids`). Only orchestrators carry it; `set_kind` clears
+    /// `ops::rolled_up_group`). Only orchestrators carry it; `set_kind` clears
     /// it when the issue leaves that kind.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rolled_up: bool,

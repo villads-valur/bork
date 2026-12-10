@@ -112,26 +112,32 @@ pub fn linked_component(issues: &[Issue], anchor: &str) -> HashSet<String> {
     seen
 }
 
-/// Issues a rolled-up `orchestrator` hides: everything reachable from it
-/// through links, except orchestrators. Issues spawned by a sub-issue link to
-/// that sub-issue, so direct links alone would miss them.
-pub fn rolled_up_group<'a>(issues: &'a [Issue], orchestrator: &Issue) -> Vec<&'a Issue> {
-    let component = linked_component(issues, &orchestrator.id);
-    issues
-        .iter()
-        .filter(|issue| {
-            issue.kind != IssueKind::Orchestrator && component.contains(&issue.id.to_lowercase())
-        })
-        .collect()
+/// Lowercased ids a rolled-up `orchestrator` hides: everything reachable from
+/// it through links, except orchestrators. Issues spawned by a sub-issue link
+/// to that sub-issue, so direct links alone would miss them.
+pub fn rolled_up_group(issues: &[Issue], orchestrator: &Issue) -> HashSet<String> {
+    let mut group = linked_component(issues, &orchestrator.id);
+    for issue in issues {
+        if issue.kind == IssueKind::Orchestrator {
+            group.remove(&issue.id.to_lowercase());
+        }
+    }
+    group
 }
 
-/// Lowercased ids of every issue hidden by a rolled-up orchestrator.
-pub fn rolled_up_ids(issues: &[Issue]) -> HashSet<String> {
+/// Hidden ids per rolled-up orchestrator, keyed by its lowercased id.
+pub type RolledUpGroups = HashMap<String, HashSet<String>>;
+
+pub fn rolled_up_groups(issues: &[Issue]) -> RolledUpGroups {
     issues
         .iter()
-        .filter(|issue| issue.rolled_up && issue.kind == IssueKind::Orchestrator)
-        .flat_map(|orchestrator| rolled_up_group(issues, orchestrator))
-        .map(|issue| issue.id.to_lowercase())
+        .filter(|issue| issue.rolled_up)
+        .map(|orchestrator| {
+            (
+                orchestrator.id.to_lowercase(),
+                rolled_up_group(issues, orchestrator),
+            )
+        })
         .collect()
 }
 
