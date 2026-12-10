@@ -1536,6 +1536,7 @@ mod tests {
             keep_deleted_days: crate::config::DEFAULT_KEEP_DELETED_DAYS,
             cloud_agents: false,
             agent_launch: std::collections::HashMap::new(),
+            hooks: std::collections::BTreeMap::new(),
         }
     }
 
