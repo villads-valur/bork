@@ -103,6 +103,32 @@ fn failing_checks_run_checks_failed_each_time_they_start_failing() {
 }
 
 #[test]
+fn conflicts_run_pr_conflicting_once_per_conflict_even_behind_failing_checks() {
+    use crate::types::MergeBlocker;
+    let mut app = hooks_app(&[(HookEvent::PrConflicting, "echo conflicting")]);
+    let mut pr = test_pr(7, "feature");
+    pr.checks = Some(crate::types::ChecksStatus::Failure);
+    link_own_pr(&mut app, pr);
+    app.project_mut().collect_hook_runs(0);
+
+    let mut ran = Vec::new();
+    // GitHub reports UNKNOWN (Computing) after every push, which says
+    // nothing about the conflict.
+    for blocker in [
+        Some(MergeBlocker::Conflicts),
+        Some(MergeBlocker::Computing),
+        Some(MergeBlocker::Conflicts),
+        None,
+        Some(MergeBlocker::Conflicts),
+    ] {
+        app.project_mut().live.user_prs[0].merge_blocker = blocker;
+        ran.push(app.project_mut().collect_hook_runs(0).len());
+    }
+
+    assert_eq!(ran, vec![1, 0, 0, 0, 1]);
+}
+
+#[test]
 fn an_agent_going_idle_runs_agent_finished_with_the_run_length() {
     let mut app = hooks_app(&[(HookEvent::AgentFinished, "echo done")]);
     set_status(&mut app, 0, AgentStatus::Busy);

@@ -24,7 +24,7 @@ use crate::app::{App, Project};
 use crate::attention::Attention;
 use crate::config::AppConfig;
 use crate::types::{
-    AgentStatus, Column, Issue, MergeQueueState, PrImportSource, PrState, PrStatus,
+    AgentStatus, Column, Issue, MergeBlocker, MergeQueueState, PrImportSource, PrState, PrStatus,
 };
 
 /// A hook still running after this long is killed with its process group.
@@ -44,6 +44,8 @@ pub enum HookEvent {
     ChecksFailed,
     /// A reviewer requested changes on the user's own open PR.
     ChangesRequested,
+    /// The user's own open PR started conflicting with its base branch.
+    PrConflicting,
     /// The card has a new reason to need the user (see `Attention`). Each
     /// reason runs once until the card changes column.
     NeedsYou,
@@ -57,12 +59,13 @@ pub enum HookEvent {
 }
 
 impl HookEvent {
-    const ALL: [HookEvent; 9] = [
+    const ALL: [HookEvent; 10] = [
         HookEvent::PrOpened,
         HookEvent::PrReady,
         HookEvent::PrMerged,
         HookEvent::ChecksFailed,
         HookEvent::ChangesRequested,
+        HookEvent::PrConflicting,
         HookEvent::NeedsYou,
         HookEvent::CardMoved,
         HookEvent::AgentFinished,
@@ -76,6 +79,7 @@ impl HookEvent {
             HookEvent::PrMerged => "pr_merged",
             HookEvent::ChecksFailed => "checks_failed",
             HookEvent::ChangesRequested => "changes_requested",
+            HookEvent::PrConflicting => "pr_conflicting",
             HookEvent::NeedsYou => "needs_you",
             HookEvent::CardMoved => "card_moved",
             HookEvent::AgentFinished => "agent_finished",
@@ -116,6 +120,9 @@ struct CardSnapshot {
     ready: bool,
     checks_failing: bool,
     changes_requested: bool,
+    /// `None` while GitHub hasn't worked out the merge state, as right after
+    /// a push; the snapshot then keeps its last known value.
+    conflicting: Option<bool>,
     /// Needs-you reasons already run since the card last changed column, so
     /// one flapping between two states runs once.
     reported: Vec<Attention>,
@@ -186,6 +193,7 @@ impl Project {
                     pr_attention,
                     Some(Attention::ChangesRequested | Attention::ChecksAndChanges)
                 ),
+                conflicting: self.pr_conflicting(issue),
                 reported: attention.into_iter().collect(),
                 busy_since: (status == AgentStatus::Busy).then_some(now),
             };
@@ -217,6 +225,25 @@ impl Project {
         self.hook_snapshots.cards.retain(|id, _| seen.contains(id));
         self.hook_snapshots.primed = true;
         runs
+    }
+}
+
+impl Project {
+    /// Whether the user's own open PR conflicts with its base. Read from the
+    /// merge state directly, since `pr_attention` ranks failing checks and
+    /// requested changes above a conflict, and GitHub doesn't run checks on a
+    /// conflicting PR. Drafts count: an agent can rebase those too.
+    fn pr_conflicting(&self, issue: &Issue) -> Option<bool> {
+        let pr = self.pr_for(issue)?;
+        let mine = self.live.user_prs.iter().any(|own| own.number == pr.number);
+        if pr.state != PrState::Open || !mine || pr.merge_queue.is_some() {
+            return Some(false);
+        }
+        match pr.merge_blocker {
+            Some(MergeBlocker::Conflicts) => Some(true),
+            Some(MergeBlocker::Computing) => None,
+            _ => Some(false),
+        }
     }
 }
 
@@ -314,6 +341,12 @@ fn card_changes(
         }
         if current.changes_requested && !snapshot.changes_requested {
             changes.push(Change::plain(HookEvent::ChangesRequested));
+        }
+        if let Some(conflicting) = current.conflicting {
+            if conflicting && snapshot.conflicting != Some(true) {
+                changes.push(Change::plain(HookEvent::PrConflicting));
+            }
+            snapshot.conflicting = Some(conflicting);
         }
         snapshot.merged = current.merged;
         snapshot.ready = current.ready;
