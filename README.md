@@ -308,6 +308,7 @@ bork update --check   # force a fresh check without pulling
 | `W` | Reassign worktree |
 | `Space` | Mark / unmark issue |
 | `m` | Mark linked group |
+| `z` | Roll up an orchestrator: hide the issues linked to it until you press `z` on it again |
 
 With issues marked, `H`, `L`, `D`, `T`, `Shift+Enter`, `O`, `i`, `x`, `d` and `A` act on all marked issues instead of the one under the cursor. `x`, `d` and `A` ask once for the whole batch. `Esc` clears the marks.
 

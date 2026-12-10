@@ -247,6 +247,7 @@ Issues can be tied to other issues in the same project via a symmetric `linked_i
 - **Auto-link on spawn**: agent sessions export `BORK_ISSUE_ID`; `bork issue start` links the new issue back to the spawning issue (or to `--link <id>`) when the target resolves in the same project. This ties an orchestrator to the sub-issues it spawns.
 - **Manual links**: `bork integration link <a> <b>` / `unlink <a> <b>`, or the TUI link picker (`c`, model after `linear_picker`).
 - **Filter**: `f` toggles the board to the selected issue's connected component; `Esc`/`f` clears. `bork issue list --linked <id>` does the same from the CLI.
+- **Roll up**: `z` on an orchestrator sets `Issue.rolled_up` (persisted, cleared by `set_kind` and `merge_issue_fields` when it leaves the kind). The board then hides every non-orchestrator issue in its connected component (`ops::rolled_up_group`, applied in `Project::issues_in_column`), including issues linked later. A search, the `f` filter and the `!` filter still show them. The card shows `▸ N hidden, M need you` (`Project::roll_up_summary`), and hidden issues stay in the needs-you count.
 - Cards show a cyan `∞N` badge (link count). Deleting an issue strips its id from every other issue's `linked_issues` (`ops::remove_link_references`); the deleted entry keeps its own `linked_issues`, so a restore re-adds both sides (`ops::restore_deleted`).
 - Any new `Issue` field (including `linked_issues`) must be added to `merge_issue_fields` in `app.rs` or concurrent TUI edits drop CLI-written values.
 

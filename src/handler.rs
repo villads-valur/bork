@@ -782,6 +782,13 @@ fn handle_normal(
             app.toggle_link_filter(ctx);
             PostAction::None
         }
+        Action::ToggleRollUp => {
+            match app.context_project_mut(ctx).toggle_roll_up(&q) {
+                Ok(message) => app.set_message(message),
+                Err(reason) => app.set_warning(reason),
+            }
+            PostAction::None
+        }
         Action::ToggleAttentionFilter => {
             app.toggle_attention_filter(ctx);
             PostAction::None

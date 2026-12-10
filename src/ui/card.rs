@@ -175,6 +175,29 @@ fn link_badge(issue: &Issue) -> Option<Span<'static>> {
     ))
 }
 
+fn roll_up_spans(hidden: usize, need_you: usize, room: usize) -> Vec<Span<'static>> {
+    let styled = |count: String, attention: String| {
+        let mut spans = vec![Span::styled(count, Style::default().fg(Color::Cyan))];
+        if need_you > 0 {
+            spans.push(Span::styled(
+                attention,
+                Style::default()
+                    .fg(Color::Yellow)
+                    .add_modifier(Modifier::BOLD),
+            ));
+        }
+        spans
+    };
+    let in_words = styled(
+        format!("\u{25b8} {hidden} hidden"),
+        format!(", {need_you} need you"),
+    );
+    if in_words.iter().map(Span::width).sum::<usize>() <= room {
+        return in_words;
+    }
+    styled(format!("\u{25b8}{hidden}"), format!(" !{need_you}"))
+}
+
 fn format_status_line(ctx: &CardContext) -> Line<'static> {
     if ctx.issue.kind == IssueKind::NonAgentic {
         return Line::from(attention_spans(ctx));
@@ -264,6 +287,15 @@ fn format_bottom_line(ctx: &CardContext, max_width: usize) -> Line<'static> {
     let mut left = vec![Span::raw("  ")];
     if let Some(badge) = link_badge(issue) {
         left.push(badge);
+        left.push(Span::raw(" "));
+    }
+    if let Some((hidden, need_you)) = ctx.project.roll_up_summary(issue) {
+        let used = left.iter().map(Span::width).sum::<usize>();
+        left.extend(roll_up_spans(
+            hidden,
+            need_you,
+            left_budget.saturating_sub(used),
+        ));
         left.push(Span::raw(" "));
     }
     // Comments arrive after the first poll, so they go after the Linear IDs to
@@ -579,6 +611,25 @@ pub(crate) fn pr_spans(pr: &PrStatus) -> Vec<Span<'static>> {
 mod tests {
     use super::*;
     use ratatui::style::Color;
+
+    fn roll_up_text(hidden: usize, need_you: usize, room: usize) -> String {
+        roll_up_spans(hidden, need_you, room)
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn roll_up_badge_spells_out_the_counts_when_there_is_room() {
+        assert_eq!(roll_up_text(5, 2, 40), "▸ 5 hidden, 2 need you");
+        assert_eq!(roll_up_text(5, 0, 40), "▸ 5 hidden");
+    }
+
+    #[test]
+    fn roll_up_badge_shortens_on_a_narrow_card() {
+        assert_eq!(roll_up_text(5, 2, 21), "▸5 !2");
+        assert_eq!(roll_up_text(5, 0, 9), "▸5");
+    }
 
     #[test]
     fn humanize_age_seconds() {
