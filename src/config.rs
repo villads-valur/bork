@@ -227,6 +227,19 @@ pub fn global_config_path() -> PathBuf {
     global_config_dir().join("config.toml")
 }
 
+/// `multiplexer` from the global config file: `"tmux"` (the default),
+/// `"rex"` or `"auto"`. Machine-wide only, since it depends on the terminal
+/// app, not the project.
+pub fn multiplexer_setting() -> Option<String> {
+    let contents = fs::read_to_string(global_config_path()).ok()?;
+    multiplexer_from(&contents)
+}
+
+fn multiplexer_from(contents: &str) -> Option<String> {
+    let table = toml_lite::parse(contents);
+    Some(table.get("multiplexer")?.as_str()?.trim().to_string())
+}
+
 /// Path of the legacy `agents.toml` file. Kept only so we can warn the user
 /// once on startup; the file is no longer parsed.
 pub fn legacy_agents_config_path() -> PathBuf {
@@ -837,6 +850,15 @@ fn line_key(trimmed: &str) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn multiplexer_setting_reads_the_top_level_key() {
+        assert_eq!(
+            multiplexer_from("multiplexer = \"auto\"\n").as_deref(),
+            Some("auto")
+        );
+        assert_eq!(multiplexer_from("debug = true\n"), None);
+    }
 
     fn merge_to_app(global: &str, project: &str) -> AppConfig {
         let merged = parse_partial(global).merge(parse_partial(project));

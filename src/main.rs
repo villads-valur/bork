@@ -17,6 +17,7 @@ mod lock;
 mod ops;
 mod prune;
 mod review_import;
+mod rex_sync;
 mod stack;
 mod toml_lite;
 mod types;
@@ -96,7 +97,6 @@ const KITTY_KEYBOARD_FLAGS: KeyboardEnhancementFlags =
     KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
 
 const TICK_RATE: Duration = Duration::from_millis(50);
-const TMUX_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const AGENT_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Base git poll cadence. Hot (in-progress) worktrees refresh every cycle;
 /// cold worktrees refresh on a slower multiple (see `git::PollClass`).
@@ -147,11 +147,11 @@ fn spawn_tmux_session_worker(
 
     thread::spawn(move || loop {
         wait_while_suspended(&suspended);
-        let sessions = external::tmux::list_sessions();
+        let sessions = external::mux::list_sessions();
         if tx.send(sessions).is_err() {
             break;
         }
-        if !sleep_with_wake(&wake_rx, TMUX_POLL_INTERVAL) {
+        if !sleep_with_wake(&wake_rx, external::mux::session_poll_interval()) {
             break;
         }
     });
@@ -171,7 +171,8 @@ fn spawn_agent_status_worker(
         let mut cache = AgentStatusCache::default();
         loop {
             wait_while_suspended(&suspended);
-            let agent_statuses = cache.read(&status_dir);
+            let mut agent_statuses = cache.read(&status_dir);
+            external::mux::overlay_native_statuses(&mut agent_statuses);
             if tx.send(agent_statuses).is_err() {
                 break;
             }
@@ -675,7 +676,7 @@ enum Command {
         agent: AgentKind,
     },
 
-    /// Install agent status hooks (OpenCode/Pi plugins + Claude Code/Codex hooks)
+    /// Install agent status hooks (OpenCode/Pi plugins + Claude Code/Codex hooks) and the Rex Ctrl+q binding
     Install,
 
     /// Remove agent status hooks
@@ -810,7 +811,11 @@ enum BackupCommand {
 #[derive(Subcommand)]
 enum ProjectCommand {
     /// List all registered projects
-    List,
+    List {
+        /// Print the registry as JSON: name, path and (when renamed) label
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Register a project (defaults to current directory)
     Add {
@@ -1566,10 +1571,12 @@ fn format_size(bytes: u64) -> String {
 
 fn run_project_command(command: ProjectCommand) -> anyhow::Result<()> {
     match command {
-        ProjectCommand::List => {
+        ProjectCommand::List { json } => {
             global_config::prune_stale_projects();
             let projects = global_config::list_projects();
-            if projects.is_empty() {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&projects)?);
+            } else if projects.is_empty() {
                 println!("No projects registered.");
                 println!("Run 'bork init' or 'bork project add' to register a project.");
             } else {
@@ -1630,6 +1637,9 @@ enum ConfigKeyKind {
     Str,
     Agent,
     Mode,
+    /// `multiplexer`: tmux, rex or auto. Global only, since it picks the
+    /// backend for the whole app.
+    Multiplexer,
 }
 
 const CONFIG_KEYS: &[(&str, ConfigKeyKind)] = &[
@@ -1644,6 +1654,7 @@ const CONFIG_KEYS: &[(&str, ConfigKeyKind)] = &[
     ("review_prompt", ConfigKeyKind::Str),
     ("stack_review_prompt", ConfigKeyKind::Str),
     ("orchestrator_prompt", ConfigKeyKind::Str),
+    ("multiplexer", ConfigKeyKind::Multiplexer),
 ];
 
 fn config_key_kind(key: &str) -> Option<ConfigKeyKind> {
@@ -1673,6 +1684,13 @@ fn toml_literal_for(kind: ConfigKeyKind, value: &str) -> anyhow::Result<String> 
         ConfigKeyKind::Mode => match AgentMode::parse(value) {
             Some(mode) => Ok(format!("\"{}\"", mode)),
             None => anyhow::bail!("unknown mode '{}' (expected plan, build, or yolo)", value),
+        },
+        ConfigKeyKind::Multiplexer => match value {
+            "tmux" | "rex" | "auto" => Ok(format!("\"{}\"", value)),
+            _ => anyhow::bail!(
+                "unknown multiplexer '{}' (expected tmux, rex, or auto)",
+                value
+            ),
         },
         ConfigKeyKind::Str => {
             // toml_lite is line-based: raw newlines inside a quoted string
@@ -1705,6 +1723,7 @@ fn resolved_config_value(config: &config::AppConfig, key: &str) -> Option<String
         "review_prompt" => Some(config.review_prompt.clone().unwrap_or_default()),
         "stack_review_prompt" => Some(config.stack_review_prompt.clone().unwrap_or_default()),
         "orchestrator_prompt" => Some(config.orchestrator_prompt.clone().unwrap_or_default()),
+        "multiplexer" => Some(config::multiplexer_setting().unwrap_or_else(|| "tmux".to_string())),
         _ => None,
     }
 }
@@ -1740,6 +1759,9 @@ fn run_config_command(command: ConfigCommand) -> anyhow::Result<()> {
                         .join(", ")
                 );
             };
+            if matches!(kind, ConfigKeyKind::Multiplexer) && !global {
+                anyhow::bail!("multiplexer is a global setting; pass --global");
+            }
             let literal = toml_literal_for(kind, &value)?;
             let path = config::set_config_value(&project_root, global, &key, &literal)?;
             println!("Set {} = {} in {}", key, literal, path.display());
@@ -2312,6 +2334,7 @@ fn spawn_shared_workers() -> SharedWorkers {
     let poll_suspended = Arc::new(AtomicBool::new(false));
 
     let (tmux_wake_tx, tmux_wake_rx) = mpsc::channel::<()>();
+    external::mux::watch_sessions(tmux_wake_tx.clone(), poll_suspended.clone());
     let tmux_rx = spawn_tmux_session_worker(poll_suspended.clone(), tmux_wake_rx);
 
     let port_sessions = Arc::new(Mutex::new(HashSet::<String>::new()));
@@ -2746,7 +2769,13 @@ fn spawn_activity_poller(
             wait_while_suspended(&suspended);
             let statuses = projects
                 .iter()
-                .map(|(id, root)| (id.clone(), cache.read(&config::agent_status_dir(root))))
+                .map(|(id, root)| {
+                    let mut statuses = cache.read(&config::agent_status_dir(root));
+                    // Same view as the focused project's status worker, so
+                    // a project's sidebar dot matches its board.
+                    external::mux::overlay_native_statuses(&mut statuses);
+                    (id.clone(), statuses)
+                })
                 .collect();
             if tx.send(statuses).is_err() {
                 break;
@@ -2820,23 +2849,30 @@ fn run_tui() -> anyhow::Result<()> {
         config::ensure_agent_status_dir(&config.project_root);
     }
 
-    // Tmux auto-wrap: use a dedicated session name that can't collide with project names
-    match external::tmux::ensure_bork_session(external::tmux::BORK_TUI_SESSION)? {
-        external::tmux::EnsureResult::AlreadyInside => {}
-        external::tmux::EnsureResult::Wrapped { exit_code } => {
-            std::process::exit(exit_code);
+    // Tmux auto-wrap: use a dedicated session name that can't collide with project names.
+    // Rex hosts the board directly; only tmux needs the wrapper session.
+    if external::mux::backend() == external::mux::Backend::Tmux {
+        match external::tmux::ensure_bork_session(external::tmux::BORK_TUI_SESSION)? {
+            external::tmux::EnsureResult::AlreadyInside => {}
+            external::tmux::EnsureResult::Wrapped { exit_code } => {
+                std::process::exit(exit_code);
+            }
         }
     }
 
     // --- Single-instance lock (global, not per-project) ---
     let lock_root = global_config::global_config_dir();
     lock::acquire_lock(&lock_root)?;
+    if external::mux::backend() == external::mux::Backend::Rex {
+        external::rex::record_board_session(&lock_root);
+    }
 
     // --- Panic hook ---
     let panic_lock_root = lock_root.clone();
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
         lock::release_lock(&panic_lock_root);
+        external::rex::forget_board_session(&panic_lock_root);
         pop_kitty_flags(&mut io::stdout());
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen, SetTitle(""));
@@ -2972,6 +3008,10 @@ fn run_tui() -> anyhow::Result<()> {
     // The full backup's record as last seen by that poll, so writes for
     // other archives (`bork backup --project`) are ignored.
     let mut last_full_backup_record = backup::full_backup_record();
+    // Only a board running inside Rex has a Rex sidebar and tab to sync.
+    let mut rex_sync = (external::mux::backend() == external::mux::Backend::Rex
+        && external::rex::current_block().is_some())
+    .then(rex_sync::RexSync::default);
 
     // --- Main event loop ---
     loop {
@@ -3033,14 +3073,14 @@ fn run_tui() -> anyhow::Result<()> {
                                 if app.project().state_dirty {
                                     flush_project_state(app.project_mut());
                                 }
-                                open_tmux_popup(
+                                show_agent_session(
                                     &mut terminal,
+                                    &mut app,
                                     &session_name,
                                     &popup_title,
-                                    app.project().display_name(),
                                     &shared.poll_suspended,
+                                    &action_tx,
                                 )?;
-                                app.message = None;
                             }
                             PostAction::Launch {
                                 launches,
@@ -3240,14 +3280,14 @@ fn run_tui() -> anyhow::Result<()> {
         if let Some((session_name, popup_title)) = pending_popup_session.take() {
             // Flush state before yielding terminal to tmux popup (could last a long time)
             flush_project_state(app.project_mut());
-            open_tmux_popup(
+            show_agent_session(
                 &mut terminal,
+                &mut app,
                 &session_name,
                 &popup_title,
-                app.project().display_name(),
                 &shared.poll_suspended,
+                &action_tx,
             )?;
-            app.message = None;
             needs_redraw = true;
         }
 
@@ -3324,6 +3364,10 @@ fn run_tui() -> anyhow::Result<()> {
                     needs_redraw = true;
                 }
             }
+        }
+
+        if let Some(rex_sync) = &mut rex_sync {
+            rex_sync.tick(&app, terminal.backend_mut());
         }
 
         // --- Shared: port data (distributed to all projects) ---
@@ -3657,6 +3701,8 @@ fn run_tui() -> anyhow::Result<()> {
         }
     }
     lock::release_lock(&lock_root);
+    external::rex::forget_board_session(&lock_root);
+    external::rex::stop_watching_sessions();
 
     pop_kitty_flags(terminal.backend_mut());
     disable_raw_mode()?;
@@ -3729,13 +3775,35 @@ impl Drop for SuspendGuard<'_> {
     }
 }
 
-fn open_tmux_popup(
+/// Show an agent session: a tmux popup over the board, or the session
+/// itself in the Rex app. Rex switches on an action thread, so a slow or
+/// stuck Rex server can't freeze the board; a failure comes back as an
+/// action result.
+fn show_agent_session(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
     session_name: &str,
     title: &str,
-    display_name: &str,
     suspended: &AtomicBool,
+    action_tx: &mpsc::Sender<ActionResult>,
 ) -> anyhow::Result<()> {
+    app.message = None;
+    // Rex shows the session full-window; the board keeps the terminal, so
+    // there is nothing to hand over.
+    if external::mux::backend() == external::mux::Backend::Rex {
+        app.begin_busy();
+        let session_name = session_name.to_string();
+        let tx = action_tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(rex_open_result(
+                &session_name,
+                external::rex::open_session(&session_name),
+            ));
+        });
+        return Ok(());
+    }
+
+    let display_name = app.project().display_name().to_string();
     let _guard = SuspendGuard::new(suspended);
     pop_kitty_flags(terminal.backend_mut());
     disable_raw_mode()?;
@@ -3753,6 +3821,25 @@ fn open_tmux_popup(
     terminal.clear()?;
 
     Ok(())
+}
+
+/// The status bar line for switching the Rex app to `session_name`.
+fn rex_open_result(session_name: &str, outcome: Result<(), error::AppError>) -> ActionResult {
+    let (message, message_kind) = match outcome {
+        Ok(()) => (
+            format!("Showing {session_name} in Rex"),
+            app::MessageKind::Info,
+        ),
+        Err(e) => (
+            format!("Couldn't show {session_name} in Rex: {e}"),
+            app::MessageKind::Error,
+        ),
+    };
+    ActionResult {
+        message,
+        message_kind,
+        ..Default::default()
+    }
 }
 
 fn open_external_editor(
@@ -3893,6 +3980,21 @@ mod tests {
             table.get("orchestrator_prompt").and_then(|v| v.as_str()),
             Some("line one\nline two\twith \"quotes\"")
         );
+    }
+
+    #[test]
+    fn multiplexer_takes_only_known_backends() {
+        for value in ["tmux", "rex", "auto"] {
+            assert_eq!(
+                toml_literal_for(ConfigKeyKind::Multiplexer, value).unwrap(),
+                format!("\"{value}\"")
+            );
+        }
+        assert!(toml_literal_for(ConfigKeyKind::Multiplexer, "Rex").is_err());
+        assert!(matches!(
+            config_key_kind("multiplexer"),
+            Some(ConfigKeyKind::Multiplexer)
+        ));
     }
 
     #[test]

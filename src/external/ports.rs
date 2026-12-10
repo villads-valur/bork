@@ -1,18 +1,19 @@
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
+use crate::external::{mux, rex};
 use crate::types::AgentKind;
 
-/// Result of polling listening ports across all tmux sessions.
+/// Result of polling listening ports across all agent sessions.
 pub struct PortPollResult {
     /// Map from tmux session name to the TCP ports that session's processes are listening on.
     pub ports: HashMap<String, Vec<u16>>,
 }
 
 /// A row from `ps`: parent PID and executable name.
-struct ProcessInfo {
-    ppid: u32,
-    name: String,
+pub(crate) struct ProcessInfo {
+    pub(crate) ppid: u32,
+    pub(crate) name: String,
 }
 
 /// Detect listening TCP ports for each alive tmux session.
@@ -26,6 +27,9 @@ struct ProcessInfo {
 pub fn poll_listening_ports(sessions: &HashSet<String>) -> HashMap<String, Vec<u16>> {
     if sessions.is_empty() {
         return HashMap::new();
+    }
+    if mux::backend() == mux::Backend::Rex {
+        return rex_listening_ports(sessions);
     }
 
     let session_panes = list_all_pane_pids(sessions);
@@ -44,6 +48,42 @@ pub fn poll_listening_ports(sessions: &HashSet<String>) -> HashMap<String, Vec<u
     }
 
     match_ports_to_sessions(&session_panes, &listening, &processes)
+}
+
+/// Under Rex, the ports come from each terminal's own `ports` report instead
+/// of lsof and the process tree. Listeners owned by an agent are dropped, as
+/// with tmux.
+fn rex_listening_ports(sessions: &HashSet<String>) -> HashMap<String, Vec<u16>> {
+    let Ok(all) = rex::listening_ports() else {
+        return HashMap::new();
+    };
+    filter_rex_ports(all, sessions, &build_process_table())
+}
+
+/// Keep the ports of `sessions`, minus listeners owned by an agent, sorted
+/// and without duplicates. Sessions left with no port are dropped.
+fn filter_rex_ports(
+    all: rex::SessionPortMap,
+    sessions: &HashSet<String>,
+    processes: &HashMap<u32, ProcessInfo>,
+) -> HashMap<String, Vec<u16>> {
+    let is_agent = |pid: Option<u32>| {
+        pid.and_then(|pid| processes.get(&pid))
+            .is_some_and(|info| is_agent_process(&info.name))
+    };
+    all.into_iter()
+        .filter(|(label, _)| sessions.contains(label))
+        .filter_map(|(label, ports)| {
+            let mut ports: Vec<u16> = ports
+                .into_iter()
+                .filter(|(_, pid)| !is_agent(*pid))
+                .map(|(port, _)| port)
+                .collect();
+            ports.sort_unstable();
+            ports.dedup();
+            (!ports.is_empty()).then_some((label, ports))
+        })
+        .collect()
 }
 
 fn match_ports_to_sessions(
@@ -200,7 +240,7 @@ fn extract_port_from_name(name: &str) -> Option<u16> {
 }
 
 /// Build a PID -> (parent PID, command) table from `ps -eo pid,ppid,comm`.
-fn build_process_table() -> HashMap<u32, ProcessInfo> {
+pub(crate) fn build_process_table() -> HashMap<u32, ProcessInfo> {
     let output = Command::new("ps").args(["-eo", "pid,ppid,comm"]).output();
 
     let Ok(output) = output else {
@@ -215,7 +255,7 @@ fn build_process_table() -> HashMap<u32, ProcessInfo> {
 
 /// Parse `ps -eo pid,ppid,comm` output (with header). `comm` is the last
 /// column and may contain spaces (macOS app bundle paths).
-fn parse_ps_output(output: &str) -> HashMap<u32, ProcessInfo> {
+pub(crate) fn parse_ps_output(output: &str) -> HashMap<u32, ProcessInfo> {
     let mut map = HashMap::new();
     for line in output.lines().skip(1) {
         let mut parts = line.split_whitespace();
@@ -235,6 +275,31 @@ fn parse_ps_output(output: &str) -> HashMap<u32, ProcessInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rex_ports_drop_agents_and_other_sessions() {
+        let processes = parse_ps_output("PID PPID COMM\n10 1 claude\n11 1 node\n");
+        let all = rex::SessionPortMap::from([
+            (
+                "p-p-1".to_string(),
+                // Claude's IDE bridge, a dev server twice, and a pid ps
+                // didn't list.
+                vec![
+                    (51000, Some(10)),
+                    (5173, Some(11)),
+                    (3000, Some(11)),
+                    (5173, None),
+                ],
+            ),
+            ("p-p-2".to_string(), vec![(52000, Some(10))]),
+            ("other".to_string(), vec![(8080, Some(11))]),
+        ]);
+        let sessions = HashSet::from(["p-p-1".to_string(), "p-p-2".to_string()]);
+        assert_eq!(
+            filter_rex_ports(all, &sessions, &processes),
+            HashMap::from([("p-p-1".to_string(), vec![3000, 5173])])
+        );
+    }
 
     #[test]
     fn parse_lsof_basic() {

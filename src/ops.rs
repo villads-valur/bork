@@ -2605,6 +2605,45 @@ mod tests {
         assert_eq!(updated.github_pr_links[0].number, 42);
     }
 
+    /// Rex's palette (`rex_board.lua`) reads these keys from
+    /// `bork issue list --json`.
+    #[test]
+    fn list_json_keeps_the_keys_the_rex_palette_reads() {
+        let dir = setup_project();
+        let root = dir.path();
+
+        create_issue(
+            root,
+            CreateOptions {
+                title: "Palette card".into(),
+                column: None,
+                agent_kind: None,
+                agent_mode: None,
+                prompt: None,
+                model: None,
+                kind: None,
+            },
+        )
+        .unwrap();
+        attach_pr(root, "test-1", 42).unwrap();
+
+        let output = list_issues(
+            root,
+            &ListOptions {
+                column: None,
+                json: true,
+                linked: None,
+            },
+        )
+        .unwrap();
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&output).unwrap();
+        let card = &parsed[0];
+        assert_eq!(card["id"], "test-1");
+        assert_eq!(card["title"], "Palette card");
+        assert!(card["column"].is_string());
+        assert_eq!(card["github_pr_links"][0]["number"], 42);
+    }
+
     #[test]
     fn update_nonexistent_fails() {
         let dir = setup_project();

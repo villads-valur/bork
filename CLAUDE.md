@@ -13,16 +13,16 @@ Terminal kanban board for orchestrating OpenCode/Claude Code/Codex/Pi/Cursor cod
 ```
 Main Thread (50ms tick event loop)
 ├── Shared workers (one each, app-wide)
-│   ├── Tmux Session Worker (polls every 2s - one global `tmux list-sessions`)
-│   ├── Port Poll Worker (polls every 10s - listening TCP ports via lsof/ps)
+│   ├── Tmux Session Worker (polls every 2s - one global `tmux list-sessions`; under Rex every 30s, woken by a `rex events` follower)
+│   ├── Port Poll Worker (polls every 10s - listening TCP ports via lsof/ps; under Rex, each terminal's own ports report)
 │   ├── Linear Worker (polls every 45s - assigned Linear issues + open projects, conditional on `linear` CLI)
 │   ├── tuicr Draft Worker (polls every 10s - unposted tuicr comments, conditional on `tuicr`)
-│   ├── Activity Poller (polls every 5s - agent status dirs for all registered projects, feeds the sidebar's needs-you dots)
+│   ├── Activity Poller (polls every 5s - agent status dirs for all registered projects, plus the Rex status overlay; feeds the sidebar's needs-you dots)
 │   ├── Update Check Worker (every 6h - new-version banner, plus cache mtime poll every 2s)
 │   └── Backup Worker (checks 15s after startup, then hourly; runs `backup::run` when no
 │                      success in 24h or on `Shift+B`; feeds the header's backup warning)
 ├── Primary ProjectWorkers (for focused project)
-│   ├── Agent Status Worker (polls every 2s - agent status files)
+│   ├── Agent Status Worker (polls every 2s - agent status files; under Rex, with the agents' own `OSC 7501` status records laid over them)
 │   ├── Git Status Worker (adaptive: in-progress worktrees ~5s, others 15-30s, done
 │   │                       skipped; per-worktree `git status` under a global
 │   │                       concurrency bound + one batched `git worktree list
@@ -61,6 +61,7 @@ src/
 ├── toml_lite.rs      # Shared minimal TOML reader for config files
 ├── handler.rs        # Action dispatch, state mutations, dialog submit/confirm
 ├── undo.rs           # Single-slot undo (UndoEntry + Change variants: column moves, deletes; 10s window)
+├── rex_sync.rs       # Rex only: keeps the Rex sidebar, agent tab names and needs-you records in step with the board
 ├── config.rs         # Config/state persistence (atomic writes)
 ├── global_config.rs  # Global project registry (~/.config/bork/projects.json)
 ├── types.rs          # Domain types (Issue, Column, AgentKind, IssueKind, PrStatus, etc.)
@@ -84,6 +85,9 @@ src/
 │   └── keybindings.rs # KeyEvent → Action mapping (vim-style, per input mode)
 ├── external/
 │   ├── mod.rs
+│   ├── mux.rs        # Multiplexer facade: callers use this, not tmux.rs; picks tmux or Rex once per process (`multiplexer` global setting)
+│   ├── rex.rs        # Rex backend: sessions via the `rex` CLI, one Lua snapshot per query, native agent statuses from OSC 7501 records, listening ports
+│   ├── rex_config.rs # `bork install`/`uninstall`: marked block from rex_board.lua in Rex's init.lua
 │   ├── tmux.rs       # Tmux session management
 │   ├── agent/        # Agent session launcher + provider registry
 │   │   ├── mod.rs    # Generic launcher, AgentProvider trait, AgentKind→provider dispatch, shared helpers
@@ -151,7 +155,7 @@ State lives in `.bork/` at the container root. Config is detected by walking up 
 
 ## Global State
 
-- `~/.config/bork/config.toml` — global config layer (agents allowlist, default_agent, default_mode, default_prompt, review_prompt, stack_review_prompt, orchestrator_prompt, setup_script, teardown_script, auto_import_reviews, auto_import_authored_prs, etc.). Same flat schema as `<project>/.bork/config.toml`; project values override global. `default_mode` (alias `agent_mode`) sets the default agent mode (plan/build/yolo) for new issues created via the TUI dialog or `bork issue create`/`bork issue start` when no `--mode` is given, and for imported cards (review/authored PRs, stacks, Linear, `bork worktree`), which go through `Project::new_issue`. Unset, new issues get yolo for agents that support it (claude, codex) and build for the rest (`ops::default_agent_mode`). Scalar keys can be read/written with `bork config get|set|list`.
+- `~/.config/bork/config.toml` — global config layer (agents allowlist, default_agent, default_mode, default_prompt, review_prompt, stack_review_prompt, orchestrator_prompt, setup_script, teardown_script, auto_import_reviews, auto_import_authored_prs, etc.). Same flat schema as `<project>/.bork/config.toml`; project values override global. `default_mode` (alias `agent_mode`) sets the default agent mode (plan/build/yolo) for new issues created via the TUI dialog or `bork issue create`/`bork issue start` when no `--mode` is given, and for imported cards (review/authored PRs, stacks, Linear, `bork worktree`), which go through `Project::new_issue`. Unset, new issues get yolo for agents that support it (claude, codex) and build for the rest (`ops::default_agent_mode`). Scalar keys can be read/written with `bork config get|set|list`. `multiplexer` (`tmux`, the default, `rex`, or `auto`: Rex inside a Rex terminal outside tmux) is global-only and read once per process (`config::multiplexer_setting`, `external::mux::backend`).
 - `~/.config/bork/projects.json` — registry of all bork projects (auto-registered, auto-pruned). Its order is the sidebar order (Shift+J/K in the sidebar). Each entry's `name` follows the config `project_name`; an optional `label` holds a rename from the sidebar (Shift+R) and is shown in the sidebar, header, lane titles and terminal title. Issue IDs and tmux session names always use `project_name`. `--project` matches `name` or `label`. Removing from the sidebar (Shift+D, with a y/n prompt) only unregisters; files stay on disk.
 - `~/.config/bork/bork.pid` — flock-based single instance lock
 

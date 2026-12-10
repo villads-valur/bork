@@ -315,6 +315,21 @@ pub(crate) mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// Rex's palette (`rex_board.lua`) reads these keys from
+    /// `bork project list --json`.
+    #[test]
+    fn project_json_keeps_the_keys_the_rex_palette_reads() {
+        let entry = ProjectEntry {
+            name: "bork".into(),
+            path: PathBuf::from("/code/bork"),
+            label: Some("Bork".into()),
+        };
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["name"], "bork");
+        assert_eq!(json["path"], "/code/bork");
+        assert_eq!(json["label"], "Bork");
+    }
+
     fn make_temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("bork-proj-{}-{}", name, std::process::id()));
         let _ = fs::remove_dir_all(&dir);
