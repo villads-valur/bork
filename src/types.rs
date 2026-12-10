@@ -528,6 +528,12 @@ pub struct Issue {
     #[serde(default)]
     pub linked_issues: Vec<String>,
 
+    /// Hides the issues linked to this orchestrator from the board (see
+    /// `ops::rolled_up_ids`). Only orchestrators carry it; `set_kind` clears
+    /// it when the issue leaves that kind.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rolled_up: bool,
+
     /// Cursor cloud agent, only for `IssueKind::Cloud` issues.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloud: Option<CloudAgent>,
@@ -614,6 +620,7 @@ impl Issue {
             linked_issues: Vec::new(),
             cloud: None,
             parked_after_pr_close: false,
+            rolled_up: false,
             session_id: None,
             linear_id: None,
             linear_identifier: None,
@@ -853,6 +860,7 @@ impl Issue {
             self.stack_review_import = None;
         } else {
             self.linear_projects.clear();
+            self.rolled_up = false;
         }
         true
     }
@@ -1268,6 +1276,14 @@ mod tests {
         assert!(issue.sessions.is_empty());
         assert_eq!(issue.worktree, Some("bork-1-fix-bug".into()));
         assert_eq!(issue.github_pr_links.len(), 1);
+    }
+
+    #[test]
+    fn set_kind_from_orchestrator_clears_the_roll_up() {
+        let mut issue = issue_with_session_state(IssueKind::Orchestrator);
+        issue.rolled_up = true;
+        let _ = issue.set_kind(IssueKind::Agentic);
+        assert!(!issue.rolled_up);
     }
 
     #[test]

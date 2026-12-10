@@ -175,6 +175,27 @@ fn link_badge(issue: &Issue) -> Option<Span<'static>> {
     ))
 }
 
+/// "▸ 5 hidden, 2 need you" on a rolled-up orchestrator, shortened to
+/// "▸5 !2" when the card is too narrow for the words.
+fn roll_up_spans(hidden: usize, need_you: usize, budget: usize) -> Vec<Span<'static>> {
+    let mut count = format!("\u{25b8} {hidden} hidden");
+    let mut attention = format!(", {need_you} need you");
+    if count.chars().count() + attention.chars().count() + 8 > budget {
+        count = format!("\u{25b8}{hidden}");
+        attention = format!(" !{need_you}");
+    }
+    let mut spans = vec![Span::styled(count, Style::default().fg(Color::Cyan))];
+    if need_you > 0 {
+        spans.push(Span::styled(
+            attention,
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+    spans
+}
+
 fn format_status_line(ctx: &CardContext) -> Line<'static> {
     if ctx.issue.kind == IssueKind::NonAgentic {
         return Line::from(attention_spans(ctx));
@@ -264,6 +285,10 @@ fn format_bottom_line(ctx: &CardContext, max_width: usize) -> Line<'static> {
     let mut left = vec![Span::raw("  ")];
     if let Some(badge) = link_badge(issue) {
         left.push(badge);
+        left.push(Span::raw(" "));
+    }
+    if let Some((hidden, need_you)) = ctx.project.roll_up_summary(issue) {
+        left.extend(roll_up_spans(hidden, need_you, left_budget));
         left.push(Span::raw(" "));
     }
     // Comments arrive after the first poll, so they go after the Linear IDs to

@@ -213,6 +213,8 @@ struct RenderCache {
     listening_ports: Option<(u64, bool)>,
     /// `linked_component`: (fingerprint of the link graph, anchor, component).
     linked_component: Option<(u64, String, HashSet<String>)>,
+    /// `with_rolled_up_ids`: (fingerprint of links, kinds and roll-ups, hidden ids).
+    rolled_up_ids: Option<(u64, HashSet<String>)>,
 }
 
 impl Project {
@@ -467,16 +469,97 @@ impl Project {
             })
             .filter(|(_, issue)| !self.attention_filter || self.needs_you(issue))
             .collect();
-        let Some(anchor) = self.link_filter.as_deref() else {
+        if let Some(anchor) = self.link_filter.as_deref() {
+            // Resolve the component once (cached) instead of per-issue, then filter.
+            return self.with_linked_component(anchor, |component| {
+                matches
+                    .into_iter()
+                    .filter(|(_, issue)| component.contains(&issue.id.to_lowercase()))
+                    .collect()
+            });
+        }
+        // A search or filter is an explicit ask, so it shows rolled-up issues too.
+        let reveals_rolled_up = !query.is_empty() || self.attention_filter;
+        if reveals_rolled_up || !self.issues.iter().any(|issue| issue.rolled_up) {
             return matches;
-        };
-        // Resolve the component once (cached) instead of per-issue, then filter.
-        self.with_linked_component(anchor, |component| {
+        }
+        self.with_rolled_up_ids(|hidden| {
             matches
                 .into_iter()
-                .filter(|(_, issue)| component.contains(&issue.id.to_lowercase()))
+                .filter(|(_, issue)| !hidden.contains(&issue.id.to_lowercase()))
                 .collect()
         })
+    }
+
+    /// Runs `f` with the (memoized) ids hidden by rolled-up orchestrators, for
+    /// the same reason as `with_linked_component`.
+    fn with_rolled_up_ids<T>(&self, f: impl FnOnce(&HashSet<String>) -> T) -> T {
+        let fingerprint = xor_fingerprint(self.issues.iter().map(|issue| {
+            (
+                &issue.id,
+                &issue.linked_issues,
+                issue.kind == IssueKind::Orchestrator,
+                issue.rolled_up,
+            )
+        }));
+        {
+            let cache = self.render_cache.borrow();
+            if let Some((cached_fp, hidden)) = cache.rolled_up_ids.as_ref() {
+                if *cached_fp == fingerprint {
+                    return f(hidden);
+                }
+            }
+        }
+        let hidden = crate::ops::rolled_up_ids(&self.issues);
+        let result = f(&hidden);
+        self.render_cache.borrow_mut().rolled_up_ids = Some((fingerprint, hidden));
+        result
+    }
+
+    /// Hidden issues behind a rolled-up orchestrator card: how many there are
+    /// and how many of them need you. `None` when nothing is hidden.
+    pub fn roll_up_summary(&self, issue: &Issue) -> Option<(usize, usize)> {
+        if !issue.rolled_up || issue.kind != IssueKind::Orchestrator {
+            return None;
+        }
+        let group = crate::ops::rolled_up_group(&self.issues, issue);
+        if group.is_empty() {
+            return None;
+        }
+        let need_you = group.iter().filter(|hidden| self.needs_you(hidden)).count();
+        Some((group.len(), need_you))
+    }
+
+    /// Rolls the selected orchestrator's linked issues up or shows them again.
+    /// Returns the orchestrator id, the new state and the group size.
+    pub fn toggle_roll_up(&mut self, query: &str) -> Result<(String, bool, usize), &'static str> {
+        let Some(index) = self.selected_issue_index(query) else {
+            return Err("No issue selected");
+        };
+        let issue = &self.issues[index];
+        if issue.kind != IssueKind::Orchestrator {
+            return Err("Only orchestrators can roll up their linked issues");
+        }
+        let group: Vec<String> = crate::ops::rolled_up_group(&self.issues, issue)
+            .iter()
+            .map(|hidden| hidden.id.to_lowercase())
+            .collect();
+        let rolled_up = !issue.rolled_up;
+        if rolled_up && group.is_empty() {
+            return Err("No linked issues to roll up");
+        }
+        let id = issue.id.clone();
+        self.keep_selected_issue(query, |project| {
+            project.issues[index].rolled_up = rolled_up;
+            if rolled_up {
+                // A mark on a card you can't see would still get bulk actions.
+                for hidden in &group {
+                    project.marked_issues.remove(hidden);
+                }
+            }
+            project.mark_dirty();
+        });
+        Ok((id, rolled_up, group.len()))
     }
 
     /// Connected component of the link graph containing `anchor` (BFS over
@@ -2186,6 +2269,7 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
         stack_review_import: _,
         linked_issues: _,
         parked_after_pr_close: _,
+        rolled_up: _,
         // Merged field-wise in merge_cloud_fields().
         cloud: _,
         // Merged entry-wise, interleaved with the kind/orchestrator logic below.
@@ -2235,6 +2319,7 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
     merge_field!(stack_review_import);
     merge_field!(linked_issues);
     merge_field!(parked_after_pr_close);
+    merge_field!(rolled_up);
 
     merge_cloud_fields(memory, base, file);
 
@@ -9488,6 +9573,130 @@ mod tests {
         assert!(ids.contains(&"bork-1"));
         assert!(ids.contains(&"bork-2"));
         assert!(!ids.contains(&"bork-3"));
+    }
+
+    /// bork-1 is an orchestrator with sub-issue bork-2, which spawned bork-3.
+    /// bork-4 is a second orchestrator in the same group, bork-5 is unrelated.
+    fn roll_up_app() -> App {
+        let mut orchestrator = linked_issue("bork-1", &["bork-2", "bork-4"]);
+        orchestrator.kind = IssueKind::Orchestrator;
+        let mut other_orchestrator = linked_issue("bork-4", &["bork-1"]);
+        other_orchestrator.kind = IssueKind::Orchestrator;
+        test_app(vec![
+            orchestrator,
+            linked_issue("bork-2", &["bork-1", "bork-3"]),
+            linked_issue("bork-3", &["bork-2"]),
+            other_orchestrator,
+            test_issue("bork-5", Column::Todo),
+        ])
+    }
+
+    fn visible_ids(app: &App, query: &str) -> Vec<String> {
+        app.active_project()
+            .issues_in_column(Column::Todo, query)
+            .iter()
+            .map(|(_, issue)| issue.id.clone())
+            .collect()
+    }
+
+    #[test]
+    fn roll_up_hides_the_linked_group_but_not_orchestrators() {
+        let mut app = roll_up_app();
+
+        let toggled = app.project_mut().toggle_roll_up("");
+
+        assert_eq!(toggled, Ok(("bork-1".to_string(), true, 2)));
+        assert_eq!(visible_ids(&app, ""), ["bork-1", "bork-4", "bork-5"]);
+        assert!(app.project().state_dirty);
+    }
+
+    #[test]
+    fn roll_up_toggles_back_and_keeps_the_orchestrator_selected() {
+        let mut app = roll_up_app();
+        let _ = app.project_mut().toggle_roll_up("");
+
+        let toggled = app.project_mut().toggle_roll_up("");
+
+        assert_eq!(toggled, Ok(("bork-1".to_string(), false, 2)));
+        assert_eq!(visible_ids(&app, "").len(), 5);
+        assert_eq!(app.project().selected_issue("").unwrap().id, "bork-1");
+    }
+
+    #[test]
+    fn roll_up_hides_issues_linked_later() {
+        let mut app = roll_up_app();
+        let _ = app.project_mut().toggle_roll_up("");
+
+        let project = app.project_mut();
+        project.issues[4].linked_issues = vec!["bork-1".into()];
+        project.issues[0].linked_issues.push("bork-5".into());
+
+        assert_eq!(visible_ids(&app, ""), ["bork-1", "bork-4"]);
+    }
+
+    #[test]
+    fn roll_up_is_refused_for_other_kinds_and_empty_groups() {
+        let mut lone = test_issue("bork-1", Column::Todo);
+        lone.kind = IssueKind::Orchestrator;
+        let mut app = test_app(vec![lone, linked_issue("bork-2", &["bork-3"])]);
+
+        assert_eq!(
+            app.project_mut().toggle_roll_up(""),
+            Err("No linked issues to roll up")
+        );
+        app.project_mut().selected_row[0] = 1;
+        assert_eq!(
+            app.project_mut().toggle_roll_up(""),
+            Err("Only orchestrators can roll up their linked issues")
+        );
+        assert!(app.project().issues.iter().all(|issue| !issue.rolled_up));
+    }
+
+    #[test]
+    fn search_and_filters_still_show_rolled_up_issues() {
+        let mut app = roll_up_app();
+        let _ = app.project_mut().toggle_roll_up("");
+
+        assert_eq!(visible_ids(&app, "bork-3"), ["bork-3"]);
+
+        app.project_mut().link_filter = Some("bork-1".into());
+        assert_eq!(
+            visible_ids(&app, ""),
+            ["bork-1", "bork-2", "bork-3", "bork-4"]
+        );
+    }
+
+    #[test]
+    fn rolled_up_issues_that_need_you_are_counted_and_pass_the_attention_filter() {
+        let mut app = roll_up_app();
+        app.project_mut().issues[2]
+            .github_pr_links
+            .push(LinkedGithubPr {
+                number: 7,
+                imported: false,
+                import_source: None,
+            });
+        app.project_mut().live.user_prs = vec![test_pr(7, "feature")];
+        let _ = app.project_mut().toggle_roll_up("");
+
+        let project = app.project();
+        assert_eq!(project.roll_up_summary(&project.issues[0]), Some((2, 1)));
+        assert_eq!(project.attention_count(), 1);
+        assert_eq!(project.roll_up_summary(&project.issues[3]), None);
+
+        app.project_mut().attention_filter = true;
+        assert_eq!(visible_ids(&app, ""), ["bork-3"]);
+    }
+
+    #[test]
+    fn roll_up_drops_marks_on_the_hidden_issues() {
+        let mut app = roll_up_app();
+        let project = app.project_mut();
+        project.marked_issues = ["bork-2", "bork-5"].map(String::from).into();
+
+        let _ = project.toggle_roll_up("");
+
+        assert_eq!(project.marked_issues, HashSet::from(["bork-5".to_string()]));
     }
 
     #[test]

@@ -782,6 +782,16 @@ fn handle_normal(
             app.toggle_link_filter(ctx);
             PostAction::None
         }
+        Action::ToggleRollUp => {
+            match app.context_project_mut(ctx).toggle_roll_up(&q) {
+                Ok((id, true, count)) => {
+                    app.set_message(format!("Rolled up {count} linked under {id}, z to show"));
+                }
+                Ok((id, false, _)) => app.set_message(format!("Showing issues linked to {id}")),
+                Err(reason) => app.set_warning(reason),
+            }
+            PostAction::None
+        }
         Action::ToggleAttentionFilter => {
             app.toggle_attention_filter(ctx);
             PostAction::None

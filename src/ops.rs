@@ -112,6 +112,29 @@ pub fn linked_component(issues: &[Issue], anchor: &str) -> HashSet<String> {
     seen
 }
 
+/// Issues a rolled-up `orchestrator` hides: everything reachable from it
+/// through links, except orchestrators. Issues spawned by a sub-issue link to
+/// that sub-issue, so direct links alone would miss them.
+pub fn rolled_up_group<'a>(issues: &'a [Issue], orchestrator: &Issue) -> Vec<&'a Issue> {
+    let component = linked_component(issues, &orchestrator.id);
+    issues
+        .iter()
+        .filter(|issue| {
+            issue.kind != IssueKind::Orchestrator && component.contains(&issue.id.to_lowercase())
+        })
+        .collect()
+}
+
+/// Lowercased ids of every issue hidden by a rolled-up orchestrator.
+pub fn rolled_up_ids(issues: &[Issue]) -> HashSet<String> {
+    issues
+        .iter()
+        .filter(|issue| issue.rolled_up && issue.kind == IssueKind::Orchestrator)
+        .flat_map(|orchestrator| rolled_up_group(issues, orchestrator))
+        .map(|issue| issue.id.to_lowercase())
+        .collect()
+}
+
 pub fn list_issues(project_root: &Path, opts: &ListOptions) -> anyhow::Result<String> {
     let state = config::load_state(project_root);
     let config = config::load_config_from(project_root);
