@@ -353,7 +353,7 @@ fn get_worktree_status(worktree_path: &Path) -> Option<WorktreeStatus> {
     Some(parse_git_status(&stdout))
 }
 
-fn get_branch_name(worktree_path: &Path) -> Option<String> {
+pub(crate) fn get_branch_name(worktree_path: &Path) -> Option<String> {
     let stdout = git_output(worktree_path, &["rev-parse", "--abbrev-ref", "HEAD"])?;
     let branch = stdout.trim();
     if branch.is_empty() || branch == "HEAD" {

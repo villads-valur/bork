@@ -70,6 +70,7 @@ src/
 ├── lock.rs           # Single-instance PID file lock + signal handlers (SIGTERM, SIGHUP)
 ├── worktree.rs       # `bork worktree` subcommand (create git worktree, register with state)
 ├── issue_plan.rs     # Save an issue's plan before its worktree is removed; drop `plans/<id>/` on purge
+├── event_hooks.rs    # `[hooks]` shell commands run on card changes (focused project only), one at a time
 ├── backup/           # Backups (library; `bork backup` CLI in main.rs is a thin layer)
 │   ├── mod.rs        # Selection, plan/run (one tar.gz, skip when unchanged), is_due, save_issue_plan
 │   ├── config.rs     # `[backup]`: enabled (project file), path (global file)
@@ -239,6 +240,10 @@ Each `Issue` can link to multiple Linear issues and GitHub PRs via Vec fields:
 Legacy singular fields (`linear_id`, `pr_number`, etc.) are kept for deserialization backward compat but marked `#[serde(skip_serializing)]`. Migration happens automatically in `load_state()`.
 
 The dialog picker uses multi-select in Attach mode (Enter toggles, Backspace removes last). Import mode stays single-select (creates a new bork issue per selection).
+
+## Event hooks
+
+`[hooks]` in either config layer maps an event (`pr_opened`, `pr_ready`, `pr_merged`, `checks_failed`, `changes_requested`, `needs_you`, `card_moved`, `agent_finished`, `review_requested`) to a shell command (`AppConfig.hooks`, merged per event; an empty command turns a global hook off). Every 2s (`STATE_POLL_TICKS`), once PRs are polled, `event_hooks::due_runs` compares each card of the focused project with its snapshot (`Project::collect_hook_runs`; a card seen for the first time only records its snapshot) and queues a `HookRun` per change with a command; other projects drop their snapshots so refocusing never replays. `checks_failed` and `changes_requested` read `pr_attention` (own open PRs) and run on every rising edge; `needs_you` runs once per reason until the card changes column. One background thread runs hooks one at a time via `sh -c` in the card's worktree (or project root) with `BORK_*` variables, kills the process group after 60s and logs failures to `.bork/errors.log`. `HookRunner::stop` on quit kills the running hook's group and drops the queue. Hooks get `BORK_ISSUE_ID` on purpose (CLI commands act as the card) but not `BORK_SESSION`/`BORK_STATUS_DIR`, which the agent status hooks write through; the session name is `BORK_AGENT_SESSION`. `review_requested` runs for a review import that appears after the board was first seen (`HookSnapshots.primed`, so startup imports run nothing) or moves into Code Review. PR-derived states (merged, ready, checks, changes) keep their last value while a poll misses the PR, so its return isn't a new change. `bork hooks fire <event> <id> [--env K=V]` (`event_hooks::fire_by_hand`) runs one hook in the foreground with output shown, looking the PR up on GitHub (linked PR, else the worktree branch) since the CLI has no polls. Hooks never launch agents themselves.
 
 ## Issue Links
 

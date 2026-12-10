@@ -6,6 +6,7 @@ mod cloud;
 mod config;
 mod dialog_state;
 mod error;
+mod event_hooks;
 mod external;
 mod github_poll;
 mod global_config;
@@ -711,6 +712,12 @@ enum Command {
         command: IssueCommand,
     },
 
+    /// Event hooks from the `[hooks]` config section
+    Hooks {
+        #[command(subcommand)]
+        command: HooksCommand,
+    },
+
     /// Manage integrations (Linear, GitHub PRs)
     Integration {
         #[command(subcommand)]
@@ -1236,6 +1243,9 @@ fn main() -> anyhow::Result<()> {
         ),
         Some(Command::Project { command }) => run_project_command(command),
         Some(Command::Issue { command }) => run_issue_command(command),
+        Some(Command::Hooks {
+            command: HooksCommand::Fire { event, id, env },
+        }) => event_hooks::fire_by_hand(&config::find_project_root(), &event, &id, &env),
         Some(Command::Integration { command }) => run_integration_command(command),
         Some(Command::Config { command }) => run_config_command(command),
         Some(Command::Cloud { command }) => match command {
@@ -1768,6 +1778,22 @@ fn run_config_command(command: ConfigCommand) -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+#[derive(Subcommand)]
+enum HooksCommand {
+    /// Run an event's hook for a card now, with the variables bork gives it
+    Fire {
+        /// Event (pr_opened, pr_ready, pr_merged, checks_failed, changes_requested, needs_you, card_moved, agent_finished, review_requested)
+        event: String,
+
+        /// Card to run it for (e.g. bork-3)
+        id: String,
+
+        /// Extra variable for the hook, e.g. --env BORK_RUN_SECS=600 (repeatable)
+        #[arg(long = "env", value_name = "KEY=VALUE")]
+        env: Vec<String>,
+    },
 }
 
 /// Purge deleted issues past `keep_deleted_days`. Best effort: a failure is a
@@ -2999,6 +3025,7 @@ fn run_tui() -> anyhow::Result<()> {
     // that stays wrong would otherwise re-raise the same warning forever.
     let mut last_linear_error: Option<String> = None;
     let mut state_poll_counter: usize = 0;
+    let hook_runner = event_hooks::HookRunner::spawn();
     // Cleared if the backup worker thread dies (a panic), so a pending
     // "back up now" doesn't spin forever.
     let mut backup_worker_alive = true;
@@ -3607,6 +3634,10 @@ fn run_tui() -> anyhow::Result<()> {
         if state_poll_counter >= STATE_POLL_TICKS {
             state_poll_counter = 0;
 
+            for run in event_hooks::due_runs(&mut app, app::unix_now()) {
+                hook_runner.queue(run);
+            }
+
             // The 48h backup warning depends on the clock, not on a worker
             // report (the worker may be blocked on the backup lock).
             needs_redraw |= app.refresh_backup_warning(app::unix_now());
@@ -3694,6 +3725,7 @@ fn run_tui() -> anyhow::Result<()> {
 
     shared.shutdown.store(true, Ordering::Relaxed);
     finish_backup_before_quit(&mut terminal, &mut app);
+    hook_runner.stop();
 
     for project in &mut app.projects {
         if project.state_dirty {
