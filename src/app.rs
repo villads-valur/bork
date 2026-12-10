@@ -19,6 +19,7 @@ const MAX_CLEANUP_ATTEMPTS: u32 = 5;
 
 use crate::attention::Attention;
 use crate::config::{AppConfig, AppState, DEFAULT_REVIEW_PROMPT};
+use crate::event_hooks::HookSnapshots;
 use crate::external::git::PollClass;
 use crate::external::linear::{LinearIssue, LinearProject};
 use crate::prune::{PruneAction, PruneCandidate};
@@ -176,6 +177,8 @@ pub struct Project {
     pub link_filter: Option<String>,
     /// Show only cards that need their owner (see `attention_for`).
     pub attention_filter: bool,
+    /// How each card looked at the last hook check, see `collect_hook_runs`.
+    pub hook_snapshots: HookSnapshots,
     pub linear_available: bool,
     pub tuicr_available: bool,
     pub github_available: bool,
@@ -244,6 +247,7 @@ impl Project {
             marked_issues: HashSet::new(),
             link_filter: None,
             attention_filter: false,
+            hook_snapshots: HookSnapshots::default(),
             linear_available: false,
             tuicr_available: false,
             github_available: false,
@@ -1064,7 +1068,7 @@ impl Project {
 
     /// Only the owner's own open, non-draft PRs. A review-requested card
     /// waiting for its first review is the board's ordinary workload.
-    fn pr_attention(&self, issue: &Issue) -> Option<Attention> {
+    pub(crate) fn pr_attention(&self, issue: &Issue) -> Option<Attention> {
         let pr = self.pr_for(issue)?;
         let mine = self.live.user_prs.iter().any(|own| own.number == pr.number);
         if pr.state != PrState::Open || pr.is_draft || !mine {
@@ -3336,6 +3340,8 @@ mod tests {
     use super::*;
     use crate::test_support::{test_config, test_config_named, test_issue, test_issue_titled};
     use crate::types::{AgentKind, IssueKind, MergeQueueState, PrState, PrStatus};
+
+    mod event_hooks;
 
     #[test]
     fn background_project_uses_its_own_agent_allowlist() {
