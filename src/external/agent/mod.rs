@@ -524,7 +524,7 @@ fn setup_result(status: std::process::ExitStatus) -> Result<(), AppError> {
 /// is a successful no-op.
 pub fn terminate_session(project_root: &Path, session_name: &str) -> Result<bool, AppError> {
     let process_sessions = capture_process_sessions(session_name)?;
-    let killed = kill_tmux_session(session_name)?;
+    let killed = kill_mux_session(session_name)?;
 
     let status_dir = config::agent_status_dir(project_root);
     let _ = fs::remove_file(status_dir.join(format!("{session_name}.json")));
@@ -548,14 +548,14 @@ fn capture_process_sessions(_session_name: &str) -> Result<Vec<i32>, AppError> {
 }
 
 /// `mux::kill_session`, stubbed under test so the suite never talks to a
-/// live tmux server.
+/// live tmux or Rex server.
 #[cfg(not(test))]
-fn kill_tmux_session(session_name: &str) -> Result<bool, AppError> {
+fn kill_mux_session(session_name: &str) -> Result<bool, AppError> {
     mux::kill_session(session_name)
 }
 
 #[cfg(test)]
-fn kill_tmux_session(_session_name: &str) -> Result<bool, AppError> {
+fn kill_mux_session(_session_name: &str) -> Result<bool, AppError> {
     Ok(false)
 }
 

@@ -13,7 +13,7 @@ Terminal kanban board for orchestrating OpenCode/Claude Code/Codex/Pi/Cursor cod
 ```
 Main Thread (50ms tick event loop)
 ├── Shared workers (one each, app-wide)
-│   ├── Tmux Session Worker (polls every 2s - one global `tmux list-sessions`; under Rex every 30s, woken by a `rex events` follower)
+│   ├── Session Worker (polls every 2s - one global `tmux list-sessions`; under Rex every 30s, woken by a `rex events` follower)
 │   ├── Port Poll Worker (polls every 10s - listening TCP ports via lsof/ps; under Rex, each terminal's own ports report)
 │   ├── Linear Worker (polls every 45s - assigned Linear issues + open projects, conditional on `linear` CLI)
 │   ├── tuicr Draft Worker (polls every 10s - unposted tuicr comments, conditional on `tuicr`)

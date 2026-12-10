@@ -137,9 +137,9 @@ fn flush_project_state(project: &mut Project) {
     project.update_base_snapshot();
 }
 
-/// Single shared `tmux list-sessions` poller. Tmux sessions are server-global,
+/// Single shared session poller (`mux::list_sessions`). Sessions are server-global,
 /// so one worker serves every project/swimlane instead of N identical polls.
-fn spawn_tmux_session_worker(
+fn spawn_session_worker(
     suspended: Arc<AtomicBool>,
     wake_rx: mpsc::Receiver<()>,
 ) -> mpsc::Receiver<HashSet<String>> {
@@ -2303,7 +2303,7 @@ fn run_integration_command(command: IntegrationCommand) -> anyhow::Result<()> {
 
 struct SharedWorkers {
     tmux_rx: mpsc::Receiver<HashSet<String>>,
-    tmux_wake_tx: mpsc::Sender<()>,
+    session_wake_tx: mpsc::Sender<()>,
     port_rx: mpsc::Receiver<PortPollResult>,
     port_sessions: Arc<Mutex<HashSet<String>>>,
     linear_rx: Option<mpsc::Receiver<LinearPollResult>>,
@@ -2333,9 +2333,9 @@ fn spawn_shared_workers() -> SharedWorkers {
     let shutdown = Arc::new(AtomicBool::new(false));
     let poll_suspended = Arc::new(AtomicBool::new(false));
 
-    let (tmux_wake_tx, tmux_wake_rx) = mpsc::channel::<()>();
-    external::mux::watch_sessions(tmux_wake_tx.clone(), poll_suspended.clone());
-    let tmux_rx = spawn_tmux_session_worker(poll_suspended.clone(), tmux_wake_rx);
+    let (session_wake_tx, session_wake_rx) = mpsc::channel::<()>();
+    external::mux::watch_sessions(session_wake_tx.clone(), poll_suspended.clone());
+    let tmux_rx = spawn_session_worker(poll_suspended.clone(), session_wake_rx);
 
     let port_sessions = Arc::new(Mutex::new(HashSet::<String>::new()));
     let port_rx = spawn_port_poll_worker(
@@ -2351,7 +2351,7 @@ fn spawn_shared_workers() -> SharedWorkers {
 
     SharedWorkers {
         tmux_rx,
-        tmux_wake_tx,
+        session_wake_tx,
         port_rx,
         port_sessions,
         linear_rx: None,
@@ -3270,7 +3270,7 @@ fn run_tui() -> anyhow::Result<()> {
         // terminal). Wake the session pollers so cards update within ms, not
         // a full 2s poll interval.
         if action_results_arrived {
-            let _ = shared.tmux_wake_tx.send(());
+            let _ = shared.session_wake_tx.send(());
             let _ = workers.session_wake_tx.send(());
             for sw in swimlane_workers.values() {
                 let _ = sw.session_wake_tx.send(());
