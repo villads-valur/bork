@@ -524,6 +524,7 @@ agent_finished    = 'if [ "$BORK_RUN_SECS" -gt 600 ]; then say "$BORK_ISSUE_ID i
 | `pr_merged` | the card's PR merges |
 | `checks_failed` | checks on your own open PR start failing (again after they passed) |
 | `changes_requested` | a reviewer requests changes on your own open PR |
+| `pr_conflicting` | your own open PR (draft or not) starts conflicting with its base branch, even while checks fail or changes are requested |
 | `needs_you` | the card has a new reason to need you (once per reason until the card changes column) |
 | `card_moved` | the card changes column, by any means |
 | `agent_finished` | the card's agent goes idle after a run |
