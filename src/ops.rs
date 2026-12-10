@@ -116,13 +116,13 @@ pub fn linked_component(issues: &[Issue], anchor: &str) -> HashSet<String> {
 /// it through links, except orchestrators. Issues spawned by a sub-issue link
 /// to that sub-issue, so direct links alone would miss them.
 pub fn rolled_up_group(issues: &[Issue], orchestrator: &Issue) -> HashSet<String> {
-    let mut group = linked_component(issues, &orchestrator.id);
-    for issue in issues {
-        if issue.kind == IssueKind::Orchestrator {
-            group.remove(&issue.id.to_lowercase());
-        }
-    }
-    group
+    let component = linked_component(issues, &orchestrator.id);
+    issues
+        .iter()
+        .filter(|issue| issue.kind != IssueKind::Orchestrator)
+        .map(|issue| issue.id.to_lowercase())
+        .filter(|id| component.contains(id))
+        .collect()
 }
 
 /// Hidden ids per rolled-up orchestrator, keyed by its lowercased id.

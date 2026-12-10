@@ -549,7 +549,18 @@ impl Project {
         if issue.rolled_up {
             self.keep_selected_issue(query, |project| project.issues[index].rolled_up = false);
             self.mark_dirty();
-            return Ok(format!("Showing issues linked to {id}"));
+            let component = crate::ops::linked_component(&self.issues, &id);
+            let still_hiding = self
+                .issues
+                .iter()
+                .find(|other| other.rolled_up && component.contains(&other.id.to_lowercase()));
+            return Ok(match still_hiding {
+                Some(other) => format!(
+                    "{} still hides the issues linked to {id}, z on it to show",
+                    other.id
+                ),
+                None => format!("Showing issues linked to {id}"),
+            });
         }
         let hidden = crate::ops::rolled_up_group(&self.issues, issue);
         if hidden.is_empty() {
@@ -9630,6 +9641,37 @@ mod tests {
         assert_eq!(toggled, Ok("Showing issues linked to bork-1".to_string()));
         assert_eq!(visible_ids(&app, "").len(), 5);
         assert_eq!(app.project().selected_issue("").unwrap().id, "bork-1");
+    }
+
+    #[test]
+    fn showing_one_of_two_rolled_up_orchestrators_names_the_one_still_hiding() {
+        let mut app = roll_up_app();
+        app.project_mut().issues[0].rolled_up = true;
+        app.project_mut().issues[3].rolled_up = true;
+
+        let toggled = app.project_mut().toggle_roll_up("");
+
+        assert_eq!(
+            toggled,
+            Ok("bork-4 still hides the issues linked to bork-1, z on it to show".to_string())
+        );
+        assert_eq!(visible_ids(&app, ""), ["bork-1", "bork-4", "bork-5"]);
+    }
+
+    #[test]
+    fn roll_up_does_not_count_links_to_issues_that_are_gone() {
+        let mut orchestrator = linked_issue("bork-1", &["bork-2", "bork-9"]);
+        orchestrator.kind = IssueKind::Orchestrator;
+        let mut app = test_app(vec![orchestrator, linked_issue("bork-2", &["bork-1"])]);
+
+        let toggled = app.project_mut().toggle_roll_up("");
+
+        assert_eq!(
+            toggled,
+            Ok("Rolled up 1 linked under bork-1, z to show".to_string())
+        );
+        let project = app.project();
+        assert_eq!(project.roll_up_summary(&project.issues[0]), Some((1, 0)));
     }
 
     #[test]
