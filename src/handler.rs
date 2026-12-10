@@ -1716,6 +1716,7 @@ fn toggle_selected_link(app: &mut App, ctx: &ActionContext) {
     };
     let anchor_id = picker.anchor_id.clone();
     let candidate_id = candidate_id.clone();
+    let query = app.search_query.clone();
 
     let project = app.context_project_mut(ctx);
     let already_linked = project
@@ -1739,6 +1740,7 @@ fn toggle_selected_link(app: &mut App, ctx: &ActionContext) {
             issue.linked_issues.push(other.clone());
         }
     }
+    project.drop_marks_hidden_by_roll_up(&query);
     project.mark_dirty();
 }
 

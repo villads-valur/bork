@@ -479,9 +479,7 @@ impl Project {
             }),
             None => matches,
         };
-        let shows_rolled_up =
-            self.link_filter.is_some() || !query.is_empty() || self.attention_filter;
-        if shows_rolled_up || !self.issues.iter().any(|issue| issue.rolled_up) {
+        if self.shows_rolled_up(&query) || !self.issues.iter().any(|issue| issue.rolled_up) {
             return matches;
         }
         self.with_rolled_up_groups(|groups| {
@@ -546,34 +544,50 @@ impl Project {
             return Err("Only orchestrators can roll up their linked issues");
         }
         let id = issue.id.clone();
+        let group = crate::ops::rolled_up_group(&self.issues, issue);
         if issue.rolled_up {
             self.keep_selected_issue(query, |project| project.issues[index].rolled_up = false);
             self.mark_dirty();
-            let component = crate::ops::linked_component(&self.issues, &id);
-            let still_hiding = self
-                .issues
-                .iter()
-                .find(|other| other.rolled_up && component.contains(&other.id.to_lowercase()));
+            let still_hiding = self.with_rolled_up_groups(|groups| {
+                groups
+                    .iter()
+                    .filter(|(_, hidden)| !hidden.is_disjoint(&group))
+                    .map(|(orchestrator, _)| orchestrator.clone())
+                    .min()
+            });
             return Ok(match still_hiding {
-                Some(other) => format!(
-                    "{} still hides the issues linked to {id}, z on it to show",
-                    other.id
-                ),
+                Some(other) => {
+                    format!("{other} still hides issues linked to {id}, z on it to show")
+                }
                 None => format!("Showing issues linked to {id}"),
             });
         }
-        let hidden = crate::ops::rolled_up_group(&self.issues, issue);
-        if hidden.is_empty() {
+        if group.is_empty() {
             return Err("No linked issues to roll up");
         }
-        let count = hidden.len();
         self.keep_selected_issue(query, |project| {
             project.issues[index].rolled_up = true;
-            // A mark on a card you can't see would still get bulk actions.
-            project.marked_issues.retain(|id| !hidden.contains(id));
+            project.drop_marks_hidden_by_roll_up(query);
         });
         self.mark_dirty();
-        Ok(format!("Rolled up {count} linked under {id}, z to show"))
+        Ok(format!(
+            "Rolled up {} linked under {id}, z to show",
+            group.len()
+        ))
+    }
+
+    fn shows_rolled_up(&self, query: &str) -> bool {
+        self.link_filter.is_some() || !query.is_empty() || self.attention_filter
+    }
+
+    /// A mark on a card you can't see would still get bulk actions.
+    pub fn drop_marks_hidden_by_roll_up(&mut self, query: &str) {
+        if self.marked_issues.is_empty() || self.shows_rolled_up(query) {
+            return;
+        }
+        let hidden: HashSet<String> =
+            self.with_rolled_up_groups(|groups| groups.values().flatten().cloned().collect());
+        self.marked_issues.retain(|id| !hidden.contains(id));
     }
 
     /// Connected component of the link graph containing `anchor` (BFS over
@@ -761,6 +775,7 @@ impl Project {
         for linked_id in self.linked_component(&issue_id) {
             self.marked_issues.insert(linked_id);
         }
+        self.drop_marks_hidden_by_roll_up(query);
         Some(self.marked_issues.len())
     }
 
@@ -9594,18 +9609,20 @@ mod tests {
     }
 
     /// bork-1 is an orchestrator with sub-issue bork-2, which spawned bork-3.
-    /// bork-4 is a second orchestrator in the same group, bork-5 is unrelated.
+    /// bork-4 is a sub-orchestrator of bork-1 with its own sub-issue bork-6,
+    /// and bork-5 is unrelated.
     fn roll_up_app() -> App {
         let mut orchestrator = linked_issue("bork-1", &["bork-2", "bork-4"]);
         orchestrator.kind = IssueKind::Orchestrator;
-        let mut other_orchestrator = linked_issue("bork-4", &["bork-1"]);
-        other_orchestrator.kind = IssueKind::Orchestrator;
+        let mut sub_orchestrator = linked_issue("bork-4", &["bork-1", "bork-6"]);
+        sub_orchestrator.kind = IssueKind::Orchestrator;
         test_app(vec![
             orchestrator,
             linked_issue("bork-2", &["bork-1", "bork-3"]),
             linked_issue("bork-3", &["bork-2"]),
-            other_orchestrator,
+            sub_orchestrator,
             test_issue("bork-5", Column::Todo),
+            linked_issue("bork-6", &["bork-4"]),
         ])
     }
 
@@ -9627,8 +9644,41 @@ mod tests {
             toggled,
             Ok("Rolled up 2 linked under bork-1, z to show".to_string())
         );
-        assert_eq!(visible_ids(&app, ""), ["bork-1", "bork-4", "bork-5"]);
+        assert_eq!(
+            visible_ids(&app, ""),
+            ["bork-1", "bork-4", "bork-5", "bork-6"]
+        );
         assert!(app.project().state_dirty);
+    }
+
+    #[test]
+    fn rolling_up_a_sub_orchestrator_leaves_its_parents_issues_on_the_board() {
+        let mut app = roll_up_app();
+        app.project_mut().selected_row[0] = 3;
+
+        let toggled = app.project_mut().toggle_roll_up("");
+
+        assert_eq!(
+            toggled,
+            Ok("Rolled up 1 linked under bork-4, z to show".to_string())
+        );
+        assert_eq!(
+            visible_ids(&app, ""),
+            ["bork-1", "bork-2", "bork-3", "bork-4", "bork-5"]
+        );
+    }
+
+    #[test]
+    fn marking_the_linked_group_skips_rolled_up_issues() {
+        let mut app = roll_up_app();
+        let _ = app.project_mut().toggle_roll_up("");
+
+        app.project_mut().mark_linked_component("");
+
+        assert_eq!(
+            app.project().marked_issues,
+            ["bork-1", "bork-4", "bork-6"].map(String::from).into()
+        );
     }
 
     #[test]
@@ -9639,21 +9689,24 @@ mod tests {
         let toggled = app.project_mut().toggle_roll_up("");
 
         assert_eq!(toggled, Ok("Showing issues linked to bork-1".to_string()));
-        assert_eq!(visible_ids(&app, "").len(), 5);
+        assert_eq!(visible_ids(&app, "").len(), 6);
         assert_eq!(app.project().selected_issue("").unwrap().id, "bork-1");
     }
 
     #[test]
     fn showing_one_of_two_rolled_up_orchestrators_names_the_one_still_hiding() {
         let mut app = roll_up_app();
-        app.project_mut().issues[0].rolled_up = true;
-        app.project_mut().issues[3].rolled_up = true;
+        let project = app.project_mut();
+        project.issues[1].linked_issues.push("bork-4".into());
+        project.issues[3].linked_issues.push("bork-2".into());
+        project.issues[0].rolled_up = true;
+        project.issues[3].rolled_up = true;
 
-        let toggled = app.project_mut().toggle_roll_up("");
+        let toggled = project.toggle_roll_up("");
 
         assert_eq!(
             toggled,
-            Ok("bork-4 still hides the issues linked to bork-1, z on it to show".to_string())
+            Ok("bork-4 still hides issues linked to bork-1, z on it to show".to_string())
         );
         assert_eq!(visible_ids(&app, ""), ["bork-1", "bork-4", "bork-5"]);
     }
@@ -9683,7 +9736,21 @@ mod tests {
         project.issues[4].linked_issues = vec!["bork-1".into()];
         project.issues[0].linked_issues.push("bork-5".into());
 
-        assert_eq!(visible_ids(&app, ""), ["bork-1", "bork-4"]);
+        assert_eq!(visible_ids(&app, ""), ["bork-1", "bork-4", "bork-6"]);
+    }
+
+    #[test]
+    fn linking_a_marked_issue_to_a_rolled_up_orchestrator_drops_its_mark() {
+        let mut app = roll_up_app();
+        let project = app.project_mut();
+        let _ = project.toggle_roll_up("");
+        project.marked_issues.insert("bork-5".into());
+        project.issues[4].linked_issues = vec!["bork-1".into()];
+        project.issues[0].linked_issues.push("bork-5".into());
+
+        project.drop_marks_hidden_by_roll_up("");
+
+        assert!(project.marked_issues.is_empty());
     }
 
     #[test]
@@ -9714,7 +9781,7 @@ mod tests {
         app.project_mut().link_filter = Some("bork-1".into());
         assert_eq!(
             visible_ids(&app, ""),
-            ["bork-1", "bork-2", "bork-3", "bork-4"]
+            ["bork-1", "bork-2", "bork-3", "bork-4", "bork-6"]
         );
     }
 
