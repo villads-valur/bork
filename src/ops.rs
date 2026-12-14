@@ -1097,9 +1097,7 @@ pub fn archive_issue(
         saved.move_to_column(Column::Done, now_epoch());
     }
     config::save_state(&state, project_root)?;
-    // The worktree was only moved into the trash. The board is saved, so an
-    // interrupted delete leaves files for the next prune to clear.
-    crate::prune::empty_trash(project_root);
+    worktree::empty_trash(project_root);
 
     Ok(ArchiveReport {
         issue_id: issue.id,

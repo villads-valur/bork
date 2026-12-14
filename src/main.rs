@@ -1284,8 +1284,8 @@ fn run_prune_command(
     force: bool,
 ) -> anyhow::Result<()> {
     use crate::prune::{
-        apply_outcome_to_issues, discover_worktree_names, empty_trash, execute_removals,
-        partition_selection, worktree_statuses, PruneAction, PruneCandidate, RemoveOutcome,
+        apply_outcome_to_issues, discover_worktree_names, execute_removals, partition_selection,
+        worktree_statuses, PruneAction, PruneCandidate, RemoveOutcome,
     };
     use std::collections::HashSet;
     use std::io::Write;
@@ -1293,7 +1293,6 @@ fn run_prune_command(
     let config = config::load_config();
     let mut state = config::load_state(&config.project_root);
 
-    // Same discovery as the TUI dialog, so both list the same worktrees.
     let names = discover_worktree_names(&config.project_root);
     let statuses = worktree_statuses(&config.project_root, &names);
     let sessions = external::mux::list_sessions();
@@ -1401,9 +1400,7 @@ fn run_prune_command(
     config::save_state(&state, &config.project_root)?;
 
     println!("\nDone. Pruned {} worktree(s).", outcome.removed_count());
-    // The board is saved, so an interrupted delete only leaves files in
-    // `.bork/trash/` for the next prune to clear.
-    empty_trash(&config.project_root);
+    worktree::empty_trash(&config.project_root);
     let plan_not_saved = outcome.plan_not_saved();
     if !plan_not_saved.is_empty() {
         anyhow::bail!(
@@ -1808,9 +1805,9 @@ fn load_state_for_tui(project_root: &Path) -> config::AppState {
             &[format!("Couldn't purge old deleted issues: {e:#}")],
         );
     }
-    // Finish a prune whose delete was cut short by quitting.
+    // Quitting can cut a removal's delete short.
     let root = project_root.to_path_buf();
-    std::thread::spawn(move || prune::empty_trash(&root));
+    std::thread::spawn(move || worktree::empty_trash(&root));
     config::load_state(project_root)
 }
 
@@ -3198,10 +3195,9 @@ fn run_tui() -> anyhow::Result<()> {
             app.busy_count = app.busy_count.saturating_sub(1);
 
             if let Some((project_id, statuses)) = result.prune_statuses {
-                if let Some(dialog) = app.prune_dialog.as_mut() {
-                    if dialog.project_id == project_id {
-                        dialog.apply_statuses(statuses);
-                    }
+                let dialog = app.prune_dialog.as_mut();
+                if let Some(dialog) = dialog.filter(|dialog| dialog.project_id == project_id) {
+                    dialog.apply_statuses(statuses);
                 }
                 continue;
             }

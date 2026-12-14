@@ -56,8 +56,7 @@ pub struct ActionResult {
     pub launched_issue_id: Option<String>,
     /// If set, apply this prune outcome to the issues of `project_id`.
     pub prune_outcome: Option<(crate::app::ProjectId, crate::prune::PruneOutcome)>,
-    /// Statuses for the prune dialog's worktrees the git poll hadn't
-    /// covered. Carries no message.
+    /// Statuses for the prune dialog. Carries no message.
     pub prune_statuses: Option<(
         crate::app::ProjectId,
         std::collections::HashMap<String, crate::types::WorktreeStatus>,
@@ -472,8 +471,9 @@ fn run_confirmed(
             .collect();
         let summary = format!("{done} {}", count_of(issues.len(), noun));
         let _ = tx.send(combine_results(results, summary));
-        // An archive only moves its worktree into the trash.
-        crate::prune::empty_trash(&config.project_root);
+        // Archives only move their worktree into the trash. A no-op for the
+        // other confirmed actions.
+        crate::worktree::empty_trash(&config.project_root);
     });
 }
 
@@ -2208,21 +2208,20 @@ fn submit_prune_dialog(app: &mut App, action_tx: &mpsc::Sender<ActionResult>) {
     spawn_prune(app, action_tx, project_id, to_remove, dirty, false);
 }
 
-/// Ask git about the open dialog's worktrees that the poll has no status
-/// for (it skips Done issues, the usual prune candidates), off the main
-/// thread.
+/// The git poll skips Done issues' worktrees, the usual prune candidates,
+/// so ask git about the ones the open dialog has no status for.
 fn load_prune_statuses(app: &mut App, action_tx: &mpsc::Sender<ActionResult>) {
-    let Some(dialog) = app.prune_dialog.as_mut() else {
+    let Some(dialog) = app.prune_dialog.as_ref() else {
         return;
     };
     let names = dialog.unknown_status_names();
-    if names.is_empty() {
-        return;
-    }
     let project_id = dialog.project_id.clone();
     let Some(project) = app.find_project(&project_id) else {
         return;
     };
+    if names.is_empty() {
+        return;
+    }
     let project_root = project.config.project_root.clone();
     if let Some(dialog) = app.prune_dialog.as_mut() {
         dialog.loading = true;
@@ -2239,8 +2238,7 @@ fn load_prune_statuses(app: &mut App, action_tx: &mpsc::Sender<ActionResult>) {
     });
 }
 
-/// Run a prune off the main thread and send its outcome back, then delete
-/// the removed worktrees' files.
+/// Run a prune off the main thread and send its outcome back.
 fn spawn_prune(
     app: &mut App,
     action_tx: &mpsc::Sender<ActionResult>,
@@ -2269,7 +2267,7 @@ fn spawn_prune(
             prune_outcome: Some((project_id, outcome)),
             ..Default::default()
         });
-        crate::prune::empty_trash(&project_root);
+        crate::worktree::empty_trash(&project_root);
     });
 }
 
@@ -6827,7 +6825,6 @@ mod tests {
 
         let (_dir, mut app) = test_app_with_worktrees(&["wt-1", "wt-2", "wt-3"]);
         act(&mut app, Action::OpenPruneDialog);
-        // The user marks wt-1 to remove and un-marks it again before git answers.
         act(&mut app, Action::PruneToggle);
         act(&mut app, Action::PruneToggle);
 
@@ -6852,8 +6849,6 @@ mod tests {
 
         assert!(!dialog.loading);
         let actions: Vec<PruneAction> = dialog.candidates.iter().map(|c| c.action).collect();
-        // Orphans: the touched one stays as the user left it, a clean one
-        // defaults to remove, a dirty one to keep.
         assert_eq!(
             actions,
             vec![PruneAction::Keep, PruneAction::Remove, PruneAction::Keep]

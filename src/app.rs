@@ -1964,11 +1964,7 @@ pub struct PruneDialogState {
     pub candidates: Vec<PruneCandidate>,
     pub selected: usize,
     pub error: Option<String>,
-    /// Git is still being asked about the worktrees with unknown status.
     pub loading: bool,
-    /// Worktrees whose keep/remove the user set, which a late status must
-    /// not flip back to the default.
-    touched: HashSet<String>,
 }
 
 impl PruneDialogState {
@@ -1979,11 +1975,9 @@ impl PruneDialogState {
             selected: 0,
             error: None,
             loading: false,
-            touched: HashSet::new(),
         }
     }
 
-    /// Worktrees the git poll had no status for.
     pub fn unknown_status_names(&self) -> Vec<String> {
         self.candidates
             .iter()
@@ -1992,8 +1986,6 @@ impl PruneDialogState {
             .collect()
     }
 
-    /// Fill in statuses fetched after the dialog opened. Rows the user
-    /// hasn't touched move to their real default.
     pub fn apply_statuses(&mut self, mut statuses: HashMap<String, WorktreeStatus>) {
         self.loading = false;
         for candidate in &mut self.candidates {
@@ -2004,7 +1996,7 @@ impl PruneDialogState {
                 continue;
             };
             candidate.status = Some(status);
-            if !self.touched.contains(&candidate.worktree) {
+            if !candidate.touched {
                 candidate.action = candidate.default_action();
             }
         }
@@ -2030,7 +2022,7 @@ impl PruneDialogState {
             PruneAction::Keep => PruneAction::Remove,
             PruneAction::Remove => PruneAction::Keep,
         };
-        self.touched.insert(candidate.worktree.clone());
+        candidate.touched = true;
         self.error = None;
     }
 
@@ -2045,7 +2037,7 @@ impl PruneDialogState {
     fn set_all(&mut self, action: PruneAction) {
         for candidate in &mut self.candidates {
             candidate.action = action;
-            self.touched.insert(candidate.worktree.clone());
+            candidate.touched = true;
         }
         self.error = None;
     }

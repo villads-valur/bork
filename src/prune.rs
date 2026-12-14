@@ -6,13 +6,11 @@
 //! `issue.pruned_at` set.
 
 use std::collections::{HashMap, HashSet};
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::Path;
 
 use crate::app::Project;
 use crate::types::{Column, Issue, WorktreeStatus};
+use crate::worktree::{detach_worktree, parallel_map, DetachError};
 
 /// Selected action for a candidate worktree.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,6 +32,9 @@ pub struct PruneCandidate {
     /// anything dirty, with a live session, or linked to a non-Done issue
     /// starts as `Keep`; clean Done-issue worktrees and orphans as `Remove`.
     pub action: PruneAction,
+    /// The user set `action`, so a status that arrives late must not put
+    /// it back to the default.
+    pub touched: bool,
 }
 
 impl PruneCandidate {
@@ -50,6 +51,7 @@ impl PruneCandidate {
             status,
             session_alive,
             action: PruneAction::Keep,
+            touched: false,
         };
         candidate.action = candidate.default_action();
         candidate
@@ -225,22 +227,12 @@ impl PruneOutcome {
     }
 }
 
-/// Where pruned worktrees wait to be deleted, inside the container's `.bork/`
-/// so the rename stays on one filesystem and no worktree scan sees them.
-fn trash_dir(project_root: &Path) -> PathBuf {
-    project_root.join(".bork").join("trash")
-}
-
 /// Detach each safe worktree and report each dirty one as skipped, so one
 /// bad worktree never sinks the rest of the batch. Failures are also
 /// appended to the project's error log.
 ///
-/// Removing is a rename into `.bork/trash/` plus dropping git's record of
-/// the worktree, so it takes the same time for a worktree of any size. The
-/// files themselves are deleted by [`empty_trash`], which the caller runs
-/// once the outcome is reported. Nothing is forced: a worktree with
-/// modified or untracked files, a locked one, or a directory that isn't a
-/// worktree of `main/` is kept.
+/// The files stay in `.bork/trash/` until the caller runs
+/// `worktree::empty_trash`, once the outcome is reported.
 ///
 /// Each worktree's issue plan is saved first. A failed save keeps the
 /// worktree (`RemoveOutcome::PlanNotSaved`) unless `force_plans` is set, in
@@ -272,47 +264,6 @@ pub fn execute_removals(
     outcome
 }
 
-/// Delete everything in `.bork/trash/`, including what an interrupted
-/// earlier run left behind. Slow for big worktrees, so run it off the main
-/// thread and after the prune outcome is reported.
-pub fn empty_trash(project_root: &Path) {
-    let trash = trash_dir(project_root);
-    let Ok(entries) = std::fs::read_dir(&trash) else {
-        return;
-    };
-    let paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
-    let errors: Vec<String> = parallel_map(&paths, |path| delete_tree(path).err())
-        .into_iter()
-        .flatten()
-        .collect();
-    crate::config::append_error_log(project_root, &errors);
-}
-
-fn delete_tree(path: &Path) -> Result<(), String> {
-    let is_dir = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta.is_dir(),
-        // Another prune's cleanup got there first.
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("prune: couldn't delete {}: {e}", path.display())),
-    };
-    if !is_dir {
-        return std::fs::remove_file(path)
-            .map_err(|e| format!("prune: couldn't delete {}: {e}", path.display()));
-    }
-    let removed = std::fs::remove_dir_all(path).or_else(|_| {
-        // Read-only directories (Go's module cache) block their own removal.
-        let _ = Command::new("chmod").args(["-R", "u+w"]).arg(path).output();
-        std::fs::remove_dir_all(path)
-    });
-    match removed {
-        Err(e) if e.kind() != ErrorKind::NotFound => {
-            Err(format!("prune: couldn't delete {}: {e}", path.display()))
-        }
-        _ => Ok(()),
-    }
-}
-
-/// Save the plan, then detach one worktree.
 fn remove_worktree(
     project_root: &Path,
     main_dir: &Path,
@@ -343,142 +294,7 @@ fn remove_worktree(
     }
 }
 
-/// Why [`detach_worktree`] kept a worktree.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum DetachError {
-    /// It holds modified or untracked files, which `discard_changes` would
-    /// drop.
-    Uncommitted,
-    Other(String),
-}
-
-impl From<String> for DetachError {
-    fn from(msg: String) -> Self {
-        DetachError::Other(msg)
-    }
-}
-
-/// What `git worktree remove` does, minus deleting the files: check the
-/// worktree is clean (unless `discard_changes`, git's `--force`) and
-/// unlocked, move it into the trash and drop its record under
-/// `main/.git/worktrees/`. Shared by prune and archive, whose callers run
-/// [`empty_trash`] afterwards.
-///
-/// The record is removed directly rather than with `git worktree prune`,
-/// which would also drop every other worktree git can't find (all of them,
-/// after the project folder was moved).
-pub(crate) fn detach_worktree(
-    project_root: &Path,
-    main_dir: &Path,
-    worktree: &str,
-    discard_changes: bool,
-) -> Result<(), DetachError> {
-    let worktree_path = project_root.join(worktree);
-    // git can't read a worktree whose links broke when the project folder
-    // was moved, so repair it and look again.
-    let changes = uncommitted_changes(&worktree_path).or_else(|first_err| {
-        run_git_worktree(main_dir, "repair", &worktree_path).map_err(|_| first_err.clone())?;
-        uncommitted_changes(&worktree_path).map_err(|_| first_err)
-    })?;
-    if changes && !discard_changes {
-        return Err(DetachError::Uncommitted);
-    }
-    let record = worktree_record(main_dir, &worktree_path)?;
-    if record.join("locked").exists() {
-        return Err("locked, run `git worktree unlock` first".to_string().into());
-    }
-
-    let trash = trash_dir(project_root);
-    std::fs::create_dir_all(&trash).map_err(|e| format!("couldn't create .bork/trash: {e}"))?;
-    static TRASH_SEQ: AtomicUsize = AtomicUsize::new(0);
-    let trashed = trash.join(format!(
-        "{worktree}.{}.{}.{}",
-        crate::app::unix_now(),
-        std::process::id(),
-        TRASH_SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::rename(&worktree_path, &trashed).map_err(|e| format!("couldn't move it: {e}"))?;
-
-    if let Err(e) = std::fs::remove_dir_all(&record) {
-        // The worktree is gone either way. A leftover record is harmless
-        // and goes with the next `git worktree prune`.
-        crate::config::append_error_log(
-            project_root,
-            &[format!(
-                "prune {worktree}: removed, but couldn't drop {}: {e}",
-                record.display()
-            )],
-        );
-    }
-    Ok(())
-}
-
-/// Whether the worktree holds modified or untracked files, by the same
-/// check `git worktree remove` makes.
-fn uncommitted_changes(worktree_path: &Path) -> Result<bool, String> {
-    let output = crate::external::git_command()
-        .args(["status", "--porcelain", "--ignore-submodules=none"])
-        .current_dir(worktree_path)
-        .output()
-        .map_err(|e| format!("failed to spawn git: {e}"))?;
-    if !output.status.success() {
-        return Err(first_stderr_line(&output.stderr));
-    }
-    Ok(!output.stdout.is_empty())
-}
-
-/// The directory under `main/.git/worktrees/` that the worktree's `.git`
-/// file points at. Anything else (an independent clone, a worktree of
-/// another repository) is refused: its branches may exist nowhere else.
-fn worktree_record(main_dir: &Path, worktree_path: &Path) -> Result<PathBuf, String> {
-    let not_ours = || "not a worktree of main/, remove it by hand".to_string();
-    let dot_git = std::fs::read_to_string(worktree_path.join(".git")).map_err(|_| not_ours())?;
-    let gitdir = dot_git
-        .lines()
-        .find_map(|line| line.strip_prefix("gitdir:"))
-        .map(str::trim)
-        .ok_or_else(not_ours)?;
-    // `worktree.useRelativePaths` stores it relative to the worktree.
-    let record = worktree_path
-        .join(gitdir)
-        .canonicalize()
-        .map_err(|_| not_ours())?;
-    let records = main_dir
-        .join(".git")
-        .join("worktrees")
-        .canonicalize()
-        .map_err(|_| not_ours())?;
-    if record.parent() != Some(records.as_path()) {
-        return Err(not_ours());
-    }
-    Ok(record)
-}
-
-fn run_git_worktree(main_dir: &Path, subcommand: &str, worktree_path: &Path) -> Result<(), String> {
-    let output = crate::external::git_command()
-        .args(["worktree", subcommand])
-        .arg(worktree_path)
-        .current_dir(main_dir)
-        .output();
-
-    match output {
-        Ok(out) if out.status.success() => Ok(()),
-        Ok(out) => Err(first_stderr_line(&out.stderr)),
-        Err(e) => Err(format!("failed to spawn git: {e}")),
-    }
-}
-
-fn first_stderr_line(stderr: &[u8]) -> String {
-    String::from_utf8_lossy(stderr)
-        .lines()
-        .next()
-        .unwrap_or("git failed")
-        .trim()
-        .to_string()
-}
-
-/// `git status` for each named worktree, a few at a time. Worktrees git
-/// can't read are left out.
+/// Worktrees git can't read are left out.
 pub fn worktree_statuses(project_root: &Path, names: &[String]) -> HashMap<String, WorktreeStatus> {
     let statuses = parallel_map(names, |name| {
         crate::external::git::get_worktree_status(&project_root.join(name))
@@ -488,41 +304,6 @@ pub fn worktree_statuses(project_root: &Path, names: &[String]) -> HashMap<Strin
         .zip(statuses)
         .filter_map(|(name, status)| Some((name.clone(), status?)))
         .collect()
-}
-
-/// Bound on concurrent git processes and deletions during a prune.
-const MAX_PARALLEL: usize = 8;
-
-/// `items.iter().map(f)` on up to `MAX_PARALLEL` threads, in input order.
-fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let workers = MAX_PARALLEL.min(items.len());
-    if workers <= 1 {
-        return items.iter().map(f).collect();
-    }
-    let next = AtomicUsize::new(0);
-    let mut slots: Vec<Option<R>> = items.iter().map(|_| None).collect();
-    std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut done = Vec::new();
-                    while let Some((index, item)) = {
-                        let index = next.fetch_add(1, Ordering::Relaxed);
-                        items.get(index).map(|item| (index, item))
-                    } {
-                        done.push((index, f(item)));
-                    }
-                    done
-                })
-            })
-            .collect();
-        for handle in handles {
-            for (index, result) in handle.join().expect("prune worker panicked") {
-                slots[index] = Some(result);
-            }
-        }
-    });
-    slots.into_iter().flatten().collect()
 }
 
 fn log_failures(project_root: &Path, outcome: &PruneOutcome) {
@@ -688,30 +469,12 @@ mod tests {
 
     #[test]
     fn execute_removals_repairs_worktrees_after_project_move() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let old_root = tmp.path().join("old");
-        let main = old_root.join("main");
-        std::fs::create_dir_all(&main).unwrap();
-        git(&main, &["init", "-q"]);
-        git(
-            &main,
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "init",
-            ],
-        );
-        git(&main, &["worktree", "add", "-q", "../wt-1", "-b", "wt-1"]);
-        std::fs::create_dir_all(old_root.join(".bork")).unwrap();
-
-        let new_root = tmp.path().join("new");
-        std::fs::rename(&old_root, &new_root).unwrap();
+        let project = project_with_worktrees(&["wt-1", "wt-2"]);
+        let new_root = project.path().join("new");
+        std::fs::create_dir(&new_root).unwrap();
+        for entry in ["main", "wt-1", "wt-2", ".bork"] {
+            std::fs::rename(project.path().join(entry), new_root.join(entry)).unwrap();
+        }
 
         let outcome = execute_removals(&new_root, &[orphan("wt-1")], &["wt-dirty".into()], false);
         assert_eq!(outcome.results[0].outcome, RemoveOutcome::Removed);
@@ -724,6 +487,10 @@ mod tests {
         let log = std::fs::read_to_string(new_root.join(".bork").join("errors.log")).unwrap();
         assert!(log.contains("prune wt-dirty: uncommitted changes"));
         assert!(!log.contains("wt-1"));
+
+        // The worktree that was kept can still be repaired.
+        git(&new_root.join("main"), &["worktree", "repair", "../wt-2"]);
+        git(&new_root.join("wt-2"), &["status"]);
     }
 
     fn orphan(worktree: &str) -> PruneTarget {
@@ -742,31 +509,9 @@ mod tests {
 
     /// A project with worktree `demo-1-x` holding a plan that git ignores.
     fn project_with_planned_worktree() -> tempfile::TempDir {
-        let tmp = tempfile::TempDir::new().unwrap();
+        let tmp = project_with_worktrees(&["demo-1-x"]);
         let root = tmp.path();
-        let main = root.join("main");
-        std::fs::create_dir_all(&main).unwrap();
-        git(&main, &["init", "-q"]);
-        git(
-            &main,
-            &[
-                "-c",
-                "user.name=t",
-                "-c",
-                "user.email=t@t",
-                "commit",
-                "-q",
-                "--allow-empty",
-                "-m",
-                "init",
-            ],
-        );
-        std::fs::write(main.join(".git/info/exclude"), ".claude/\n").unwrap();
-        git(
-            &main,
-            &["worktree", "add", "-q", "../demo-1-x", "-b", "demo-1-x"],
-        );
-        std::fs::create_dir_all(root.join(".bork")).unwrap();
+        std::fs::write(root.join("main/.git/info/exclude"), ".claude/\n").unwrap();
         std::fs::write(root.join(".bork/config.toml"), "project_name = \"demo\"\n").unwrap();
         write_plan(root, "demo-1-x", "the plan");
         tmp
@@ -959,7 +704,6 @@ mod tests {
         assert_eq!(issues[0].pruned_at, None);
     }
 
-    /// A project whose `main/` has one commit and a clean worktree per name.
     fn project_with_worktrees(names: &[&str]) -> tempfile::TempDir {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path();
@@ -1021,7 +765,7 @@ mod tests {
         assert!(git_knows_worktree(root, "wt-2"));
         assert_eq!(trash_entries(root), 1);
 
-        empty_trash(root);
+        crate::worktree::empty_trash(root);
         assert_eq!(trash_entries(root), 0);
         assert!(!root.join(".bork/errors.log").exists());
     }
@@ -1036,7 +780,7 @@ mod tests {
         std::fs::write(locked.join("file"), "x").unwrap();
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
 
-        empty_trash(root);
+        crate::worktree::empty_trash(root);
 
         assert_eq!(trash_entries(root), 0);
     }
@@ -1073,22 +817,17 @@ mod tests {
     }
 
     #[test]
-    fn a_prune_after_a_project_move_leaves_kept_worktrees_repairable() {
-        let project = project_with_worktrees(&["wt-1", "wt-2"]);
-        let old_root = project.path().join("old");
-        std::fs::create_dir(&old_root).unwrap();
-        for entry in ["main", "wt-1", "wt-2", ".bork"] {
-            std::fs::rename(project.path().join(entry), old_root.join(entry)).unwrap();
-        }
-        // Worktrees made under `project.path()` now live one level down, so
-        // every link between main/ and them is stale.
-        let root = old_root;
+    fn prune_keeps_a_worktree_with_submodules() {
+        let project = project_with_worktrees(&["wt-1"]);
+        let root = project.path();
+        std::fs::create_dir_all(root.join("main/.git/worktrees/wt-1/modules/lib")).unwrap();
 
-        let outcome = execute_removals(&root, &[orphan("wt-1")], &[], false);
-        assert_eq!(outcome.results[0].outcome, RemoveOutcome::Removed);
+        let outcome = execute_removals(root, &[orphan("wt-1")], &[], false);
 
-        git(&root.join("main"), &["worktree", "repair", "../wt-2"]);
-        git(&root.join("wt-2"), &["status"]);
+        assert!(
+            matches!(&outcome.results[0].outcome, RemoveOutcome::Failed(msg) if msg.contains("submodules"))
+        );
+        assert!(root.join("wt-1").exists());
     }
 
     #[test]

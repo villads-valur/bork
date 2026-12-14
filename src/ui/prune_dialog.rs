@@ -149,10 +149,8 @@ fn state_label_for(c: &PruneCandidate, loading: bool) -> String {
     }
     let Some(status) = c.status.as_ref() else {
         if loading {
-            // Its status is on the way, the dialog's spinner says so.
             return String::new();
         }
-        // Git couldn't read this worktree.
         return "? unknown".to_string();
     };
     if !status.is_clean() {
