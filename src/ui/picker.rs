@@ -15,13 +15,18 @@ const MAX_WIDTH: u16 = 100;
 const VISIBLE_ROWS: u16 = 10;
 const SIDE_PADDING: u16 = 1;
 const POINTER: &str = "\u{25b8} ";
-/// Columns `render_list` takes at the left of every row for the pointer.
-pub const POINTER_WIDTH: u16 = 2;
+const POINTER_WIDTH: u16 = 2;
+
+/// Width of a row in a `render_list` drawn in `area`: the pointer takes the
+/// rest.
+pub fn list_row_width(area: Rect) -> usize {
+    area.width.saturating_sub(POINTER_WIDTH) as usize
+}
 
 /// Renders `rows` as a list that scrolls to keep `selected` visible and marks
-/// it with the pointer. Use it for every overlay list with a cursor. Rows are
-/// built for a width of `area.width - POINTER_WIDTH`. A `selected` past the
-/// end marks no row, so the pointer never sits on a row the keys won't act on.
+/// it with the pointer. Use it for every overlay list with a cursor. Build
+/// the rows for `list_row_width(area)` columns. A `selected` past the end
+/// marks no row, so the pointer never sits on a row the keys won't act on.
 pub fn render_list(frame: &mut Frame, area: Rect, rows: Vec<Line>, selected: usize) {
     let selected = (selected < rows.len()).then_some(selected);
     let list = List::new(rows)
@@ -119,7 +124,8 @@ pub fn render(frame: &mut Frame, app: &App, picker: Picker) {
     let footer_area = status_bar::footer_with_spinner(frame, app, footer_area, picker.loading);
     let footer = footer_line(
         picker.hints,
-        &format!("{}/{count}", count.min(picker.selected + 1)),
+        picker.selected,
+        count,
         footer_area.width as usize,
     );
     frame.render_widget(Paragraph::new(footer), footer_area);
@@ -143,10 +149,17 @@ fn search_line(search: &str, width: usize) -> Line<'static> {
     ])
 }
 
-/// An overlay footer: key hints on the left, `counter` on the right edge.
-/// When the row is too narrow, hints are dropped from the second to last
-/// backwards, so the first and the last (usually `Esc`) stay longest.
-pub fn footer_line(hints: &[(&str, &str)], counter: &str, width: usize) -> Line<'static> {
+/// An overlay footer: key hints on the left, the `selected/count` position
+/// on the right edge. When the row is too narrow, hints are dropped from the
+/// second to last backwards, so the first and the last (usually `Esc`) stay
+/// longest.
+pub fn footer_line(
+    hints: &[(&str, &str)],
+    selected: usize,
+    count: usize,
+    width: usize,
+) -> Line<'static> {
+    let counter = format!("{}/{count}", count.min(selected + 1));
     let mut hints = hints.to_vec();
     let mut line = styles::key_hints(&hints);
     while hints.len() > 2 && line.width() + 2 + counter.len() > width {
@@ -155,7 +168,7 @@ pub fn footer_line(hints: &[(&str, &str)], counter: &str, width: usize) -> Line<
     }
     let gap = width.saturating_sub(line.width() + counter.len()).max(1);
     line.push_span(Span::raw(" ".repeat(gap)));
-    line.push_span(Span::styled(counter.to_string(), styles::dim_style()));
+    line.push_span(Span::styled(counter, styles::dim_style()));
     line
 }
 
@@ -212,14 +225,14 @@ mod tests {
     #[test]
     fn footer_drops_middle_hints_when_narrow_and_keeps_the_counter_on_the_edge() {
         let hints = [("Enter", "toggle"), ("Ctrl+r", "refresh"), ("Esc", "close")];
-        let wide = footer_line(&hints, "1/554", 60).to_string();
+        let wide = footer_line(&hints, 0, 554, 60).to_string();
         assert_eq!(
             wide.trim_end_matches("1/554").trim_end(),
             "Enter:toggle  Ctrl+r:refresh  Esc:close"
         );
         assert_eq!(wide.chars().count(), 60);
 
-        let narrow = footer_line(&hints, "1/554", 34).to_string();
+        let narrow = footer_line(&hints, 0, 554, 34).to_string();
         assert!(narrow.starts_with("Enter:toggle  Esc:close "), "{narrow}");
         assert!(narrow.ends_with("1/554"), "{narrow}");
         assert_eq!(narrow.chars().count(), 34);

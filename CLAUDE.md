@@ -127,7 +127,7 @@ Build overlays from the shared pieces instead of laying them out by hand:
 
 - `styles::popup(frame, title, width, height)` clears and frames a centred overlay and returns the inner area.
 - `styles::key_hints(&[(key, desc)])` builds every hint row (`Key:desc`, two spaces apart).
-- `picker::render_list` draws a scrolling list with the `▸` pointer from `Vec<Line>` rows. `picker::render` with a `Picker` is the whole search-and-pick overlay. Build rows for `picker::row_width` and size the truncated part with `picker::remaining_width`.
+- `picker::render_list` draws a scrolling list with the `▸` pointer from `Vec<Line>` rows. `picker::render` with a `Picker` is the whole search-and-pick overlay. Build rows for `picker::row_width` (a `Picker`) or `picker::list_row_width` (a bare list) and size the truncated part with `picker::remaining_width`.
 - `picker::footer_line` builds an overlay footer: hints on the left, a position counter on the right edge.
 - `status_bar::footer_with_spinner` reserves the spinner corner of a footer row, loading or not.
 - Render tests draw through `ui::test_screen(width, height, draw)` and assert on the returned rows.
