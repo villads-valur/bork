@@ -497,18 +497,88 @@ fn tmux() -> Command {
     Command::new("tmux")
 }
 
-// Tests run against a private tmux server so they never touch the
-// developer's real sessions. An explicit -L also overrides $TMUX.
+// Tests run against a tmux server of their own so they never touch the
+// developer's real sessions. An explicit -S also overrides $TMUX.
 #[cfg(test)]
 fn tmux() -> Command {
+    let dir = test_scratch_dir();
     let mut command = Command::new("tmux");
-    command.args(["-L", "bork-test", "-f", "/dev/null"]);
+    command.arg("-S").arg(dir.join(test_server::SOCKET));
+    command.arg("-f").arg(dir.join(test_server::CONFIG_FILE));
     command
 }
 
 #[cfg(test)]
 pub(super) fn tmux_available() -> bool {
-    tmux_stdout(&["-V"]).is_ok()
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| tmux_stdout(&["-V"]).is_ok())
+}
+
+/// Removed when the test process ends.
+#[cfg(test)]
+pub(super) fn test_scratch_dir() -> &'static Path {
+    &test_server::get().dir
+}
+
+/// One tmux server per test process. A watchdog kills it when the process
+/// ends, a failed or killed run included.
+#[cfg(test)]
+mod test_server {
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::OnceLock;
+
+    pub(super) const SOCKET: &str = "socket";
+    pub(super) const CONFIG_FILE: &str = "tmux.conf";
+
+    pub(super) struct TestServer {
+        pub dir: PathBuf,
+        // Keeps the watchdog's stdin open until the process exits.
+        _watchdog: Child,
+    }
+
+    // The developer's login shell is slow to start, and their PATH has real
+    // tools (an installed `tuicr`) that a test typing the name would start.
+    // No prompt: dash prints it in front of the output of a command typed
+    // before the shell was ready, so the first line would read `$ output`.
+    const CONFIG: &str = "set -g default-shell /bin/sh\n\
+        set -g default-command 'PATH=/usr/bin:/bin PS1= exec /bin/sh'\n";
+
+    // `read` returns when the test process dies and its end of stdin closes.
+    const WATCHDOG: &str = "trap '' INT TERM HUP\n\
+        read -r _\n\
+        tmux -S \"$1/$2\" kill-server 2>/dev/null\n\
+        rm -rf -- \"$1\"\n";
+
+    pub(super) fn get() -> &'static TestServer {
+        static SERVER: OnceLock<TestServer> = OnceLock::new();
+        SERVER.get_or_init(start)
+    }
+
+    fn start() -> TestServer {
+        use std::os::unix::process::CommandExt;
+
+        let dir = std::env::temp_dir().join(format!("bork-test-tmux-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(CONFIG_FILE), CONFIG).unwrap();
+
+        let watchdog = Command::new("/bin/sh")
+            .args(["-c", WATCHDOG, "sh"])
+            .arg(&dir)
+            .arg(SOCKET)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            // Out of reach of a Ctrl+C on the test run.
+            .process_group(0)
+            .spawn()
+            .unwrap();
+
+        TestServer {
+            dir,
+            _watchdog: watchdog,
+        }
+    }
 }
 
 #[cfg(test)]
