@@ -181,6 +181,7 @@ pub struct Project {
     pub github_available: bool,
     pub live: LiveState,
     pub state_dirty: bool,
+    pub save_retry_at: Option<Instant>,
     pub base_issues: Vec<Issue>,
     /// Deleted issues that can still be restored (persisted in state.json).
     pub deleted_issues: Vec<DeletedIssue>,
@@ -249,6 +250,7 @@ impl Project {
             github_available: false,
             live: LiveState::default(),
             state_dirty: false,
+            save_retry_at: None,
             base_issues,
             last_state_mtime,
             last_prune_at,

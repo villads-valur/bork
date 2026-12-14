@@ -46,7 +46,7 @@ use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use crossterm::{
@@ -134,12 +134,87 @@ fn wait_while_suspended(suspended: &AtomicBool) {
     }
 }
 
-fn flush_project_state(project: &mut Project) {
-    project.merge_external_state_if_changed();
+const SAVE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
-    let _ = config::save_state(&project.to_state(), &project.config.project_root);
+/// Merges and saves under the state lock, so a CLI write can't land in
+/// between and be overwritten.
+fn flush_project_state(project: &mut Project) -> anyhow::Result<()> {
+    let project_root = project.config.project_root.clone();
+    config::with_state_lock(&project_root, || merge_and_save(project))
+}
+
+/// `Ok(false)` while another bork command holds the state lock, so the event
+/// loop never waits behind it.
+fn try_flush_project_state(project: &mut Project) -> anyhow::Result<bool> {
+    let project_root = project.config.project_root.clone();
+    let saved = config::try_with_state_lock(&project_root, || merge_and_save(project))?;
+    Ok(saved.is_some())
+}
+
+fn merge_and_save(project: &mut Project) -> anyhow::Result<()> {
+    project.merge_external_state_if_changed();
+    config::save_state(&project.to_state(), &project.config.project_root)?;
     project.state_dirty = false;
     project.update_base_snapshot();
+    Ok(())
+}
+
+/// Returns whether the status bar changed.
+fn flush_dirty_projects(app: &mut App, now: Instant) -> bool {
+    let mut failure = None;
+    let mut recovered = false;
+    for project in &mut app.projects {
+        if !project.state_dirty || project.save_retry_at.is_some_and(|at| now < at) {
+            continue;
+        }
+        match try_flush_project_state(project) {
+            Ok(true) => recovered |= project.save_retry_at.take().is_some(),
+            Ok(false) => {}
+            Err(error) => {
+                project.save_retry_at = Some(now + SAVE_RETRY_INTERVAL);
+                failure = Some(save_failure(project, &error));
+            }
+        }
+    }
+    if let Some(failure) = failure {
+        let shown_for = SAVE_RETRY_INTERVAL + Duration::from_secs(1);
+        app.show_message_for(
+            format!("{failure}, retrying"),
+            app::MessageKind::Error,
+            shown_for,
+        );
+        return true;
+    }
+    if recovered {
+        app.set_message("Board saved");
+    }
+    recovered
+}
+
+fn save_failure(project: &Project, error: &anyhow::Error) -> String {
+    format!(
+        "Couldn't save the {} board: {error:#}",
+        project.display_name()
+    )
+}
+
+fn flush_before_exit(app: &mut App) -> anyhow::Result<()> {
+    let failures: Vec<String> = app
+        .projects
+        .iter_mut()
+        .filter(|project| project.state_dirty)
+        .filter_map(|project| {
+            let error = flush_project_state(project).err()?;
+            Some(save_failure(project, &error))
+        })
+        .collect();
+    if failures.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "{}. Changes since the last save are lost.",
+        failures.join("; ")
+    )
 }
 
 /// Single shared `tmux list-sessions` poller. Tmux sessions are server-global,
@@ -2690,6 +2765,93 @@ fn exit_stuck_tui(lock_root: &Path) -> ! {
     std::process::exit(1);
 }
 
+struct TuiSession {
+    lock_root: PathBuf,
+    terminal_entered: bool,
+}
+
+impl TuiSession {
+    fn new(lock_root: PathBuf) -> Self {
+        TuiSession {
+            lock_root,
+            terminal_entered: false,
+        }
+    }
+
+    fn enter_terminal(&mut self, title: &str) -> io::Result<()> {
+        enable_raw_mode()?;
+        self.terminal_entered = true;
+        let mut stdout = io::stdout();
+        execute!(stdout, EnterAlternateScreen, SetTitle(title))?;
+        push_kitty_flags(&mut stdout);
+        Ok(())
+    }
+}
+
+impl Drop for TuiSession {
+    fn drop(&mut self) {
+        leave_tui(&self.lock_root, self.terminal_entered);
+    }
+}
+
+/// Also run by the UI thread's panic hook, since `TuiSession` is never
+/// dropped if the panic aborts. Safe to call twice.
+fn leave_tui(lock_root: &Path, terminal_entered: bool) {
+    lock::release_lock(lock_root);
+    external::rex::forget_board_session(lock_root);
+    if !terminal_entered {
+        return;
+    }
+    let mut stdout = io::stdout();
+    pop_kitty_flags(&mut stdout);
+    let _ = disable_raw_mode();
+    let _ = execute!(stdout, LeaveAlternateScreen, SetTitle(""));
+}
+
+static WORKER_PANICS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>;
+
+/// A worker's panic leaves the board running, so tearing the terminal down
+/// or printing would break the screen under it. Its message is kept for
+/// `report_worker_panics` instead.
+fn tui_panic_hook(
+    ui_thread: thread::ThreadId,
+    teardown: impl Fn() + Send + Sync + 'static,
+    previous: PanicHook,
+) -> PanicHook {
+    Box::new(move |panic_info| {
+        if thread::current().id() == ui_thread {
+            teardown();
+            previous(panic_info);
+            return;
+        }
+        let message = panic_info.to_string().replace('\n', " ");
+        WORKER_PANICS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(message);
+    })
+}
+
+fn report_worker_panics(app: &mut App) -> bool {
+    let panics = std::mem::take(
+        &mut *WORKER_PANICS
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()),
+    );
+    if panics.is_empty() {
+        return false;
+    }
+    let lines: Vec<String> = panics
+        .iter()
+        .map(|panic| format!("background task crashed: {panic}"))
+        .collect();
+    config::append_error_log(&app.project().config.project_root, &lines);
+    app.set_error("A background task crashed, see .bork/errors.log");
+    true
+}
+
 fn run_tui() -> anyhow::Result<()> {
     // --- Determine which project to focus ---
     global_config::prune_stale_projects();
@@ -2731,35 +2893,25 @@ fn run_tui() -> anyhow::Result<()> {
     // --- Single-instance lock (global, not per-project) ---
     let lock_root = global_config::global_config_dir();
     lock::acquire_lock(&lock_root)?;
+    let mut session = TuiSession::new(lock_root.clone());
     if external::mux::backend() == external::mux::Backend::Rex {
         external::rex::record_board_session(&lock_root);
     }
 
     // --- Panic hook ---
     let panic_lock_root = lock_root.clone();
-    let original_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |panic_info| {
-        lock::release_lock(&panic_lock_root);
-        external::rex::forget_board_session(&panic_lock_root);
-        pop_kitty_flags(&mut io::stdout());
-        let _ = disable_raw_mode();
-        let _ = execute!(io::stdout(), LeaveAlternateScreen, SetTitle(""));
-        original_hook(panic_info);
-    }));
+    std::panic::set_hook(tui_panic_hook(
+        thread::current().id(),
+        move || leave_tui(&panic_lock_root, true),
+        std::panic::take_hook(),
+    ));
 
     // --- Signal handlers (SIGTERM, SIGHUP) ---
     lock::install_signal_handlers();
 
     // --- Terminal setup ---
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(
-        stdout,
-        EnterAlternateScreen,
-        SetTitle(format!("bork: {}", config.project_name))
-    )?;
-    push_kitty_flags(&mut stdout);
-    let backend = CrosstermBackend::new(stdout);
+    session.enter_terminal(&format!("bork: {}", config.project_name))?;
+    let backend = CrosstermBackend::new(io::stdout());
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new(config, state);
@@ -2885,16 +3037,23 @@ fn run_tui() -> anyhow::Result<()> {
         && external::rex::current_block().is_some())
     .then(rex_sync::RexSync::default);
 
+    // A terminal error leaves through the shutdown below the loop, like a quit.
+    let mut fatal: Option<anyhow::Error> = None;
+
     // --- Main event loop ---
     loop {
         needs_redraw |= handler::show_queued_force_archive(&mut app);
         needs_redraw |= handler::show_queued_force_prune(&mut app);
         if needs_redraw {
-            terminal.draw(|frame| {
-                ui::render(frame, &app);
-            })?;
+            if let Err(error) = terminal.draw(|frame| ui::render(frame, &app)) {
+                fatal = Some(error.into());
+                break;
+            }
             needs_redraw = false;
         }
+
+        // After the draw, so the screen doesn't wait for the fsync.
+        needs_redraw |= flush_dirty_projects(&mut app, Instant::now());
 
         match event::poll(TICK_RATE) {
             Ok(false) => {}
@@ -2937,17 +3096,15 @@ fn run_tui() -> anyhow::Result<()> {
                                 session_name,
                                 popup_title,
                             } => {
-                                if app.project().state_dirty {
-                                    flush_project_state(app.project_mut());
-                                }
-                                show_agent_session(
+                                fatal = show_agent_session(
                                     &mut terminal,
                                     &mut app,
                                     &session_name,
                                     &popup_title,
                                     &shared.poll_suspended,
                                     &action_tx,
-                                )?;
+                                )
+                                .err();
                             }
                             PostAction::Launch {
                                 launches,
@@ -2961,15 +3118,19 @@ fn run_tui() -> anyhow::Result<()> {
                                 }
                             }
                             PostAction::OpenEditor { initial_content } => {
-                                if let Some(edited) = open_external_editor(
+                                match open_external_editor(
                                     &mut terminal,
+                                    &mut app,
                                     &initial_content,
-                                    app.project().display_name(),
                                     &shared.poll_suspended,
-                                )? {
-                                    if let Some(dialog) = app.dialog.as_mut() {
-                                        dialog.set_prompt_text(&edited);
+                                ) {
+                                    Ok(Some(edited)) => {
+                                        if let Some(dialog) = app.dialog.as_mut() {
+                                            dialog.set_prompt_text(&edited);
+                                        }
                                     }
+                                    Ok(None) => {}
+                                    Err(error) => fatal = Some(error),
                                 }
                             }
                             PostAction::SwitchProject { id } => {
@@ -2981,9 +3142,6 @@ fn run_tui() -> anyhow::Result<()> {
                                     app.pending_confirm = None;
                                     app.debug_inspector_json = None;
                                     app.input_mode = InputMode::Normal;
-                                    if app.project().state_dirty {
-                                        flush_project_state(app.project_mut());
-                                    }
 
                                     let old_focused = app.focused_project.clone();
                                     app.focused_project = id.clone();
@@ -3023,6 +3181,9 @@ fn run_tui() -> anyhow::Result<()> {
                         }
                     }
                 }
+                if fatal.is_some() {
+                    break;
+                }
                 match event::poll(Duration::ZERO) {
                     Ok(true) => continue,
                     _ => break,
@@ -3039,9 +3200,11 @@ fn run_tui() -> anyhow::Result<()> {
             }
         }
 
-        if app.should_quit || lock::signal_received() {
+        if app.should_quit || fatal.is_some() || lock::signal_received() {
             break;
         }
+
+        needs_redraw |= report_worker_panics(&mut app);
 
         let mut action_results_arrived = false;
         while let Ok(result) = action_rx.try_recv() {
@@ -3151,16 +3314,17 @@ fn run_tui() -> anyhow::Result<()> {
         }
 
         if let Some((session_name, popup_title)) = pending_popup_session.take() {
-            // Flush state before yielding terminal to tmux popup (could last a long time)
-            flush_project_state(app.project_mut());
-            show_agent_session(
+            if let Err(error) = show_agent_session(
                 &mut terminal,
                 &mut app,
                 &session_name,
                 &popup_title,
                 &shared.poll_suspended,
                 &action_tx,
-            )?;
+            ) {
+                fatal = Some(error);
+                break;
+            }
             needs_redraw = true;
         }
 
@@ -3553,13 +3717,6 @@ fn run_tui() -> anyhow::Result<()> {
             needs_redraw = true;
         }
 
-        // --- Flush dirty state to disk (once per tick, not per action) ---
-        for project in &mut app.projects {
-            if project.state_dirty {
-                flush_project_state(project);
-            }
-        }
-
         if app.clear_expired_message() {
             needs_redraw = true;
         }
@@ -3567,21 +3724,20 @@ fn run_tui() -> anyhow::Result<()> {
 
     shared.shutdown.store(true, Ordering::Relaxed);
     finish_backup_before_quit(&mut terminal, &mut app);
-
-    for project in &mut app.projects {
-        if project.state_dirty {
-            flush_project_state(project);
-        }
-    }
-    lock::release_lock(&lock_root);
-    external::rex::forget_board_session(&lock_root);
+    let saved = flush_before_exit(&mut app);
     external::rex::stop_watching_sessions();
 
-    pop_kitty_flags(terminal.backend_mut());
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen, SetTitle(""))?;
-
-    Ok(())
+    // Back to the normal screen before an error is printed.
+    drop(session);
+    match fatal {
+        Some(error) => {
+            if let Err(unsaved) = saved {
+                eprintln!("bork: {unsaved:#}");
+            }
+            Err(error)
+        }
+        None => saved,
+    }
 }
 
 /// Best-effort: ignored by terminals that don't support the kitty keyboard protocol.
@@ -3661,6 +3817,9 @@ fn show_agent_session(
     action_tx: &mpsc::Sender<ActionResult>,
 ) -> anyhow::Result<()> {
     app.message = None;
+    // The popup can stay open for a long time. After the clear, so a failed
+    // save is still shown when the board is back.
+    flush_dirty_projects(app, Instant::now());
     // Rex shows the session full-window; the board keeps the terminal, so
     // there is nothing to hand over.
     if external::mux::backend() == external::mux::Backend::Rex {
@@ -3717,17 +3876,22 @@ fn rex_open_result(session_name: &str, outcome: Result<(), error::AppError>) -> 
 
 fn open_external_editor(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
     initial_content: &str,
-    display_name: &str,
     suspended: &AtomicBool,
 ) -> anyhow::Result<Option<String>> {
     let _guard = SuspendGuard::new(suspended);
     let Some((editor_cmd, editor_args)) = resolve_editor() else {
-        return Err(anyhow::anyhow!("No editor found. Set $EDITOR or $VISUAL."));
+        app.set_error("No editor found. Set $EDITOR or $VISUAL.");
+        return Ok(None);
     };
 
     let temp_path = std::env::temp_dir().join(format!(".bork-edit-{}.md", std::process::id()));
-    fs::write(&temp_path, initial_content)?;
+    if let Err(error) = fs::write(&temp_path, initial_content) {
+        app.set_error(format!("Couldn't write {}: {error}", temp_path.display()));
+        return Ok(None);
+    }
+    let display_name = app.project().display_name().to_string();
 
     pop_kitty_flags(terminal.backend_mut());
     disable_raw_mode()?;
@@ -3872,14 +4036,32 @@ mod tests {
         assert!(parse_cli(&["issue", "create", "T", "--kind", "cloud"]).is_err());
     }
 
+    fn config_rooted_at(project_root: &Path) -> config::AppConfig {
+        config::AppConfig {
+            project_root: project_root.to_path_buf(),
+            ..test_support::test_config()
+        }
+    }
+
+    fn state_with(ids: &[&str]) -> config::AppState {
+        config::AppState {
+            issues: ids
+                .iter()
+                .map(|id| test_support::test_issue(id, Column::Todo))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn saved_issue_ids(project_root: &Path) -> Vec<String> {
+        let state = config::load_state(project_root);
+        state.issues.into_iter().map(|issue| issue.id).collect()
+    }
+
     #[test]
     fn background_drain_keeps_branches_out_of_the_worktree_map() {
         let dir = tempfile::TempDir::new().unwrap();
-        let config = config::AppConfig {
-            project_name: "bork".to_string(),
-            project_root: dir.path().to_path_buf(),
-            ..config::AppConfig::default()
-        };
+        let config = config_rooted_at(dir.path());
         let mut project = Project::new(config, config::AppState::default());
         project
             .live
@@ -3913,48 +4095,189 @@ mod tests {
     #[test]
     fn flush_project_state_merges_external_issue_before_save() {
         let dir = tempfile::TempDir::new().unwrap();
-        let config = config::AppConfig {
-            project_name: "bork".to_string(),
-            project_root: dir.path().to_path_buf(),
-            ..config::AppConfig::default()
-        };
+        config::save_state(&state_with(&["bork-1"]), dir.path()).unwrap();
 
-        let issue_a = types::Issue::new(
-            "bork-1".to_string(),
-            "Existing".to_string(),
-            Column::Todo,
-            AgentKind::OpenCode,
-        );
-        let initial_state = config::AppState {
-            issues: vec![issue_a.clone()],
-            ..Default::default()
-        };
-        config::save_state(&initial_state, dir.path()).unwrap();
-
-        let mut project = Project::new(config, initial_state);
+        let mut project = Project::new(config_rooted_at(dir.path()), state_with(&["bork-1"]));
         project.mark_dirty();
 
-        let issue_b = types::Issue::new(
-            "bork-2".to_string(),
-            "Created externally".to_string(),
-            Column::Todo,
-            AgentKind::OpenCode,
-        );
-        config::save_state(
-            &config::AppState {
-                issues: vec![issue_a, issue_b],
-                ..Default::default()
-            },
-            dir.path(),
-        )
-        .unwrap();
+        config::save_state(&state_with(&["bork-1", "bork-2"]), dir.path()).unwrap();
         project.last_state_mtime = Some(SystemTime::UNIX_EPOCH);
 
-        flush_project_state(&mut project);
+        flush_project_state(&mut project).unwrap();
 
-        let state = config::load_state(dir.path());
-        let ids: Vec<&str> = state.issues.iter().map(|issue| issue.id.as_str()).collect();
-        assert_eq!(ids, vec!["bork-1", "bork-2"]);
+        assert_eq!(saved_issue_ids(dir.path()), ["bork-1", "bork-2"]);
+    }
+
+    #[test]
+    fn flush_leaves_a_cli_write_in_progress_alone_and_merges_it_afterwards() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        config::save_state(&state_with(&["bork-1"]), &root).unwrap();
+        let mut app = App::new(config_rooted_at(&root), state_with(&["bork-1"]));
+        app.project_mut()
+            .add_issue(test_support::test_issue("bork-3", Column::Todo));
+
+        let (locked_tx, locked_rx) = mpsc::channel();
+        let (finish_tx, finish_rx) = mpsc::channel::<()>();
+        let cli_root = root.clone();
+        let cli = thread::spawn(move || {
+            ops::with_state(&cli_root, |state| {
+                locked_tx.send(()).unwrap();
+                finish_rx.recv().unwrap();
+                state
+                    .issues
+                    .push(test_support::test_issue("bork-2", Column::Todo));
+                Ok(())
+            })
+            .unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        assert!(!flush_dirty_projects(&mut app, Instant::now()));
+        assert!(app.project().state_dirty);
+        assert_eq!(app.message, None);
+
+        finish_tx.send(()).unwrap();
+        cli.join().unwrap();
+        flush_dirty_projects(&mut app, Instant::now());
+
+        assert!(!app.project().state_dirty);
+        let mut saved = saved_issue_ids(&root);
+        saved.sort();
+        assert_eq!(saved, ["bork-1", "bork-2", "bork-3"]);
+    }
+
+    /// The project root sits under a regular file, so nothing can be written
+    /// to its `.bork/` until `make_writable` runs.
+    fn app_with_unwritable_board(dir: &Path) -> App {
+        let root = dir.join("project");
+        fs::write(&root, "not a directory").unwrap();
+        let mut app = App::new(config_rooted_at(&root), config::AppState::default());
+        app.project_mut()
+            .add_issue(test_support::test_issue("bork-1", Column::Todo));
+        app
+    }
+
+    fn make_writable(app: &App) {
+        let root = &app.project().config.project_root;
+        fs::remove_file(root).unwrap();
+        fs::create_dir(root).unwrap();
+    }
+
+    #[test]
+    fn failed_save_is_shown_and_keeps_the_changes_for_a_retry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut app = app_with_unwritable_board(dir.path());
+        let start = Instant::now();
+
+        assert!(flush_dirty_projects(&mut app, start));
+
+        let (message, kind) = app.message.clone().unwrap();
+        assert_eq!(kind, app::MessageKind::Error);
+        assert!(
+            message.starts_with("Couldn't save the bork board: "),
+            "{message}"
+        );
+        assert!(app.project().state_dirty);
+
+        make_writable(&app);
+        app.message = None;
+        assert!(!flush_dirty_projects(
+            &mut app,
+            start + Duration::from_millis(50)
+        ));
+        assert!(app.project().state_dirty);
+
+        assert!(flush_dirty_projects(&mut app, start + SAVE_RETRY_INTERVAL));
+        assert_eq!(
+            app.message.clone().unwrap(),
+            ("Board saved".to_string(), app::MessageKind::Info)
+        );
+        assert!(!app.project().state_dirty);
+        assert_eq!(
+            saved_issue_ids(&app.project().config.project_root),
+            ["bork-1"]
+        );
+    }
+
+    #[test]
+    fn clean_flush_says_nothing() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut app = App::new(config_rooted_at(dir.path()), config::AppState::default());
+        app.project_mut()
+            .add_issue(test_support::test_issue("bork-1", Column::Todo));
+
+        assert!(!flush_dirty_projects(&mut app, Instant::now()));
+
+        assert_eq!(app.message, None);
+        assert_eq!(saved_issue_ids(dir.path()), ["bork-1"]);
+    }
+
+    #[test]
+    fn exit_reports_a_board_it_could_not_save() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut app = app_with_unwritable_board(dir.path());
+        assert!(flush_dirty_projects(&mut app, Instant::now()));
+
+        let error = flush_before_exit(&mut app).unwrap_err().to_string();
+        assert!(
+            error.starts_with("Couldn't save the bork board: "),
+            "{error}"
+        );
+        assert!(
+            error.ends_with("Changes since the last save are lost."),
+            "{error}"
+        );
+
+        make_writable(&app);
+        flush_before_exit(&mut app).unwrap();
+        assert_eq!(
+            saved_issue_ids(&app.project().config.project_root),
+            ["bork-1"]
+        );
+    }
+
+    #[test]
+    fn only_a_ui_thread_panic_tears_the_terminal_down() {
+        let teardowns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = teardowns.clone();
+        // Other tests' panics go to the harness's hook as before.
+        let harness_hook: Arc<PanicHook> = Arc::new(std::panic::take_hook());
+        let previous = harness_hook.clone();
+        std::panic::set_hook(tui_panic_hook(
+            thread::current().id(),
+            move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+            },
+            Box::new(move |info| previous(info)),
+        ));
+
+        let worker = thread::spawn(|| panic!("worker went down in test"));
+        assert!(worker.join().is_err());
+        let after_worker = teardowns.load(Ordering::SeqCst);
+        let ui = std::panic::catch_unwind(|| panic!("ui went down in test"));
+        let after_ui = teardowns.load(Ordering::SeqCst);
+        let _ = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| harness_hook(info)));
+
+        assert!(ui.is_err());
+        assert_eq!(after_worker, 0, "a worker panic left the terminal");
+        assert_eq!(after_ui, 1);
+
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::create_dir(dir.path().join(".bork")).unwrap();
+        let mut app = App::new(config_rooted_at(dir.path()), config::AppState::default());
+        assert!(report_worker_panics(&mut app));
+        assert_eq!(
+            app.message.clone().unwrap(),
+            (
+                "A background task crashed, see .bork/errors.log".to_string(),
+                app::MessageKind::Error
+            )
+        );
+        let log = fs::read_to_string(config::error_log_path(dir.path())).unwrap();
+        assert!(log.contains("worker went down in test"), "{log}");
+        assert!(!log.contains("ui went down in test"), "{log}");
     }
 
     // The wrapper tmux session name must never collide with agent session names.
