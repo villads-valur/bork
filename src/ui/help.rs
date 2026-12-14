@@ -33,7 +33,7 @@ const PROJECTS_SECTION: Section = Section {
         ("Shift+J / K", "Move project (sidebar)"),
         ("Shift+R", "Rename project (sidebar)"),
         ("Shift+D", "Remove from list (sidebar)"),
-        ("Tab / S-Tab", "Switch swimlane focus"),
+        ("Ctrl+j / k", "Swimlane below / above"),
     ],
 };
 

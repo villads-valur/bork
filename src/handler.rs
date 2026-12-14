@@ -900,20 +900,12 @@ fn handle_normal(
         }
 
         Action::NextSwimlane => {
-            let count = app.visible_swimlane_count();
-            if count > 1 {
-                app.focused_swimlane = (app.focused_swimlane + 1) % count;
-            }
+            app.focus_swimlane(app.focused_swimlane + 1, &q);
             PostAction::None
         }
         Action::PrevSwimlane => {
-            let count = app.visible_swimlane_count();
-            if count > 1 {
-                if app.focused_swimlane == 0 {
-                    app.focused_swimlane = count - 1;
-                } else {
-                    app.focused_swimlane -= 1;
-                }
+            if let Some(lane) = app.focused_swimlane.checked_sub(1) {
+                app.focus_swimlane(lane, &q);
             }
             PostAction::None
         }
@@ -3103,8 +3095,22 @@ pub fn delete_issue_from_app(
     Some(entry)
 }
 
+fn launch_session(
+    issue: &Issue,
+    config: &AppConfig,
+) -> Result<agent::LaunchOutcome, crate::error::AppError> {
+    // A real launch would run the test binary in a tmux pane and leave the
+    // session behind.
+    if cfg!(test) {
+        return Err(crate::error::AppError::Tmux(
+            "sessions are not launched under test".to_string(),
+        ));
+    }
+    agent::launch_session(issue, config)
+}
+
 fn launch_and_report(key: LaunchKey, issue: Issue, config: AppConfig) -> ActionResult {
-    match agent::launch_session(&issue, &config) {
+    match launch_session(&issue, &config) {
         Ok(outcome) => launch_result(key, issue, outcome),
         Err(e) => ActionResult {
             message: format!("Failed to launch: {e}"),
@@ -6954,7 +6960,7 @@ mod tests {
     }
 
     #[test]
-    fn next_prev_swimlane_wraps() {
+    fn next_prev_swimlane_stop_at_the_edges() {
         let mut app = test_multi_app();
         app.sidebar.as_mut().unwrap().swimlanes = vec![
             app.projects[0].id(),
@@ -6963,6 +6969,9 @@ mod tests {
         ];
         app.focused_swimlane = 0;
 
+        act(&mut app, Action::PrevSwimlane);
+        assert_eq!(app.focused_swimlane, 0);
+
         act(&mut app, Action::NextSwimlane);
         assert_eq!(app.focused_swimlane, 1);
 
@@ -6970,10 +6979,29 @@ mod tests {
         assert_eq!(app.focused_swimlane, 2);
 
         act(&mut app, Action::NextSwimlane);
-        assert_eq!(app.focused_swimlane, 0);
+        assert_eq!(app.focused_swimlane, 2);
 
         act(&mut app, Action::PrevSwimlane);
-        assert_eq!(app.focused_swimlane, 2);
+        assert_eq!(app.focused_swimlane, 1);
+    }
+
+    #[test]
+    fn switching_swimlane_keeps_the_selected_column() {
+        let mut app = test_multi_app();
+        app.sidebar.as_mut().unwrap().swimlanes = vec![app.projects[0].id(), app.projects[1].id()];
+        app.focused_swimlane = 0;
+        app.projects[0].selected_column = 2;
+        app.projects[1].selected_column = 0;
+        app.projects[1].selected_row[2] = 7;
+
+        act(&mut app, Action::NextSwimlane);
+
+        assert_eq!(app.active_project().selected_column, 2);
+        assert_eq!(
+            app.active_project().selected_row[2],
+            0,
+            "row is clamped to the cards in the new lane's column"
+        );
     }
 
     #[test]
