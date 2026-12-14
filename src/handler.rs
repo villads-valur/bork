@@ -392,7 +392,7 @@ fn spawn_open_prs(
 }
 
 fn open_stack_details(app: &mut App, ctx: &ActionContext, issue_id: String) {
-    app.overlay = Overlay::StackDetails(crate::app::StackDetailsState {
+    app.open_stack_details(crate::app::StackDetailsState {
         project_id: ctx.project_id.clone(),
         issue_id,
         selected: 0,
@@ -880,14 +880,7 @@ fn handle_normal(
         }
 
         Action::ToggleSidebar => {
-            if let Some(ref mut sidebar) = app.sidebar {
-                sidebar.selected = app
-                    .projects
-                    .iter()
-                    .position(|p| p.id() == app.focused_project)
-                    .unwrap_or(0);
-                app.overlay = Overlay::Sidebar;
-            }
+            app.open_sidebar();
             let known = app.known_project_roots();
             let tx = ch.reload_tx.clone();
             thread::spawn(move || {
@@ -1274,13 +1267,12 @@ fn handle_debug_inspector(app: &mut App, action: Action) {
     let Some(inspector) = app.debug_inspector_mut() else {
         return;
     };
-    // Stop at the last line, or scrolling back up would first have to undo
-    // every key pressed past the end.
-    let last_line = inspector.line_count().saturating_sub(1);
     match action {
         Action::DebugInspectorClose => app.close_overlay(),
         Action::DebugInspectorScrollDown => {
-            inspector.scroll = (inspector.scroll + 1).min(last_line);
+            // Stop at the last line, or scrolling back up would first have
+            // to undo every key pressed past the end.
+            inspector.scroll = (inspector.scroll + 1).min(inspector.last_line());
         }
         Action::DebugInspectorScrollUp => {
             inspector.scroll = inspector.scroll.saturating_sub(1);
@@ -1289,7 +1281,7 @@ fn handle_debug_inspector(app: &mut App, action: Action) {
             inspector.scroll = 0;
         }
         Action::DebugInspectorScrollBottom => {
-            inspector.scroll = last_line;
+            inspector.scroll = inspector.last_line();
         }
         Action::Quit => {
             app.should_quit = true;
@@ -1864,17 +1856,14 @@ fn handle_linear_picker(
             }
         }
         Action::AttachStack => attach_selected_stack(app, ctx),
-        Action::LinearPickerSelect => {
-            let attach = app.import_picker().is_some_and(|picker| picker.is_attach());
-            match (attach, app.picker_tab) {
-                (true, ImportSource::Linear) => attach_linear_to_dialog(app),
-                (true, ImportSource::LinearProject) => attach_linear_project_to_dialog(app),
-                (true, ImportSource::GitHub) => attach_github_to_dialog(app),
-                (false, ImportSource::Linear) => import_linear_issue(app, ctx),
-                (false, ImportSource::LinearProject) => import_linear_project(app, ctx),
-                (false, ImportSource::GitHub) => import_github_pr(app, ctx),
-            }
-        }
+        Action::LinearPickerSelect => match (app.is_attaching(), app.picker_tab) {
+            (true, ImportSource::Linear) => attach_linear_to_dialog(app),
+            (true, ImportSource::LinearProject) => attach_linear_project_to_dialog(app),
+            (true, ImportSource::GitHub) => attach_github_to_dialog(app),
+            (false, ImportSource::Linear) => import_linear_issue(app, ctx),
+            (false, ImportSource::LinearProject) => import_linear_project(app, ctx),
+            (false, ImportSource::GitHub) => import_github_pr(app, ctx),
+        },
         Action::LinearPickerRefresh => match app.picker_tab {
             ImportSource::Linear | ImportSource::LinearProject => {
                 let _ = linear_wake_tx.send(());
@@ -2262,7 +2251,7 @@ fn attach_selected_stack(app: &mut App, ctx: &ActionContext) {
     };
     let number = stack.number;
     let selected_number = pr.number;
-    if app.import_picker().is_some_and(|picker| picker.is_attach()) {
+    if app.is_attaching() {
         if let Some(dialog) = app.dialog_mut() {
             if dialog.github_stack == Some(number) {
                 dialog.github_stack = None;
@@ -2519,7 +2508,7 @@ fn handle_sidebar(app: &mut App, action: Action) -> PostAction {
             if let Some(ref mut sidebar) = app.sidebar {
                 let proj_id = app.projects[sidebar.selected].id();
                 sidebar.swimlanes = vec![proj_id.clone()];
-                app.overlay = Overlay::None;
+                app.close_overlays();
                 app.focused_swimlane = 0;
 
                 if proj_id != app.focused_project {
@@ -2585,7 +2574,7 @@ fn handle_sidebar(app: &mut App, action: Action) -> PostAction {
         Action::SidebarRename => {
             if let Some(project_id) = app.sidebar_selected_id() {
                 let buffer = app.project_display_name(&project_id);
-                app.overlay = Overlay::SidebarRename(ProjectRename { project_id, buffer });
+                app.open_sidebar_rename(ProjectRename { project_id, buffer });
             }
             PostAction::None
         }
@@ -6755,8 +6744,8 @@ mod tests {
     }
 
     fn open_sidebar(app: &mut App, selected: usize) {
+        app.open_sidebar();
         app.sidebar.as_mut().unwrap().selected = selected;
-        app.overlay = Overlay::Sidebar;
     }
 
     #[test]
