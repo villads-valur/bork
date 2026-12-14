@@ -153,6 +153,12 @@ bork/                           # container (the agent's cwd)
 
 State lives in `.bork/` at the container root. Config is detected by walking up from cwd looking for a `.bork/` directory. Failures that would otherwise only flash in the status bar (currently worktree prune) are appended to `.bork/errors.log`.
 
+## Prune
+
+- `prune::execute_removals` never deletes files. Per worktree (up to 8 at a time) it saves the plan, checks `git status --porcelain` is empty, renames the directory into `.bork/trash/` and removes its record under `main/.git/worktrees/`. It refuses a dirty or locked worktree and anything that isn't a worktree of `main/` (an independent clone's branches exist nowhere else). Don't swap the record removal for `git worktree prune`: after a moved project folder that drops every worktree's record.
+- `prune::empty_trash` deletes the files. Callers run it after reporting the outcome: the TUI's prune thread after sending its result, the CLI after saving the board. Leftovers from an interrupted delete go on the next prune or TUI start.
+- The git poller skips Done worktrees, so the dialog opens with those as unknown (Keep) and fetches the missing statuses in the background (`prune::worktree_statuses`, `PruneDialogState::apply_statuses`). Rows the user already toggled keep their choice. `bork prune` uses the same discovery and statuses as the dialog.
+
 ## Global State
 
 - `~/.config/bork/config.toml` — global config layer (agents allowlist, default_agent, default_mode, default_prompt, review_prompt, stack_review_prompt, orchestrator_prompt, setup_script, teardown_script, auto_import_reviews, auto_import_authored_prs, etc.). Same flat schema as `<project>/.bork/config.toml`; project values override global. `default_mode` (alias `agent_mode`) sets the default agent mode (plan/build/yolo) for new issues created via the TUI dialog or `bork issue create`/`bork issue start` when no `--mode` is given, and for imported cards (review/authored PRs, stacks, Linear, `bork worktree`), which go through `Project::new_issue`. Unset, new issues get yolo for agents that support it (claude, codex) and build for the rest (`ops::default_agent_mode`). Scalar keys can be read/written with `bork config get|set|list`. `multiplexer` (`tmux`, the default, `rex`, or `auto`: Rex inside a Rex terminal outside tmux) is global-only and read once per process (`config::multiplexer_setting`, `external::mux::backend`).

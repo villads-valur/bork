@@ -56,6 +56,12 @@ pub struct ActionResult {
     pub launched_issue_id: Option<String>,
     /// If set, apply this prune outcome to the issues of `project_id`.
     pub prune_outcome: Option<(crate::app::ProjectId, crate::prune::PruneOutcome)>,
+    /// Statuses for the prune dialog's worktrees the git poll hadn't
+    /// covered. Carries no message.
+    pub prune_statuses: Option<(
+        crate::app::ProjectId,
+        std::collections::HashMap<String, crate::types::WorktreeStatus>,
+    )>,
     /// Remove these issues only after their asynchronous session teardown
     /// succeeds.
     pub issues_to_delete: Vec<(ProjectId, String)>,
@@ -776,6 +782,7 @@ fn handle_normal(
 
         Action::OpenPruneDialog => {
             app.open_prune_dialog(ctx);
+            load_prune_statuses(app, ch.action_tx);
             PostAction::None
         }
         Action::ToggleLinkFilter => {
@@ -2199,7 +2206,39 @@ fn submit_prune_dialog(app: &mut App, action_tx: &mpsc::Sender<ActionResult>) {
     spawn_prune(app, action_tx, project_id, to_remove, dirty, false);
 }
 
-/// Run a prune off the main thread and send its outcome back.
+/// Ask git about the open dialog's worktrees that the poll has no status
+/// for (it skips Done issues, the usual prune candidates), off the main
+/// thread.
+fn load_prune_statuses(app: &mut App, action_tx: &mpsc::Sender<ActionResult>) {
+    let Some(dialog) = app.prune_dialog.as_mut() else {
+        return;
+    };
+    let names = dialog.unknown_status_names();
+    if names.is_empty() {
+        return;
+    }
+    let project_id = dialog.project_id.clone();
+    let Some(project) = app.find_project(&project_id) else {
+        return;
+    };
+    let project_root = project.config.project_root.clone();
+    if let Some(dialog) = app.prune_dialog.as_mut() {
+        dialog.loading = true;
+    }
+    app.begin_busy();
+
+    let tx = action_tx.clone();
+    thread::spawn(move || {
+        let statuses = crate::prune::worktree_statuses(&project_root, &names);
+        let _ = tx.send(ActionResult {
+            prune_statuses: Some((project_id, statuses)),
+            ..Default::default()
+        });
+    });
+}
+
+/// Run a prune off the main thread and send its outcome back, then delete
+/// the removed worktrees' files.
 fn spawn_prune(
     app: &mut App,
     action_tx: &mpsc::Sender<ActionResult>,
@@ -2228,6 +2267,7 @@ fn spawn_prune(
             prune_outcome: Some((project_id, outcome)),
             ..Default::default()
         });
+        crate::prune::empty_trash(&project_root);
     });
 }
 
@@ -6775,6 +6815,47 @@ mod tests {
             assert!(c.status.is_none());
             assert_eq!(c.action, crate::prune::PruneAction::Keep);
         }
+        assert!(dialog.loading, "the missing statuses are being fetched");
+    }
+
+    #[test]
+    fn late_statuses_set_the_default_unless_the_row_was_touched() {
+        use crate::prune::PruneAction;
+        use crate::types::WorktreeStatus;
+
+        let (_dir, mut app) = test_app_with_worktrees(&["wt-1", "wt-2", "wt-3"]);
+        act(&mut app, Action::OpenPruneDialog);
+        // The user marks wt-1 to remove and un-marks it again before git answers.
+        act(&mut app, Action::PruneToggle);
+        act(&mut app, Action::PruneToggle);
+
+        let clean = WorktreeStatus {
+            staged: 0,
+            unstaged: 0,
+        };
+        let dirty = WorktreeStatus {
+            staged: 0,
+            unstaged: 2,
+        };
+        let dialog = app.prune_dialog.as_mut().unwrap();
+        dialog.apply_statuses(
+            [
+                ("wt-1".to_string(), clean.clone()),
+                ("wt-2".to_string(), clean),
+                ("wt-3".to_string(), dirty),
+            ]
+            .into_iter()
+            .collect(),
+        );
+
+        assert!(!dialog.loading);
+        let actions: Vec<PruneAction> = dialog.candidates.iter().map(|c| c.action).collect();
+        // Orphans: the touched one stays as the user left it, a clean one
+        // defaults to remove, a dirty one to keep.
+        assert_eq!(
+            actions,
+            vec![PruneAction::Keep, PruneAction::Remove, PruneAction::Keep]
+        );
     }
 
     #[test]

@@ -1284,8 +1284,8 @@ fn run_prune_command(
     force: bool,
 ) -> anyhow::Result<()> {
     use crate::prune::{
-        apply_outcome_to_issues, execute_removals, partition_selection, PruneAction,
-        PruneCandidate, RemoveOutcome,
+        apply_outcome_to_issues, discover_worktree_names, empty_trash, execute_removals,
+        partition_selection, worktree_statuses, PruneAction, PruneCandidate, RemoveOutcome,
     };
     use std::collections::HashSet;
     use std::io::Write;
@@ -1293,23 +1293,24 @@ fn run_prune_command(
     let config = config::load_config();
     let mut state = config::load_state(&config.project_root);
 
-    let poll = external::git::poll_all_worktrees(&config.project_root, &HashSet::new());
+    // Same discovery as the TUI dialog, so both list the same worktrees.
+    let names = discover_worktree_names(&config.project_root);
+    let statuses = worktree_statuses(&config.project_root, &names);
+    let sessions = external::mux::list_sessions();
 
-    let mut candidates: Vec<PruneCandidate> = poll
-        .branches
-        .keys()
-        .filter(|n| n.as_str() != "main")
+    let mut candidates: Vec<PruneCandidate> = names
+        .into_iter()
         .map(|name| {
             let issue = state
                 .issues
                 .iter()
                 .find(|i| i.worktree.as_deref() == Some(name.as_str()));
-            // The CLI can't see tmux sessions, so session_alive is false;
-            // git's dirty refusal still protects in-flight work.
-            PruneCandidate::new(name.clone(), poll.statuses.get(name).cloned(), issue, false)
+            let session_alive =
+                issue.is_some_and(|i| sessions.contains(&i.session_name(&config.project_name)));
+            let status = statuses.get(&name).cloned();
+            PruneCandidate::new(name, status, issue, session_alive)
         })
         .collect();
-    candidates.sort_by(|a, b| a.worktree.cmp(&b.worktree));
 
     if candidates.is_empty() {
         println!("No prunable worktrees found.");
@@ -1332,9 +1333,17 @@ fn run_prune_command(
             PruneAction::Remove => "[remove]",
             PruneAction::Keep => "[keep]  ",
         };
-        let dirty = if c.is_dirty() { " (dirty)" } else { "" };
+        let note = if c.is_dirty() {
+            " (dirty)"
+        } else if c.status.is_none() {
+            " (git can't read it)"
+        } else if c.session_alive {
+            " (session running)"
+        } else {
+            ""
+        };
         let issue = c.issue_id.as_deref().unwrap_or("(orphan)");
-        println!("  {marker} {:<32}  {issue}{dirty}", c.worktree);
+        println!("  {marker} {:<32}  {issue}{note}", c.worktree);
     }
 
     let (to_remove, dirty_names) = partition_selection(&candidates);
@@ -1392,6 +1401,9 @@ fn run_prune_command(
     config::save_state(&state, &config.project_root)?;
 
     println!("\nDone. Pruned {} worktree(s).", outcome.removed_count());
+    // The board is saved, so an interrupted delete only leaves files in
+    // `.bork/trash/` for the next prune to clear.
+    empty_trash(&config.project_root);
     let plan_not_saved = outcome.plan_not_saved();
     if !plan_not_saved.is_empty() {
         anyhow::bail!(
@@ -1796,6 +1808,9 @@ fn load_state_for_tui(project_root: &Path) -> config::AppState {
             &[format!("Couldn't purge old deleted issues: {e:#}")],
         );
     }
+    // Finish a prune whose delete was cut short by quitting.
+    let root = project_root.to_path_buf();
+    std::thread::spawn(move || prune::empty_trash(&root));
     config::load_state(project_root)
 }
 
@@ -3181,6 +3196,16 @@ fn run_tui() -> anyhow::Result<()> {
             needs_redraw = true;
             action_results_arrived = true;
             app.busy_count = app.busy_count.saturating_sub(1);
+
+            if let Some((project_id, statuses)) = result.prune_statuses {
+                if let Some(dialog) = app.prune_dialog.as_mut() {
+                    if dialog.project_id == project_id {
+                        dialog.apply_statuses(statuses);
+                    }
+                }
+                continue;
+            }
+
             app.show_message(result.message, result.message_kind);
 
             if let Some((project_id, outcome)) = result.prune_outcome {
