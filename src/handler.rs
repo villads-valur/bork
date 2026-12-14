@@ -2865,8 +2865,11 @@ pub fn archive_issue_in_app(app: &mut App, project_id: &ProjectId, issue_id: &st
     else {
         return false;
     };
-    issue.worktree = None;
+    let removed_worktree = issue.worktree.take();
     issue.move_to_column(Column::Done, crate::app::unix_now());
+    if let Some(worktree) = removed_worktree {
+        project.forget_worktree(&worktree);
+    }
     project.clamp_all_rows(&query);
     project.mark_dirty();
     true
@@ -5333,6 +5336,22 @@ mod tests {
         assert!(issue.done_at.is_some());
         assert!(issue.worktree.is_none());
         assert!(app.project().state_dirty);
+    }
+
+    #[test]
+    fn an_archived_worktree_is_not_reassigned_from_the_stale_poll_cache() {
+        let mut app = app_with_issues();
+        let project_id = app.project().id();
+        app.project_mut().issues[0].worktree = Some("bork-1-slug".to_string());
+        app.project_mut()
+            .live
+            .worktree_branches
+            .insert("bork-1-slug".into(), "bork-1/slug".into());
+
+        assert!(archive_issue_in_app(&mut app, &project_id, "bork-1"));
+        app.project_mut().auto_assign_worktrees();
+
+        assert!(app.project().issues[0].worktree.is_none());
     }
 
     /// A project root with a real `main/` checkout and one worktree,
