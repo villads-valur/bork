@@ -6,9 +6,9 @@ use ratatui::Frame;
 
 use crate::app::{App, PruneDialogState};
 use crate::prune::{PruneAction, PruneCandidate};
+use crate::text::count_of;
 use crate::types::Column;
-use crate::ui::status_bar::{render_loading_spinner, SPINNER_WIDTH};
-use crate::ui::styles;
+use crate::ui::{status_bar, styles};
 
 const DIALOG_WIDTH: u16 = 88;
 const MIN_HEIGHT: u16 = 10;
@@ -39,14 +39,8 @@ pub fn render_prune_dialog(frame: &mut Frame, app: &App) {
 
     let footer_y = inner.y + inner.height.saturating_sub(footer_height);
     let footer_area = Rect::new(inner.x, footer_y, inner.width, footer_height);
-    let mut footer_content = footer_area;
-    if loading {
-        footer_content.width = footer_content.width.saturating_sub(SPINNER_WIDTH);
-    }
+    let footer_content = status_bar::footer_with_spinner(frame, app, footer_area, loading);
     render_footer(frame, dialog, footer_content);
-    if loading {
-        render_loading_spinner(frame, app, footer_area);
-    }
 }
 
 fn render_list(frame: &mut Frame, dialog: &PruneDialogState, area: Rect) {
@@ -185,9 +179,10 @@ fn summarize(dialog: &PruneDialogState) -> String {
     let remove = dialog.remove_count();
     let keep = total - remove;
     let dirty_remove = dialog.dirty_remove_count();
+    let worktrees = count_of(total, "worktree");
     if dirty_remove > 0 {
-        format!("{total} worktrees | remove: {remove} ({dirty_remove} dirty!) | keep: {keep}")
+        format!("{worktrees} | remove: {remove} ({dirty_remove} dirty!) | keep: {keep}")
     } else {
-        format!("{total} worktrees | remove: {remove} | keep: {keep}")
+        format!("{worktrees} | remove: {remove} | keep: {keep}")
     }
 }

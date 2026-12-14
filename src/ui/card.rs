@@ -5,6 +5,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{CardSize, Project};
+use crate::text::count_of;
 use crate::types::{
     AgentStatus, Issue, IssueKind, PrImportSource, PrState, PrStatus, WorktreeStatus,
 };
@@ -474,7 +475,7 @@ fn format_pr_rows(ctx: &CardContext, width: usize, compact: bool) -> Vec<Line<'s
                 .pr_by_number(*number)
                 .or_else(|| ctx.pr.filter(|pr| pr.number == *number));
             let suffix = if index + 1 == limit && numbers.len() > limit {
-                format!("  +{} PRs", numbers.len() - limit)
+                format!("  +{}", count_of(numbers.len() - limit, "PR"))
             } else {
                 String::new()
             };
@@ -577,12 +578,7 @@ mod tests {
         Issue {
             worktree: worktree.map(String::from),
             pruned_at,
-            ..Issue::new(
-                "bork-1",
-                "t",
-                crate::types::Column::Done,
-                crate::types::AgentKind::OpenCode,
-            )
+            ..crate::test_support::test_issue("bork-1", crate::types::Column::Done)
         }
     }
 

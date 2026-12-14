@@ -214,8 +214,8 @@ fn render_column(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppConfig, AppState};
-    use crate::types::{AgentKind, Issue};
+    use crate::config::AppState;
+    use crate::test_support::{test_config, test_issue};
 
     fn column_rows(issue_count: usize, selected_row: usize, height: u16) -> Vec<String> {
         column_rows_at(40, issue_count, selected_row, height)
@@ -228,13 +228,13 @@ mod tests {
         height: u16,
     ) -> Vec<String> {
         let issues = (1..=issue_count)
-            .map(|n| Issue::new(format!("bork-{n}"), "Card", Column::Todo, AgentKind::Claude))
+            .map(|n| test_issue(&format!("bork-{n}"), Column::Todo))
             .collect();
         let state = AppState {
             issues,
             ..AppState::default()
         };
-        let mut project = Project::new(AppConfig::default(), state);
+        let mut project = Project::new(test_config(), state);
         project.selected_row[Column::Todo.index()] = selected_row;
 
         crate::ui::test_screen(width, height, |frame| {

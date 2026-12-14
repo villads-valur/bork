@@ -5,6 +5,7 @@ use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::{App, Project};
+use crate::text::count_of;
 use crate::types::{GithubStackPullRequest, PrState};
 use crate::ui::{card, status_bar, styles};
 
@@ -48,8 +49,8 @@ pub fn render(frame: &mut Frame, app: &App) {
         let members = project.linked_pr_members(issue);
         let summary = refresh_error.unwrap_or_else(|| {
             format!(
-                "{} PRs · CI: {}",
-                members.len(),
+                "{} · CI: {}",
+                count_of(members.len(), "PR"),
                 project.member_checks(&members).label()
             )
         });
@@ -88,8 +89,8 @@ pub fn render(frame: &mut Frame, app: &App) {
         error
     } else if project.live.stacks_available {
         format!(
-            "{} PRs · base {} · CI: {}",
-            stack.pull_requests.len(),
+            "{} · base {} · CI: {}",
+            count_of(stack.pull_requests.len(), "PR"),
             stack.base_ref,
             project.stack_checks(stack).label()
         )
