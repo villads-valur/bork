@@ -127,7 +127,7 @@ pub fn render_help(frame: &mut Frame, app: &App) {
     }
 
     let debug = app.active_project().config.debug;
-    let tuicr = app.active_project().tuicr_available;
+    let tuicr = app.tools.tuicr;
     let multi_project = app.sidebar.is_some();
     let height = content_height(tuicr, debug, multi_project) + 2; // +2 for border
     let inner = styles::popup(frame, "Keybindings", HELP_WIDTH, height);

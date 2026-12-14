@@ -240,8 +240,6 @@ pub struct Project {
     pub link_filter: Option<String>,
     /// Show only cards that need their owner (see `attention_for`).
     pub attention_filter: bool,
-    pub linear_available: bool,
-    pub tuicr_available: bool,
     pub github_available: bool,
     pub live: LiveState,
     pub state_dirty: bool,
@@ -308,8 +306,6 @@ impl Project {
             marked_issues: HashSet::new(),
             link_filter: None,
             attention_filter: false,
-            linear_available: false,
-            tuicr_available: false,
             github_available: false,
             live: LiveState::default(),
             state_dirty: false,
@@ -2388,6 +2384,15 @@ struct StatusMessage {
     expires_at: Instant,
 }
 
+/// Optional tools that are installed and set up on this machine. The same
+/// for every project. Each stays false until its startup check has come
+/// back, and a tool that isn't there never flips.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tools {
+    pub linear: bool,
+    pub tuicr: bool,
+}
+
 pub struct App {
     pub projects: Vec<Project>,
     pub focused_project: ProjectId,
@@ -2425,6 +2430,7 @@ pub struct App {
     /// reopens on the tab it was left on.
     pub picker_tab: ImportSource,
     pub update_available: bool,
+    pub tools: Tools,
     /// Latest backup worker status; only warnings render.
     pub backup: crate::backup::schedule::BackupIndicator,
     /// A "back up now" is in flight (owns one `busy_count`).
@@ -2464,6 +2470,7 @@ impl App {
             session_resets: HashSet::new(),
             picker_tab: ImportSource::Linear,
             update_available: false,
+            tools: Tools::default(),
             backup: Default::default(),
             backup_manual_pending: false,
             backup_warning: None,
@@ -2989,7 +2996,7 @@ impl App {
             p.default_agent(),
             crate::ops::default_agent_mode(&p.config, p.default_agent()),
             p.available_agents.clone(),
-            p.linear_available,
+            self.tools.linear,
             github_available,
         );
         state.target_column = Some(column);
@@ -3003,7 +3010,7 @@ impl App {
         let dialog = DialogState::from_issue(
             issue,
             p.available_agents.clone(),
-            p.linear_available,
+            self.tools.linear,
             github_available,
         );
         self.overlay = Overlay::Dialog(Box::new(dialog));
@@ -3046,7 +3053,7 @@ impl App {
         let project = self.context_project(ctx);
         let tabs = Self::picker_tabs_for(project, projects_allowed);
         let Some(&first_tab) = tabs.first() else {
-            if project.linear_available {
+            if self.tools.linear {
                 self.set_warning("No issues loaded yet");
             } else {
                 self.set_warning("No import sources available");
@@ -7866,9 +7873,22 @@ mod tests {
     }
 
     #[test]
+    fn a_project_added_after_the_tool_check_still_offers_linear() {
+        let mut app = test_app(vec![]);
+        app.tools.linear = true;
+        app.add_background_project(test_config_named("later"), AppState::default());
+        app.focused_project = app.projects[1].id();
+
+        let ctx = app.action_context();
+        app.open_dialog(&ctx);
+
+        assert!(app.dialog().unwrap().linear_available);
+    }
+
+    #[test]
     fn open_linear_picker_requires_issues() {
         let mut app = test_app(vec![]);
-        app.project_mut().linear_available = true;
+        app.tools.linear = true;
         app.project_mut().live.linear_issues = vec![];
 
         let ctx = app.action_context();
@@ -7880,7 +7900,7 @@ mod tests {
     #[test]
     fn open_linear_picker_with_issues() {
         let mut app = test_app(vec![]);
-        app.project_mut().linear_available = true;
+        app.tools.linear = true;
         app.project_mut().live.linear_issues =
             vec![test_linear_issue("uuid-1", "TEST-1", "First issue")];
 
@@ -7893,7 +7913,7 @@ mod tests {
     #[test]
     fn close_linear_picker_restores_normal_mode() {
         let mut app = test_app(vec![]);
-        app.project_mut().linear_available = true;
+        app.tools.linear = true;
         app.project_mut().live.linear_issues =
             vec![test_linear_issue("uuid-1", "TEST-1", "First issue")];
 
