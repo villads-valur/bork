@@ -149,6 +149,7 @@ App
 ├── sidebar: Option<SidebarState>   # None if single project
 │   └── swimlanes: Vec<ProjectId>     # Source of truth for visible swimlanes
 ├── overlay: Overlay                # What is open over the board, and so where keys go (overlay.rs)
+├── tools: Tools                    # Is Linear / tuicr installed and set up (app-wide, set once by a startup check)
 └── (global UI state: search_query, message, etc.)
 
 Project

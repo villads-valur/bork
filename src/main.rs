@@ -3219,9 +3219,7 @@ fn run_tui() -> anyhow::Result<()> {
 
         // --- tuicr: check availability ---
         if let Ok(true) = tuicr_check_rx.try_recv() {
-            for p in &mut app.projects {
-                p.tuicr_available = true;
-            }
+            app.tools.tuicr = true;
             shared.tuicr_rx = Some(spawn_tuicr_draft_worker(
                 shared.poll_suspended.clone(),
                 shared.shutdown.clone(),
@@ -3241,9 +3239,7 @@ fn run_tui() -> anyhow::Result<()> {
         // --- Linear: check availability then consume poll results (shared) ---
         if let Ok(true) = linear_check_rx.try_recv() {
             needs_redraw = true;
-            for p in &mut app.projects {
-                p.linear_available = true;
-            }
+            app.tools.linear = true;
             if let Some(wake_rx) = shared.linear_wake_rx.take() {
                 shared.linear_rx =
                     Some(spawn_linear_worker(shared.poll_suspended.clone(), wake_rx));
