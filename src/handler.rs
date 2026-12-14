@@ -11,6 +11,7 @@ use crate::external::linear::LinearProject;
 use crate::external::{agent, browser, github, mux, tuicr};
 use crate::global_config::ReloadResult;
 use crate::input::Action;
+use crate::text::count_of;
 use crate::types::{
     AgentKind, Column, DeletedIssue, Issue, IssueDraft, IssueKind, LinkedGithubPr, LinkedLinear,
     PrImportSource,
@@ -101,7 +102,7 @@ pub fn handle_action(
 ) -> PostAction {
     match app.input_mode {
         InputMode::Confirm => {
-            handle_confirm(app, action, ctx, ch.action_tx);
+            handle_confirm(app, action, ch.action_tx);
             PostAction::None
         }
         InputMode::Dialog => handle_dialog(app, action, ctx),
@@ -133,7 +134,7 @@ pub fn handle_action(
             PostAction::None
         }
         InputMode::PruneDialog => {
-            handle_prune_dialog(app, action, ctx, ch.action_tx);
+            handle_prune_dialog(app, action, ch.action_tx);
             PostAction::None
         }
     }
@@ -300,15 +301,6 @@ fn skipped_note(skipped: usize, missing: &str) -> String {
         return String::new();
     }
     format!(" ({} had no {missing})", count_of(skipped, "marked issue"))
-}
-
-/// "1 session", "3 sessions".
-fn count_of(count: usize, noun: &str) -> String {
-    if count == 1 {
-        format!("1 {noun}")
-    } else {
-        format!("{count} {noun}s")
-    }
 }
 
 /// Open `pr_numbers` in the browser off the main thread. `note` is appended
@@ -587,14 +579,6 @@ fn handle_normal(
             app.context_project_mut(ctx).move_selection_down(&q);
             PostAction::None
         }
-        Action::FocusLeft => {
-            app.context_project_mut(ctx).focus_left(&q);
-            PostAction::None
-        }
-        Action::FocusRight => {
-            app.context_project_mut(ctx).focus_right(&q);
-            PostAction::None
-        }
         Action::JumpColumnLeft => {
             app.context_project_mut(ctx).jump_column_left(&q);
             PostAction::None
@@ -792,7 +776,7 @@ fn handle_normal(
             PostAction::None
         }
         Action::ToggleAttentionFilter => {
-            app.toggle_attention_filter(ctx);
+            app.toggle_attention_filter();
             PostAction::None
         }
         Action::OpenLinkPicker => {
@@ -808,7 +792,6 @@ fn handle_normal(
         Action::ToggleSidebar => {
             if let Some(ref mut sidebar) = app.sidebar {
                 sidebar.visible = true;
-                sidebar.focused = true;
                 sidebar.selected = app
                     .projects
                     .iter()
@@ -1184,7 +1167,7 @@ fn handle_search(app: &mut App, action: Action, ctx: &ActionContext) {
         Action::SearchChar(c) => app.search_push_char(c, ctx),
         Action::SearchBackspace => app.search_delete_char(ctx),
         Action::SearchConfirm => app.confirm_search(),
-        Action::SearchCancel => app.cancel_search(ctx),
+        Action::SearchCancel => app.cancel_search(),
         _ => {}
     }
 }
@@ -1241,7 +1224,7 @@ fn handle_dialog(app: &mut App, action: Action, ctx: &ActionContext) -> PostActi
         match action {
             Action::DialogChar(' ') => {
                 app.picker_tab = ImportSource::Linear;
-                app.open_linear_picker_with_context(LinearPickerContext::Attach, ctx);
+                app.open_import_picker_with_context(LinearPickerContext::Attach, ctx);
                 return PostAction::None;
             }
             Action::DialogBackspace | Action::DialogDelete => {
@@ -1667,15 +1650,11 @@ fn handle_linear_picker(
         }
         Action::AttachStack => attach_selected_stack(app, ctx),
         Action::LinearPickerSelect => match (app.linear_picker_context, app.picker_tab) {
-            (LinearPickerContext::Attach, ImportSource::Linear) => {
-                attach_linear_to_dialog(app, ctx)
-            }
+            (LinearPickerContext::Attach, ImportSource::Linear) => attach_linear_to_dialog(app),
             (LinearPickerContext::Attach, ImportSource::LinearProject) => {
                 attach_linear_project_to_dialog(app)
             }
-            (LinearPickerContext::Attach, ImportSource::GitHub) => {
-                attach_github_to_dialog(app, ctx)
-            }
+            (LinearPickerContext::Attach, ImportSource::GitHub) => attach_github_to_dialog(app),
             (_, ImportSource::Linear) => import_linear_issue(app, ctx),
             (_, ImportSource::LinearProject) => import_linear_project(app, ctx),
             (_, ImportSource::GitHub) => import_github_pr(app, ctx),
@@ -1744,7 +1723,7 @@ fn toggle_selected_link(app: &mut App, ctx: &ActionContext) {
     project.mark_dirty();
 }
 
-fn attach_linear_to_dialog(app: &mut App, _ctx: &ActionContext) {
+fn attach_linear_to_dialog(app: &mut App) {
     let filtered = app.filtered_linear_issues();
     let selected_idx = app.linear_picker.as_ref().map(|p| p.selected).unwrap_or(0);
 
@@ -2134,7 +2113,7 @@ fn attach_selected_stack(app: &mut App, ctx: &ActionContext) {
     app.set_message(format!("Imported stack #{number}"));
 }
 
-fn attach_github_to_dialog(app: &mut App, _ctx: &ActionContext) {
+fn attach_github_to_dialog(app: &mut App) {
     let filtered = app.filtered_github_prs();
     let selected_idx = app.linear_picker.as_ref().map(|p| p.selected).unwrap_or(0);
 
@@ -2158,12 +2137,7 @@ fn attach_github_to_dialog(app: &mut App, _ctx: &ActionContext) {
     app.focus_github_picker_pr(number);
 }
 
-fn handle_prune_dialog(
-    app: &mut App,
-    action: Action,
-    _ctx: &ActionContext,
-    action_tx: &mpsc::Sender<ActionResult>,
-) {
+fn handle_prune_dialog(app: &mut App, action: Action, action_tx: &mpsc::Sender<ActionResult>) {
     match action {
         Action::PruneCancel => app.close_prune_dialog(),
         Action::PruneConfirm => submit_prune_dialog(app, action_tx),
@@ -2360,7 +2334,6 @@ fn handle_sidebar(app: &mut App, action: Action) -> PostAction {
     match action {
         Action::ToggleSidebar => {
             if let Some(ref mut sidebar) = app.sidebar {
-                sidebar.focused = false;
                 sidebar.visible = false;
                 app.input_mode = InputMode::Normal;
             }
@@ -2370,7 +2343,6 @@ fn handle_sidebar(app: &mut App, action: Action) -> PostAction {
             if let Some(ref mut sidebar) = app.sidebar {
                 let proj_id = app.projects[sidebar.selected].id();
                 sidebar.swimlanes = vec![proj_id.clone()];
-                sidebar.focused = false;
                 sidebar.visible = false;
                 app.input_mode = InputMode::Normal;
                 app.focused_swimlane = 0;
@@ -2531,12 +2503,7 @@ fn unregister_sidebar_project(app: &mut App, project_id: ProjectId) {
     }
 }
 
-fn handle_confirm(
-    app: &mut App,
-    action: Action,
-    _ctx: &ActionContext,
-    action_tx: &mpsc::Sender<ActionResult>,
-) {
+fn handle_confirm(app: &mut App, action: Action, action_tx: &mpsc::Sender<ActionResult>) {
     let action = match action {
         Action::ConfirmDefault => {
             let confirms = app
@@ -3065,53 +3032,21 @@ mod tests {
 
     use super::*;
     use crate::app::App;
-    use crate::config::DEFAULT_DONE_SESSION_TTL;
     use crate::input::Action;
+    use crate::test_support::{test_config, test_config_named, test_issue, test_issue_titled};
     use crate::types::Column;
-
-    fn test_config() -> AppConfig {
-        AppConfig {
-            project_name: "bork".to_string(),
-            project_root: PathBuf::from("/tmp/test-bork"),
-            agent_kind: crate::types::AgentKind::OpenCode,
-            agent_mode: None,
-            default_prompt: Some("Check AGENTS.md for context.".to_string()),
-            review_prompt: None,
-            stack_review_prompt: None,
-            orchestrator_prompt: None,
-            setup_script: None,
-            teardown_script: None,
-            done_session_ttl: DEFAULT_DONE_SESSION_TTL,
-            debug: false,
-            auto_import_reviews: true,
-            auto_import_authored_prs: true,
-            agents_allowlist: None,
-            prune_threshold: crate::config::DEFAULT_PRUNE_THRESHOLD,
-            auto_prune_check_interval: crate::config::DEFAULT_AUTO_PRUNE_CHECK_INTERVAL,
-            keep_deleted_days: crate::config::DEFAULT_KEEP_DELETED_DAYS,
-            cloud_agents: false,
-            agent_launch: std::collections::HashMap::new(),
-        }
-    }
 
     fn test_app() -> App {
         let state = crate::config::AppState::default();
-        let mut app = App::new(test_config(), state);
+        // A project default prompt is set so the dialog tests catch it
+        // leaking into an issue's own prompt.
+        let config = AppConfig {
+            default_prompt: Some("Check AGENTS.md for context.".to_string()),
+            ..test_config()
+        };
+        let mut app = App::new(config, state);
         app.project_mut().available_agents = AgentKind::ALL.to_vec();
         app
-    }
-
-    fn test_issue(id: &str, column: Column) -> crate::types::Issue {
-        crate::types::Issue::new(
-            id,
-            format!("Test issue {}", id),
-            column,
-            crate::types::AgentKind::OpenCode,
-        )
-    }
-
-    fn test_issue_titled(id: &str, title: &str, column: Column) -> crate::types::Issue {
-        crate::types::Issue::new(id, title, column, crate::types::AgentKind::OpenCode)
     }
 
     fn stack_test_app(count: u32) -> App {
@@ -4291,7 +4226,7 @@ mod tests {
             vec![test_linear_issue("uuid-1", "TEST-1", "First issue")];
 
         let ctx = app.action_context();
-        app.open_linear_picker(&ctx);
+        app.open_import_picker(&ctx);
         assert_eq!(app.input_mode, crate::app::InputMode::LinearPicker);
 
         handle_action(&mut app, Action::LinearPickerSelect, &ctx, &test_channels());
@@ -4316,12 +4251,12 @@ mod tests {
         let ctx = app.action_context();
 
         // Import once
-        app.open_linear_picker(&ctx);
+        app.open_import_picker(&ctx);
         handle_action(&mut app, Action::LinearPickerSelect, &ctx, &test_channels());
         assert_eq!(app.project().issues.len(), 1);
 
         // Try to import again (should show issue but reject the import)
-        app.open_linear_picker(&ctx);
+        app.open_import_picker(&ctx);
 
         // The picker should still show the issue (visible but marked as imported)
         let filtered = app.filtered_linear_issues();
@@ -4342,7 +4277,7 @@ mod tests {
         ];
 
         let ctx = app.action_context();
-        app.open_linear_picker(&ctx);
+        app.open_import_picker(&ctx);
 
         // Type search
         handle_action(
@@ -4380,7 +4315,7 @@ mod tests {
         ];
 
         let ctx = app.action_context();
-        app.open_linear_picker(&ctx);
+        app.open_import_picker(&ctx);
         assert_eq!(app.linear_picker.as_ref().unwrap().selected, 0);
 
         handle_action(&mut app, Action::LinearPickerDown, &ctx, &test_channels());
@@ -4404,7 +4339,7 @@ mod tests {
         app.project_mut().live.linear_issues = vec![test_linear_issue("uuid-1", "TEST-1", "First")];
 
         let ctx = app.action_context();
-        app.open_linear_picker(&ctx);
+        app.open_import_picker(&ctx);
         handle_action(&mut app, Action::LinearPickerClose, &ctx, &test_channels());
 
         assert_eq!(app.input_mode, crate::app::InputMode::Normal);
@@ -4901,29 +4836,6 @@ mod tests {
         app.project_mut().selected_row[0] = 1;
         act(&mut app, Action::MoveUp);
         assert_eq!(app.project().selected_row[0], 0);
-    }
-
-    #[test]
-    fn focus_right_moves_down_then_next_column() {
-        let mut app = app_with_issues();
-        assert_eq!(app.project().selected_column, 0);
-        assert_eq!(app.project().selected_row[0], 0);
-        // 2 issues in Todo: first FocusRight moves to row 1
-        act(&mut app, Action::FocusRight);
-        assert_eq!(app.project().selected_column, 0);
-        assert_eq!(app.project().selected_row[0], 1);
-        // At bottom of Todo: next FocusRight jumps to InProgress
-        act(&mut app, Action::FocusRight);
-        assert_eq!(app.project().selected_column, 1);
-    }
-
-    #[test]
-    fn focus_left_moves_up_then_prev_column() {
-        let mut app = app_with_issues();
-        app.project_mut().selected_column = 1;
-        // InProgress has 1 issue at row 0, so FocusLeft jumps to Todo
-        act(&mut app, Action::FocusLeft);
-        assert_eq!(app.project().selected_column, 0);
     }
 
     #[test]
@@ -6131,31 +6043,6 @@ mod tests {
 
     // --- Multi-project / sidebar tests ---
 
-    fn test_config_named(name: &str) -> AppConfig {
-        AppConfig {
-            project_name: name.to_string(),
-            project_root: PathBuf::from(format!("/tmp/test-{}", name)),
-            agent_kind: crate::types::AgentKind::OpenCode,
-            agent_mode: None,
-            default_prompt: None,
-            review_prompt: None,
-            stack_review_prompt: None,
-            orchestrator_prompt: None,
-            setup_script: None,
-            teardown_script: None,
-            done_session_ttl: DEFAULT_DONE_SESSION_TTL,
-            debug: false,
-            auto_import_reviews: true,
-            auto_import_authored_prs: true,
-            agents_allowlist: None,
-            prune_threshold: crate::config::DEFAULT_PRUNE_THRESHOLD,
-            auto_prune_check_interval: crate::config::DEFAULT_AUTO_PRUNE_CHECK_INTERVAL,
-            keep_deleted_days: crate::config::DEFAULT_KEEP_DELETED_DAYS,
-            cloud_agents: false,
-            agent_launch: std::collections::HashMap::new(),
-        }
-    }
-
     fn test_multi_app() -> App {
         let mut app = App::new(
             test_config_named("alpha"),
@@ -6215,7 +6102,6 @@ mod tests {
 
             assert_eq!(app.input_mode, InputMode::Sidebar);
             assert!(app.sidebar.as_ref().unwrap().visible);
-            assert!(app.sidebar.as_ref().unwrap().focused);
 
             // Background thread should send a ReloadResult
             let result = reload_rx.recv_timeout(std::time::Duration::from_secs(5));
@@ -6226,8 +6112,7 @@ mod tests {
     #[test]
     fn sidebar_navigation_wraps_around() {
         let mut app = test_multi_app();
-        app.sidebar.as_mut().unwrap().focused = true;
-        app.input_mode = InputMode::Sidebar;
+        open_sidebar(&mut app, 0);
 
         handle_sidebar(&mut app, Action::SidebarUp);
         assert_eq!(app.sidebar.as_ref().unwrap().selected, 2);
@@ -6283,7 +6168,6 @@ mod tests {
     fn open_sidebar(app: &mut App, selected: usize) {
         let sidebar = app.sidebar.as_mut().unwrap();
         sidebar.visible = true;
-        sidebar.focused = true;
         sidebar.selected = selected;
         app.input_mode = InputMode::Sidebar;
     }
@@ -6439,11 +6323,10 @@ mod tests {
             open_sidebar(&mut app, 1);
             let beta_id = app.projects[1].id();
             let (tx, _rx) = mpsc::channel();
-            let ctx = app.action_context();
 
             handle_sidebar(&mut app, Action::SidebarRemove);
             assert_eq!(app.input_mode, InputMode::Confirm);
-            handle_confirm(&mut app, Action::ConfirmYes, &ctx, &tx);
+            handle_confirm(&mut app, Action::ConfirmYes, &tx);
 
             assert_eq!(app.input_mode, InputMode::Sidebar);
             assert!(app.find_project(&beta_id).is_none());
@@ -6464,10 +6347,9 @@ mod tests {
             app.focused_swimlane = 2;
             open_sidebar(&mut app, 1);
             let (tx, _rx) = mpsc::channel();
-            let ctx = app.action_context();
 
             handle_sidebar(&mut app, Action::SidebarRemove);
-            handle_confirm(&mut app, Action::ConfirmYes, &ctx, &tx);
+            handle_confirm(&mut app, Action::ConfirmYes, &tx);
 
             assert_eq!(
                 app.sidebar.as_ref().unwrap().swimlanes,
@@ -6484,10 +6366,9 @@ mod tests {
         let mut app = test_multi_app();
         open_sidebar(&mut app, 1);
         let (tx, _rx) = mpsc::channel();
-        let ctx = app.action_context();
 
         handle_sidebar(&mut app, Action::SidebarRemove);
-        handle_confirm(&mut app, Action::ConfirmNo, &ctx, &tx);
+        handle_confirm(&mut app, Action::ConfirmNo, &tx);
 
         assert_eq!(app.input_mode, InputMode::Sidebar);
         assert_eq!(app.projects.len(), 3);
@@ -6651,9 +6532,7 @@ mod tests {
         assert_eq!(app.visible_swimlane_count(), 3);
 
         // Select beta in sidebar and press Enter
-        app.sidebar.as_mut().unwrap().selected = 1;
-        app.sidebar.as_mut().unwrap().focused = true;
-        app.input_mode = InputMode::Sidebar;
+        open_sidebar(&mut app, 1);
 
         let post = handle_sidebar(&mut app, Action::SidebarSelect);
         match post {

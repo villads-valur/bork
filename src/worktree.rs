@@ -667,26 +667,8 @@ mod tests {
 
     fn test_config(project: &Path) -> config::AppConfig {
         config::AppConfig {
-            project_name: "bork".into(),
             project_root: project.to_path_buf(),
-            agent_kind: crate::types::AgentKind::OpenCode,
-            agent_mode: None,
-            default_prompt: None,
-            review_prompt: None,
-            stack_review_prompt: None,
-            orchestrator_prompt: None,
-            setup_script: None,
-            teardown_script: None,
-            done_session_ttl: 300,
-            debug: false,
-            auto_import_reviews: true,
-            auto_import_authored_prs: true,
-            agents_allowlist: None,
-            prune_threshold: crate::config::DEFAULT_PRUNE_THRESHOLD,
-            auto_prune_check_interval: crate::config::DEFAULT_AUTO_PRUNE_CHECK_INTERVAL,
-            keep_deleted_days: crate::config::DEFAULT_KEEP_DELETED_DAYS,
-            cloud_agents: false,
-            agent_launch: std::collections::HashMap::new(),
+            ..crate::test_support::test_config()
         }
     }
 

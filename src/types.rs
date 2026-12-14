@@ -891,7 +891,6 @@ impl Issue {
         !self.linear_links.is_empty()
     }
 
-    #[allow(dead_code)] // Symmetric with has_linear(); natural API for issue state checks
     pub fn has_pr(&self) -> bool {
         !self.github_pr_links.is_empty() || self.github_stack.is_some()
     }
@@ -932,11 +931,6 @@ impl Issue {
 
     pub fn has_pr_number(&self, number: u32) -> bool {
         self.github_pr_links.iter().any(|l| l.number == number)
-    }
-
-    #[allow(dead_code)] // Used for deduplication when importing Linear issues
-    pub fn has_linear_id(&self, id: &str) -> bool {
-        self.linear_links.iter().any(|l| l.id == id)
     }
 
     pub fn has_links(&self) -> bool {
@@ -1075,15 +1069,7 @@ pub struct GithubStackPullRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn test_issue(id: &str, column: Column) -> Issue {
-        Issue::new(
-            id,
-            format!("Test issue {}", id),
-            column,
-            AgentKind::OpenCode,
-        )
-    }
+    use crate::test_support::test_issue;
 
     // --- PR types ---
 
