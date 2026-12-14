@@ -140,23 +140,35 @@ fn render_column(
 
     // The hidden-card counts sit on the border, so they never take a row
     // from the cards.
-    if shows_cards && hidden_above > 0 {
-        let above = Line::styled(
-            format!(" \u{2191} {hidden_above} more "),
-            styles::dim_style(),
-        );
-        if title.width() + above.width() < inner.width as usize {
-            block = block.title_top(above.right_aligned());
+    let count_label = |arrow: char, hidden: usize, short: bool| {
+        let text = if short {
+            format!(" {arrow}{hidden} ")
         } else {
-            block = block.title_bottom(above);
-        }
+            format!(" {arrow} {hidden} more ")
+        };
+        Line::styled(text, styles::dim_style())
+    };
+    let border_width = inner.width as usize;
+    let shows_above = shows_cards && hidden_above > 0;
+    let shows_below = shows_cards && hidden_below > 0;
+    let above_fits_top =
+        title.width() + count_label('\u{2191}', hidden_above, false).width() < border_width;
+    let above_on_bottom = shows_above && !above_fits_top;
+    // Both counts on the bottom border use the short form when the long
+    // ones would overlap.
+    let short = above_on_bottom
+        && shows_below
+        && count_label('\u{2191}', hidden_above, false).width()
+            + count_label('\u{2193}', hidden_below, false).width()
+            > border_width;
+    if shows_above && above_fits_top {
+        block = block.title_top(count_label('\u{2191}', hidden_above, false).right_aligned());
     }
-    if shows_cards && hidden_below > 0 {
-        let below = Line::styled(
-            format!(" \u{2193} {hidden_below} more "),
-            styles::dim_style(),
-        );
-        block = block.title_bottom(below.right_aligned());
+    if above_on_bottom {
+        block = block.title_bottom(count_label('\u{2191}', hidden_above, short));
+    }
+    if shows_below {
+        block = block.title_bottom(count_label('\u{2193}', hidden_below, short).right_aligned());
     }
     frame.render_widget(block.title(title), area);
 
@@ -206,6 +218,15 @@ mod tests {
     use crate::types::{AgentKind, Issue};
 
     fn column_rows(issue_count: usize, selected_row: usize, height: u16) -> Vec<String> {
+        column_rows_at(40, issue_count, selected_row, height)
+    }
+
+    fn column_rows_at(
+        width: u16,
+        issue_count: usize,
+        selected_row: usize,
+        height: u16,
+    ) -> Vec<String> {
         let issues = (1..=issue_count)
             .map(|n| Issue::new(format!("bork-{n}"), "Card", Column::Todo, AgentKind::Claude))
             .collect();
@@ -216,7 +237,7 @@ mod tests {
         let mut project = Project::new(AppConfig::default(), state);
         project.selected_row[Column::Todo.index()] = selected_row;
 
-        crate::ui::test_screen(40, height, |frame| {
+        crate::ui::test_screen(width, height, |frame| {
             render_column(
                 frame,
                 &project,
@@ -247,6 +268,15 @@ mod tests {
         assert!(rows[29].contains("\u{2193} 1 more"), "{}", rows[29]);
         // The last card keeps its own bottom border.
         assert!(rows[28].starts_with("\u{2502}\u{2514}"), "{}", rows[28]);
+    }
+
+    #[test]
+    fn both_counts_stay_readable_on_a_narrow_column() {
+        // A quarter of an 80-column board: the long labels would overlap.
+        let rows = column_rows_at(20, 6, 4, 30);
+        assert!(!rows[0].contains('\u{2191}'), "{}", rows[0]);
+        assert!(rows[29].contains(" \u{2191}1 "), "{}", rows[29]);
+        assert!(rows[29].contains(" \u{2193}1 "), "{}", rows[29]);
     }
 
     #[test]
