@@ -82,7 +82,7 @@ pub fn with_issue<T>(
 /// compare with this, or look the issue up with [`find_issue`], instead of
 /// `==`.
 pub fn same_issue_id(a: &str, b: &str) -> bool {
-    a.eq_ignore_ascii_case(b)
+    a.eq_ignore_ascii_case(b) || issue_id_key(a) == issue_id_key(b)
 }
 
 /// The lowercased form of an issue id, for set and map keys (what
@@ -556,6 +556,7 @@ pub fn reset_session(
     let state = config::load_state(project_root);
     let issue = find_issue(&state.issues, issue_id)?;
     let agent = agent.unwrap_or(issue.agent_kind);
+    let checked = issue.sessions.get(&agent).cloned();
 
     // Kill first so a failed cleanup aborts before the state is saved.
     if issue.forgetting_kills_session(agent) {
@@ -563,8 +564,11 @@ pub fn reset_session(
     }
 
     with_issue(project_root, issue_id, |issue| {
-        let removed = issue.sessions.contains_key(&agent);
-        issue.forget_session(agent);
+        // Not a session stored since the check above: its pane wasn't killed.
+        let removed = checked.is_some() && issue.sessions.get(&agent) == checked.as_ref();
+        if removed {
+            issue.forget_session(agent);
+        }
         Ok(SessionReset {
             issue_id: issue.id.clone(),
             agent,
@@ -1353,6 +1357,19 @@ mod tests {
 
         assert_eq!(id, "test-1");
         assert_eq!(config::load_state(root).issues[0].title, "Renamed");
+    }
+
+    #[test]
+    fn move_finds_an_issue_whose_id_has_non_ascii_capitals() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_issues(root, &["Øresund-1"]);
+
+        let report = move_issues(root, &["Øresund-1".to_string()], None, Column::Done).unwrap();
+
+        assert_eq!(report.moved.len(), 1);
+        assert!(report.skipped.is_empty());
+        assert_eq!(config::load_state(root).issues[0].column, Column::Done);
     }
 
     #[test]

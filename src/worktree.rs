@@ -196,6 +196,17 @@ pub fn create_worktree_in(
     crate::ops::with_state(&config.project_root, |state| {
         if let Ok(issue) = crate::ops::find_issue_mut(&mut state.issues, issue_id) {
             issue.attach_worktree(worktree_dir.to_string());
+        } else if state
+            .deleted_issues
+            .iter()
+            .any(|entry| crate::ops::same_issue_id(&entry.issue.id, issue_id))
+        {
+            // A second card with a deleted card's id would block its restore.
+            println!(
+                "Note: Issue '{}' is deleted. The worktree was created but not linked to an issue. \
+                 Restore it with `bork issue restore {}`.",
+                issue_id, issue_id
+            );
         } else if let Some(title) = title {
             let agent_kind = agent_config::default_agent_for(config);
             let issue = Issue {
@@ -545,6 +556,22 @@ mod tests {
         assert_eq!(issue.title, "New feature");
         assert_eq!(issue.worktree, Some("bork-2-new-feature".to_string()));
         assert_eq!(issue.column, Column::Todo);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_worktree_with_title_does_not_reuse_a_deleted_issues_id() {
+        let (tmp, project, cfg) = setup_test_project();
+        crate::ops::delete_issue(&project, "bork-1").unwrap();
+
+        let result = create_worktree_in(&cfg, "bork-1", Some("again"), Some("Again"), None);
+        assert!(result.is_ok(), "run_worktree failed: {:?}", result.err());
+
+        let state = config::load_state(&cfg.project_root);
+        assert!(state.issues.iter().all(|i| i.id != "bork-1"));
+        assert_eq!(state.deleted_issues.len(), 1);
+        crate::ops::restore_issue(&project, "bork-1").unwrap();
 
         let _ = fs::remove_dir_all(&tmp);
     }
