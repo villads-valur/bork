@@ -30,8 +30,20 @@ pub fn install_signal_handlers() {
     }
 }
 
+/// Longer than any clean shutdown: the watchdog's grace plus the 10s a quit
+/// waits for a backup in flight.
+const KERNEL_KILL_AFTER_SECS: libc::c_uint = 30;
+
 extern "C" fn signal_handler(_sig: libc::c_int) {
     SIGNAL_RECEIVED.store(true, Ordering::Relaxed);
+    // Fallback if neither the event loop nor the watchdog gets the process
+    // out: a second signal, or the alarm, terminates it in the kernel.
+    // SAFETY: `signal` and `alarm` are async-signal-safe.
+    unsafe {
+        libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        libc::signal(libc::SIGHUP, libc::SIG_DFL);
+        libc::alarm(KERNEL_KILL_AFTER_SECS);
+    }
 }
 
 /// The event loop checks the signal flag every 50ms tick, so a miss this
