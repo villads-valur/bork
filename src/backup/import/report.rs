@@ -4,6 +4,7 @@
 use std::fmt::Write as _;
 
 use super::{GlobalConfigOutcome, RepoOutcome, Report};
+use crate::text::count_of;
 
 impl Report {
     /// Whether at least one project was restored without an error.
@@ -74,7 +75,7 @@ impl Report {
                     out,
                     "  board:    {} {}",
                     would("restored", "would restore"),
-                    count(p.issues, "issue")
+                    count_of(p.issues, "issue")
                 );
             }
             if !p.dropped_issues.is_empty() {
@@ -121,7 +122,7 @@ impl Report {
                     out,
                     "  files:    {} {}",
                     would("restored", "would restore"),
-                    count(p.files.len(), "container file")
+                    count_of(p.files.len(), "container file")
                 );
             }
             if self.dry_run {
@@ -195,13 +196,5 @@ impl Report {
             }
         }
         out.trim_end().to_string()
-    }
-}
-
-fn count(n: usize, noun: &str) -> String {
-    if n == 1 {
-        format!("1 {noun}")
-    } else {
-        format!("{n} {noun}s")
     }
 }

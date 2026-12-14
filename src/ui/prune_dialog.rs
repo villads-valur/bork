@@ -7,6 +7,7 @@ use ratatui::Frame;
 use crate::app::{App, PruneDialogState};
 use crate::prune::{PruneAction, PruneCandidate};
 use crate::types::Column;
+use crate::ui::status_bar::{render_loading_spinner, SPINNER_WIDTH};
 use crate::ui::styles;
 
 const DIALOG_WIDTH: u16 = 88;
@@ -16,6 +17,7 @@ pub fn render_prune_dialog(frame: &mut Frame, app: &App) {
     let Some(dialog) = app.prune_dialog.as_ref() else {
         return;
     };
+    let loading = dialog.loading && app.is_busy_visible();
 
     // Header (1) + list rows + footer (3 for instructions + optional error)
     let list_height = (dialog.candidates.len() as u16).clamp(1, 16);
@@ -36,11 +38,15 @@ pub fn render_prune_dialog(frame: &mut Frame, app: &App) {
     render_list(frame, dialog, list_area);
 
     let footer_y = inner.y + inner.height.saturating_sub(footer_height);
-    render_footer(
-        frame,
-        dialog,
-        Rect::new(inner.x, footer_y, inner.width, footer_height),
-    );
+    let footer_area = Rect::new(inner.x, footer_y, inner.width, footer_height);
+    let mut footer_content = footer_area;
+    if loading {
+        footer_content.width = footer_content.width.saturating_sub(SPINNER_WIDTH);
+    }
+    render_footer(frame, dialog, footer_content);
+    if loading {
+        render_loading_spinner(frame, app, footer_area);
+    }
 }
 
 fn render_list(frame: &mut Frame, dialog: &PruneDialogState, area: Rect) {
@@ -64,12 +70,22 @@ fn render_list(frame: &mut Frame, dialog: &PruneDialogState, area: Rect) {
         .skip(scroll)
         .take(visible)
     {
-        rows.push(format_row(candidate, i == selected, area.width));
+        rows.push(format_row(
+            candidate,
+            i == selected,
+            area.width,
+            dialog.loading,
+        ));
     }
     frame.render_widget(Paragraph::new(rows), area);
 }
 
-fn format_row(candidate: &PruneCandidate, selected: bool, width: u16) -> Line<'static> {
+fn format_row(
+    candidate: &PruneCandidate,
+    selected: bool,
+    width: u16,
+    loading: bool,
+) -> Line<'static> {
     let (checkbox, checkbox_color) = match candidate.action {
         PruneAction::Remove => ("[x] ", Color::Red),
         PruneAction::Keep => ("[ ] ", styles::TEXT),
@@ -97,18 +113,20 @@ fn format_row(candidate: &PruneCandidate, selected: bool, width: u16) -> Line<'s
             styles::dim_style(),
         ),
         Span::styled(
-            format!("{:<12}", state_label_for(candidate)),
+            format!("{:<12}", state_label_for(candidate, loading)),
             Style::default().fg(state_color_for(candidate)),
         ),
     ])
 }
 
-fn state_label_for(c: &PruneCandidate) -> String {
+fn state_label_for(c: &PruneCandidate, loading: bool) -> String {
     if c.session_alive {
         return "● session".to_string();
     }
     let Some(status) = c.status.as_ref() else {
-        // Git poll hasn't reached this worktree yet.
+        if loading {
+            return String::new();
+        }
         return "? unknown".to_string();
     };
     if !status.is_clean() {

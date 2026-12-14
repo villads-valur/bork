@@ -114,7 +114,8 @@ pub fn linked_component(issues: &[Issue], anchor: &str) -> HashSet<String> {
 
 pub fn list_issues(project_root: &Path, opts: &ListOptions) -> anyhow::Result<String> {
     let state = config::load_state(project_root);
-    let config = config::load_config_from(project_root);
+    // Loaded only for its warnings about a broken config file.
+    config::load_config_from(project_root);
 
     let component = opts
         .linked
@@ -140,7 +141,7 @@ pub fn list_issues(project_root: &Path, opts: &ListOptions) -> anyhow::Result<St
         return Ok("No issues found.".to_string());
     }
 
-    format_issue_table(&issues, &config.project_name)
+    Ok(format_issue_table(&issues))
 }
 
 /// Deleted issues that can still be restored, newest first.
@@ -200,7 +201,7 @@ fn format_table<const N: usize>(headers: &[&str; N], rows: &[[String; N]]) -> St
     out.trim_end().to_string()
 }
 
-fn format_issue_table(issues: &[&Issue], _project_name: &str) -> anyhow::Result<String> {
+fn format_issue_table(issues: &[&Issue]) -> String {
     let headers = ["ID", "TITLE", "COLUMN", "AGENT", "MODE", "WORKTREE"];
 
     let rows: Vec<[String; 6]> = issues
@@ -217,7 +218,7 @@ fn format_issue_table(issues: &[&Issue], _project_name: &str) -> anyhow::Result<
         })
         .collect();
 
-    Ok(format_table(&headers, &rows))
+    format_table(&headers, &rows)
 }
 
 #[derive(Default)]
@@ -1097,6 +1098,7 @@ pub fn archive_issue(
         saved.move_to_column(Column::Done, now_epoch());
     }
     config::save_state(&state, project_root)?;
+    worktree::empty_trash(project_root);
 
     Ok(ArchiveReport {
         issue_id: issue.id,
@@ -1118,6 +1120,7 @@ pub fn dump_state(project_root: &Path) -> anyhow::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::test_issue;
     use crate::types::LinkedLinear;
     use std::fs;
     use tempfile::TempDir;
@@ -2794,10 +2797,6 @@ mod tests {
 
         let moved = move_issue(root, "test-1", Column::CodeReview).unwrap();
         assert_eq!(moved.column, Column::CodeReview);
-    }
-
-    fn test_issue(id: &str, column: Column) -> Issue {
-        Issue::new(id, format!("Test {}", id), column, AgentKind::OpenCode)
     }
 
     fn seed_issues(root: &Path, ids: &[&str]) {
