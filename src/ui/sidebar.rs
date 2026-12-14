@@ -67,9 +67,7 @@ pub fn render_sidebar(frame: &mut Frame, app: &App, area: Rect) {
             let display_name = styles::truncate(name, max_name);
 
             let name_style = if is_focused {
-                Style::default()
-                    .fg(styles::ACCENT)
-                    .add_modifier(Modifier::BOLD)
+                styles::accent_bold()
             } else if is_swimlane {
                 Style::default().fg(Color::White)
             } else {

@@ -1,4 +1,8 @@
+use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Clear};
+use ratatui::Frame;
 
 use crate::attention::Attention;
 use crate::types::{AgentStatus, ChecksStatus, MergeQueueState, PrState, ReviewDecision};
@@ -31,26 +35,20 @@ pub fn column_header_style(selected: bool) -> Style {
     }
 }
 
-pub fn card_border_style(selected: bool, marked: bool) -> Style {
-    if selected {
-        Style::default().fg(ACCENT)
+/// Border of a card or board column. Orchestrator cards rest on magenta so
+/// they stand out on the board. Selection and marks still win, keeping the
+/// cursor visible.
+pub fn card_border_style(selected: bool, marked: bool, orchestrator: bool) -> Style {
+    let color = if selected {
+        ACCENT
     } else if marked {
-        Style::default().fg(Color::Green)
+        Color::Green
+    } else if orchestrator {
+        Color::Magenta
     } else {
-        Style::default().fg(BORDER)
-    }
-}
-
-/// Orchestrator cards get a magenta border so they stand out on the board.
-/// Selection still wins, keeping the cursor visible.
-pub fn orchestrator_card_border_style(selected: bool, marked: bool) -> Style {
-    if selected {
-        Style::default().fg(ACCENT)
-    } else if marked {
-        Style::default().fg(Color::Green)
-    } else {
-        Style::default().fg(Color::Magenta)
-    }
+        BORDER
+    };
+    Style::default().fg(color)
 }
 
 pub fn orchestrator_badge_style() -> Style {
@@ -63,7 +61,7 @@ pub fn cloud_badge_style() -> Style {
 
 pub fn card_title_style(selected: bool) -> Style {
     if selected {
-        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
+        accent_bold()
     } else {
         Style::default().fg(TEXT)
     }
@@ -108,20 +106,48 @@ pub fn session_alive_style() -> Style {
     Style::default().fg(Color::Green)
 }
 
-pub fn session_dead_style() -> Style {
-    Style::default().fg(Color::Gray)
-}
-
+/// Secondary text: descriptions, counts, dividers, anything inactive.
 pub fn dim_style() -> Style {
     Style::default().fg(DIM)
 }
 
-pub fn statusbar_key_style() -> Style {
+/// The one emphasis style: shortcut keys, popup titles, the focused field's
+/// label, the selected option or row pointer.
+pub fn accent_bold() -> Style {
     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
 }
 
-pub fn statusbar_desc_style() -> Style {
-    Style::default().fg(DIM)
+/// Opens a centred overlay: clears what is behind it, draws the accent frame
+/// with `title` and returns the area inside the border. `width` and `height`
+/// are the outer size and are capped to the terminal. Every overlay (dialog,
+/// pickers, help, inspectors) starts with this.
+pub fn popup(frame: &mut Frame, title: &str, width: u16, height: u16) -> Rect {
+    let area = frame
+        .area()
+        .centered(Constraint::Length(width), Constraint::Length(height));
+    frame.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(ACCENT))
+        .title(Span::styled(format!(" {title} "), accent_bold()));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    inner
+}
+
+/// Shortcut hints as `Key:desc` pairs separated by two spaces, the format of
+/// the board footer. Use it for every hint row, and push further spans (a
+/// count, a status) onto the returned line when a row carries more than hints.
+pub fn key_hints(hints: &[(&str, &str)]) -> Line<'static> {
+    let mut line = Line::default();
+    for (index, (key, desc)) in hints.iter().enumerate() {
+        if index > 0 {
+            line.push_span(Span::raw("  "));
+        }
+        line.push_span(Span::styled(key.to_string(), accent_bold()));
+        line.push_span(Span::styled(format!(":{desc}"), dim_style()));
+    }
+    line
 }
 
 pub fn pr_state_style(state: &PrState) -> (&'static str, Color) {
@@ -229,6 +255,57 @@ mod tests {
         let (icon, color) = review_icon(None);
         assert_eq!(icon, "–");
         assert_eq!(color, Color::Gray);
+    }
+
+    fn line_text(line: &Line) -> String {
+        line.spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect()
+    }
+
+    #[test]
+    fn key_hints_join_key_and_description_pairs() {
+        let line = key_hints(&[("Enter", "open"), ("Esc", "close")]);
+        assert_eq!(line_text(&line), "Enter:open  Esc:close");
+        assert_eq!(line.spans[0].style, accent_bold());
+        assert_eq!(line.spans[1].style, dim_style());
+    }
+
+    #[test]
+    fn key_hints_of_nothing_is_an_empty_line() {
+        assert_eq!(key_hints(&[]).width(), 0);
+    }
+
+    fn popup_on(width: u16, height: u16) -> (Rect, ratatui::buffer::Buffer) {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        let mut inner = Rect::default();
+        terminal
+            .draw(|frame| {
+                let filler = ratatui::widgets::Paragraph::new("x".repeat(400))
+                    .wrap(ratatui::widgets::Wrap { trim: false });
+                frame.render_widget(filler, frame.area());
+                inner = popup(frame, "Title", 10, 4);
+            })
+            .unwrap();
+        (inner, terminal.backend().buffer().clone())
+    }
+
+    #[test]
+    fn popup_is_centred_cleared_and_titled() {
+        let (inner, buffer) = popup_on(20, 10);
+        assert_eq!(inner, Rect::new(6, 4, 8, 2));
+        let row = |y: u16| -> String { (0..20).map(|x| buffer[(x, y)].symbol()).collect() };
+        assert_eq!(row(3), "xxxxx┌ Title ─┐xxxxx");
+        assert_eq!(row(4), "xxxxx│        │xxxxx");
+        assert_eq!(buffer[(7, 3)].style().fg, Some(ACCENT));
+    }
+
+    #[test]
+    fn popup_is_capped_to_a_small_terminal() {
+        let (inner, _) = popup_on(6, 3);
+        assert_eq!(inner, Rect::new(1, 1, 4, 1));
     }
 
     // --- truncate ---

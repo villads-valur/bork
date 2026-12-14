@@ -1,7 +1,7 @@
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::{App, PruneDialogState};
@@ -17,33 +17,11 @@ pub fn render_prune_dialog(frame: &mut Frame, app: &App) {
         return;
     };
 
-    let area = frame.area();
-    let width = DIALOG_WIDTH.min(area.width);
     // Header (1) + list rows + footer (3 for instructions + optional error)
     let list_height = (dialog.candidates.len() as u16).clamp(1, 16);
     let footer_height = if dialog.error.is_some() { 4 } else { 3 };
-    let height = (list_height + footer_height + 2)
-        .max(MIN_HEIGHT)
-        .min(area.height);
-
-    let x = area.width.saturating_sub(width) / 2;
-    let y = area.height.saturating_sub(height) / 2;
-    let popup_area = Rect::new(x, y, width, height);
-
-    frame.render_widget(Clear, popup_area);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(styles::ACCENT))
-        .title(Span::styled(
-            " Prune worktrees ",
-            Style::default()
-                .fg(styles::ACCENT)
-                .add_modifier(Modifier::BOLD),
-        ));
-
-    let inner = block.inner(popup_area);
-    frame.render_widget(block, popup_area);
+    let height = (list_height + footer_height + 2).max(MIN_HEIGHT);
+    let inner = styles::popup(frame, "Prune worktrees", DIALOG_WIDTH, height);
 
     if inner.height < 4 || inner.width < 20 {
         return;
@@ -99,9 +77,7 @@ fn format_row(candidate: &PruneCandidate, selected: bool, width: u16) -> Line<'s
 
     let issue_label = candidate.issue_id.as_deref().unwrap_or("(orphan)");
     let row_style = if selected {
-        Style::default()
-            .fg(styles::ACCENT)
-            .add_modifier(Modifier::BOLD)
+        styles::accent_bold()
     } else {
         Style::default()
     };
@@ -170,22 +146,19 @@ fn render_footer(frame: &mut Frame, dialog: &PruneDialogState, area: Rect) {
         format!("  {}", counts),
         styles::dim_style(),
     )));
-    lines.push(Line::from(vec![
-        Span::styled("  Space", styles::statusbar_key_style()),
-        Span::styled(" toggle  ", styles::statusbar_desc_style()),
-        Span::styled("a", styles::statusbar_key_style()),
-        Span::styled(" all  ", styles::statusbar_desc_style()),
-        Span::styled("n", styles::statusbar_key_style()),
-        Span::styled(" none  ", styles::statusbar_desc_style()),
-        Span::styled("j/k", styles::statusbar_key_style()),
-        Span::styled(" move", styles::statusbar_desc_style()),
-    ]));
-    lines.push(Line::from(vec![
-        Span::styled("  Enter", styles::statusbar_key_style()),
-        Span::styled(" prune  ", styles::statusbar_desc_style()),
-        Span::styled("Esc / q", styles::statusbar_key_style()),
-        Span::styled(" cancel", styles::statusbar_desc_style()),
-    ]));
+    for hints in [
+        &[
+            ("Space", "toggle"),
+            ("a", "all"),
+            ("n", "none"),
+            ("j/k", "move"),
+        ][..],
+        &[("Enter", "prune"), ("Esc/q", "cancel")],
+    ] {
+        let mut line = Line::from("  ");
+        line.extend(styles::key_hints(hints));
+        lines.push(line);
+    }
     frame.render_widget(Paragraph::new(lines), area);
 }
 

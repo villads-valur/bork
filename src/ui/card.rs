@@ -32,11 +32,11 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
         return;
     }
 
-    let border_style = if ctx.issue.kind == IssueKind::Orchestrator {
-        styles::orchestrator_card_border_style(ctx.selected, ctx.marked)
-    } else {
-        styles::card_border_style(ctx.selected, ctx.marked)
-    };
+    let border_style = styles::card_border_style(
+        ctx.selected,
+        ctx.marked,
+        ctx.issue.kind == IssueKind::Orchestrator,
+    );
     let title_style = styles::card_title_style(ctx.selected);
 
     let id_text = if ctx.marked {
@@ -72,68 +72,33 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
 
     let max_width = inner.width as usize;
 
-    match card_size {
-        CardSize::Full => render_full(frame, ctx, inner, max_width, title_style),
-        CardSize::Medium => render_medium(frame, ctx, inner, max_width, title_style),
-    }
-}
-
-fn render_full(
-    frame: &mut Frame,
-    ctx: &CardContext,
-    inner: Rect,
-    max_width: usize,
-    title_style: Style,
-) {
     let title_text = styles::truncate(&ctx.issue.title, max_width);
     let title_line = Line::from(highlight_spans(&title_text, ctx.search_query, title_style));
-    let status_line = format_status_line(ctx);
-    let pr_lines = format_pr_rows(ctx, max_width, false);
-    let bottom_line = format_bottom_line(ctx, max_width);
 
-    let mut lines = vec![title_line];
-    if inner.height > 1 {
-        lines.push(status_line);
-    }
+    // Title, status, PR rows, then the bottom line pinned to the last row.
+    // A medium card shows one compact PR row, a full card as many as fit.
+    let compact = card_size == CardSize::Medium;
+    let pr_row_limit = if compact {
+        1
+    } else {
+        inner.height.saturating_sub(3) as usize
+    };
+    let mut lines = vec![title_line, format_status_line(ctx)];
     if inner.height > 2 {
         lines.extend(
-            pr_lines
+            format_pr_rows(ctx, max_width, compact)
                 .into_iter()
-                .take(inner.height.saturating_sub(3) as usize),
+                .take(pr_row_limit),
         );
     }
-
-    let paragraph = Paragraph::new(lines);
-    frame.render_widget(paragraph, inner);
+    frame.render_widget(Paragraph::new(lines), inner);
 
     if inner.height > 3 {
         let bottom_area = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
-        frame.render_widget(Paragraph::new(bottom_line), bottom_area);
-    }
-}
-
-fn render_medium(
-    frame: &mut Frame,
-    ctx: &CardContext,
-    inner: Rect,
-    max_width: usize,
-    title_style: Style,
-) {
-    let title_text = styles::truncate(&ctx.issue.title, max_width);
-    let title_line = Line::from(highlight_spans(&title_text, ctx.search_query, title_style));
-    let status_line = format_status_line(ctx);
-    let pr_lines = format_pr_rows(ctx, max_width, true);
-
-    let mut lines = vec![title_line, status_line];
-    if inner.height > 2 {
-        lines.extend(pr_lines.into_iter().take(1));
-    }
-
-    frame.render_widget(Paragraph::new(lines), inner);
-    if inner.height > 3 {
-        let footer = format_bottom_line(ctx, max_width);
-        let bottom = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
-        frame.render_widget(Paragraph::new(footer), bottom);
+        frame.render_widget(
+            Paragraph::new(format_bottom_line(ctx, max_width)),
+            bottom_area,
+        );
     }
 }
 
@@ -185,7 +150,7 @@ fn format_status_line(ctx: &CardContext) -> Line<'static> {
     let session_style = if ctx.session_alive {
         styles::session_alive_style()
     } else {
-        styles::session_dead_style()
+        styles::dim_style()
     };
 
     let is_review = ctx.issue.primary_pr_import_source() == Some(PrImportSource::ReviewRequested);
