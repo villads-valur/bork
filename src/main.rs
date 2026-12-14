@@ -73,30 +73,6 @@ use types::{parse_agent_kind, AgentKind, AgentMode, AgentStatusInfo, Column, Iss
 use external::git::{GitPollResult, GitPoller, GitStatusPool, PollClass};
 use external::linear::LinearPollResult;
 use external::ports::PortPollResult;
-use types::{GithubStack, PrStatus};
-
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
-struct PrPollResult {
-    started: bool,
-    authored_ready: bool,
-    reviews_ready: bool,
-    stack_errors: HashMap<u32, String>,
-    gh_missing: bool,
-    stacks_unsupported: bool,
-    prs: HashMap<String, PrStatus>,
-    prs_by_number: HashMap<u32, PrStatus>,
-    stacks: Option<Vec<GithubStack>>,
-    #[serde(skip)]
-    refreshed_stacks: Vec<u32>,
-    user_prs: Vec<PrStatus>,
-    review_requested_prs: Vec<PrStatus>,
-    review_stacks: Option<HashMap<u32, Option<u32>>>,
-    changes_requested_prs: Vec<u32>,
-    github_user: Option<String>,
-    loading_more: bool,
-    error: Option<String>,
-}
 
 /// Kitty keyboard protocol flags we negotiate so Ghostty/kitty/foot/WezTerm/recent
 /// Alacritty report Shift+Enter (and other modified keys) as distinct events instead
@@ -485,7 +461,7 @@ fn spawn_pr_poll_worker(
     suspended: Arc<AtomicBool>,
     wake_rx: mpsc::Receiver<github_poll::Wake>,
     interval: Duration,
-) -> mpsc::Receiver<PrPollResult> {
+) -> mpsc::Receiver<github_poll::Snapshot> {
     let cache_path = main_worktree
         .parent()
         .unwrap_or(&main_worktree)
@@ -539,7 +515,7 @@ fn spawn_pr_poll_worker(
                         return;
                     }
                     if started {
-                        outbox.send(PrPollResult {
+                        outbox.send(github_poll::Snapshot {
                             started: true,
                             ..Default::default()
                         });
@@ -2144,7 +2120,7 @@ struct ProjectWorkers {
     git_rx: mpsc::Receiver<GitPollResult>,
     git_wake_tx: mpsc::Sender<()>,
     git_classes: Arc<Mutex<HashMap<String, PollClass>>>,
-    pr_rx: mpsc::Receiver<PrPollResult>,
+    pr_rx: mpsc::Receiver<github_poll::Snapshot>,
     pr_wake_tx: mpsc::Sender<github_poll::Wake>,
     linked_prs: Arc<Mutex<github_poll::Targets>>,
 }
@@ -2190,7 +2166,7 @@ fn spawn_shared_workers() -> SharedWorkers {
 /// workers. Worktree branches come from one cheap `git worktree list`, so
 /// cards whose PR is only found by branch still count.
 struct BackgroundPrWorker {
-    pr_rx: mpsc::Receiver<PrPollResult>,
+    pr_rx: mpsc::Receiver<github_poll::Snapshot>,
     pr_wake_tx: mpsc::Sender<github_poll::Wake>,
     targets: Arc<Mutex<github_poll::Targets>>,
     branch_rx: mpsc::Receiver<HashMap<String, String>>,
@@ -2228,6 +2204,19 @@ fn spawn_background_pr_worker(
     }
 }
 
+/// Tells a PR poller what to fetch, waking it only when that changed.
+fn request_pr_targets(
+    targets: &Mutex<github_poll::Targets>,
+    wake_tx: &mpsc::Sender<github_poll::Wake>,
+    requested: github_poll::Targets,
+) {
+    let mut targets = targets.lock().unwrap_or_else(|error| error.into_inner());
+    if *targets != requested {
+        *targets = requested;
+        let _ = wake_tx.send(github_poll::Wake::TargetsChanged);
+    }
+}
+
 /// Only stores the PR data: imports and title rewrites wait until the project
 /// is shown and gets its full workers.
 fn drain_background_pr_worker(project: &mut app::Project, worker: &BackgroundPrWorker) -> bool {
@@ -2239,19 +2228,14 @@ fn drain_background_pr_worker(project: &mut app::Project, worker: &BackgroundPrW
         }
     }
 
-    let requested = github_poll::Targets::for_project(project);
-    let mut targets = worker
-        .targets
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if *targets != requested {
-        *targets = requested;
-        let _ = worker.pr_wake_tx.send(github_poll::Wake::TargetsChanged);
-    }
-    drop(targets);
+    request_pr_targets(
+        &worker.targets,
+        &worker.pr_wake_tx,
+        github_poll::Targets::for_project(project),
+    );
 
-    while let Ok(pr_result) = worker.pr_rx.try_recv() {
-        needs_redraw |= apply_pr_result(project, pr_result) != PrApplied::Unchanged;
+    while let Ok(snapshot) = worker.pr_rx.try_recv() {
+        needs_redraw |= snapshot.apply_to(project) != github_poll::Applied::Unchanged;
     }
     needs_redraw
 }
@@ -2366,79 +2350,6 @@ fn shown_boards(app: &App) -> HashSet<ProjectId> {
     shown
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PrApplied {
-    Unchanged,
-    /// Only loading state or the GitHub user changed.
-    Redraw,
-    /// PR data changed, so imports and title rewrites should run.
-    DataChanged,
-}
-
-/// Store one PR poll result in the project's live state. Shared by the full
-/// project workers and the PR-only background poller.
-fn apply_pr_result(project: &mut app::Project, pr_result: PrPollResult) -> PrApplied {
-    project.github_available = !pr_result.gh_missing;
-    let live = &mut project.live;
-    if pr_result.started {
-        live.gh_missing = false;
-        live.pr_refreshing = true;
-        return PrApplied::Redraw;
-    }
-    let changed = !pr_result.refreshed_stacks.is_empty()
-        || live.gh_missing != pr_result.gh_missing
-        || live.stacks_unsupported != pr_result.stacks_unsupported
-        || live.pr_refreshing
-        || live.authored_prs_ready != Some(pr_result.authored_ready)
-        || live.review_prs_ready != Some(pr_result.reviews_ready)
-        || live.stack_errors != pr_result.stack_errors
-        || !live.pr_poll_done
-        || live.pr_loading_more != pr_result.loading_more
-        || live.github_error != pr_result.error
-        || live.stacks_available != pr_result.stacks.is_some()
-        || live.pr_statuses != pr_result.prs
-        || live.pr_statuses_by_number != pr_result.prs_by_number
-        || pr_result
-            .stacks
-            .as_ref()
-            .is_some_and(|stacks| live.github_stacks != *stacks)
-        || live.user_prs != pr_result.user_prs
-        || live.review_requested_prs != pr_result.review_requested_prs
-        || live.review_stacks != pr_result.review_stacks
-        || live.changes_requested_prs != pr_result.changes_requested_prs;
-    let mut user_changed = false;
-    if pr_result.github_user.is_some() && live.github_user != pr_result.github_user {
-        live.github_user = pr_result.github_user;
-        user_changed = true;
-    }
-    if !changed {
-        if user_changed {
-            return PrApplied::Redraw;
-        }
-        return PrApplied::Unchanged;
-    }
-    live.pr_refreshing = false;
-    live.authored_prs_ready = Some(pr_result.authored_ready);
-    live.review_prs_ready = Some(pr_result.reviews_ready);
-    live.stack_errors = pr_result.stack_errors;
-    live.gh_missing = pr_result.gh_missing;
-    live.stacks_unsupported = pr_result.stacks_unsupported;
-    live.github_error = pr_result.error;
-    live.pr_loading_more = pr_result.loading_more;
-    live.pr_statuses = pr_result.prs;
-    live.pr_statuses_by_number = pr_result.prs_by_number;
-    live.stacks_available = pr_result.stacks.is_some();
-    if let Some(stacks) = pr_result.stacks {
-        live.github_stacks = stacks;
-    }
-    live.user_prs = pr_result.user_prs;
-    live.review_requested_prs = pr_result.review_requested_prs;
-    live.review_stacks = pr_result.review_stacks;
-    live.changes_requested_prs = pr_result.changes_requested_prs;
-    live.pr_poll_done = true;
-    PrApplied::DataChanged
-}
-
 /// Outcome of draining one project's worker channels for a single tick.
 struct DrainOutcome {
     needs_redraw: bool,
@@ -2467,15 +2378,7 @@ fn drain_project_workers(
     let mut message = None;
     let mut requested = github_poll::Targets::for_project(project);
     requested.picker = picker;
-    let mut linked_prs = workers
-        .linked_prs
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    if *linked_prs != requested {
-        *linked_prs = requested;
-        let _ = workers.pr_wake_tx.send(github_poll::Wake::TargetsChanged);
-    }
-    drop(linked_prs);
+    request_pr_targets(&workers.linked_prs, &workers.pr_wake_tx, requested);
 
     // --- Auto-kill Done sessions past TTL ---
     // Runs for every worker-owning project (focused + swimlanes). Attempts are
@@ -2518,11 +2421,11 @@ fn drain_project_workers(
     // --- PR status ---
     let mut pr_data_changed = false;
     let mut refreshed_stacks = HashSet::new();
-    while let Ok(pr_result) = workers.pr_rx.try_recv() {
-        refreshed_stacks.extend(&pr_result.refreshed_stacks);
-        let applied = apply_pr_result(project, pr_result);
-        needs_redraw |= applied != PrApplied::Unchanged;
-        if applied != PrApplied::DataChanged {
+    while let Ok(snapshot) = workers.pr_rx.try_recv() {
+        refreshed_stacks.extend(&snapshot.refreshed_stacks);
+        let applied = snapshot.apply_to(project);
+        needs_redraw |= applied != github_poll::Applied::Unchanged;
+        if applied != github_poll::Applied::DataChanged {
             continue;
         }
         pr_data_changed = true;
@@ -3896,7 +3799,7 @@ mod tests {
         };
         let branches = HashMap::from([("bork-2-task".to_string(), "bork-2/task".to_string())]);
         branch_tx.send(branches.clone()).unwrap();
-        pr_tx.send(PrPollResult::default()).unwrap();
+        pr_tx.send(github_poll::Snapshot::default()).unwrap();
 
         assert!(drain_background_pr_worker(&mut project, &worker));
         assert_eq!(project.live.background_branches, Some(branches));
