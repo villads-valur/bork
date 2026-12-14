@@ -22,6 +22,7 @@ use crate::config::{AppConfig, AppState, DEFAULT_REVIEW_PROMPT};
 use crate::external::git::PollClass;
 use crate::external::linear::{LinearIssue, LinearProject};
 use crate::prune::{PruneAction, PruneCandidate};
+use crate::text::count_of;
 use crate::types::{
     cloud_card_status, AgentKind, AgentStatus, AgentStatusInfo, ChecksStatus, CloudAgent,
     CloudRunInfo, Column, DeletedIssue, GithubStack, Issue, IssueKind, LinkedGithubPr,
@@ -1838,19 +1839,8 @@ fn match_worktree<'a>(
     best
 }
 
-/// A count with its noun for status messages: "1 session", "3 sessions".
-/// Use it instead of spelling the plural inline. Only adds an "s", so it
-/// doesn't fit nouns with another plural.
-pub fn count_of(count: usize, noun: &str) -> String {
-    if count == 1 {
-        format!("1 {noun}")
-    } else {
-        format!("{count} {noun}s")
-    }
-}
-
 pub struct SidebarState {
-    /// Open and holding keyboard focus: the sidebar is never shown unfocused.
+    /// Open. Opening it also moves keyboard input to it (`InputMode::Sidebar`).
     pub visible: bool,
     pub selected: usize,
     pub swimlanes: Vec<ProjectId>,
@@ -7821,7 +7811,7 @@ mod tests {
         app.project_mut().live.linear_issues = vec![];
 
         let ctx = app.action_context();
-        app.open_import_picker_with_context(LinearPickerContext::Import, &ctx);
+        app.open_import_picker(&ctx);
         assert_eq!(app.input_mode, InputMode::Normal);
         assert!(app.linear_picker.is_none());
     }
@@ -7834,7 +7824,7 @@ mod tests {
             vec![test_linear_issue("uuid-1", "TEST-1", "First issue")];
 
         let ctx = app.action_context();
-        app.open_import_picker_with_context(LinearPickerContext::Import, &ctx);
+        app.open_import_picker(&ctx);
         assert_eq!(app.input_mode, InputMode::LinearPicker);
         assert!(app.linear_picker.is_some());
     }
@@ -7847,7 +7837,7 @@ mod tests {
             vec![test_linear_issue("uuid-1", "TEST-1", "First issue")];
 
         let ctx = app.action_context();
-        app.open_import_picker_with_context(LinearPickerContext::Import, &ctx);
+        app.open_import_picker(&ctx);
         app.close_linear_picker();
         assert_eq!(app.input_mode, InputMode::Normal);
         assert!(app.linear_picker.is_none());
@@ -7869,7 +7859,7 @@ mod tests {
             test_linear_issue("uuid-2", "TEST-2", "Not imported"),
         ];
         let ctx = app.action_context();
-        app.open_import_picker_with_context(LinearPickerContext::Import, &ctx);
+        app.open_import_picker(&ctx);
 
         let filtered = app.filtered_linear_issues();
         assert_eq!(filtered.len(), 2);
@@ -7884,7 +7874,7 @@ mod tests {
             test_linear_issue("uuid-3", "TEST-3", "Add logout button"),
         ];
         let ctx = app.action_context();
-        app.open_import_picker_with_context(LinearPickerContext::Import, &ctx);
+        app.open_import_picker(&ctx);
 
         if let Some(ref mut picker) = app.linear_picker {
             picker.search = "add".to_string();
@@ -7904,7 +7894,7 @@ mod tests {
             test_linear_issue("uuid-2", "DOC-99", "Second"),
         ];
         let ctx = app.action_context();
-        app.open_import_picker_with_context(LinearPickerContext::Import, &ctx);
+        app.open_import_picker(&ctx);
 
         if let Some(ref mut picker) = app.linear_picker {
             picker.search = "doc".to_string();

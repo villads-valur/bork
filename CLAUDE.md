@@ -65,6 +65,7 @@ src/
 ├── config.rs         # Config/state persistence (atomic writes)
 ├── global_config.rs  # Global project registry (~/.config/bork/projects.json)
 ├── types.rs          # Domain types (Issue, Column, AgentKind, IssueKind, PrStatus, etc.)
+├── text.rs           # Wording helpers for user-facing messages (`count_of`: "1 issue", "3 issues")
 ├── test_support.rs   # Test-only fixtures (test_config, test_config_named, test_issue, test_issue_titled); use these instead of new copies
 ├── error.rs          # Error types
 ├── init.rs           # `bork init` subcommand (clone repo, scaffold .bork/ directory)
@@ -122,7 +123,7 @@ App
 ├── focused_project: ProjectId      # Primary project (has main workers); a ProjectId is the canonical project root
 ├── focused_swimlane: usize         # Which swimlane receives keyboard input (index into the visible swimlanes)
 ├── sidebar: Option<SidebarState>   # None if single project
-│   ├── visible: bool                 # Open, and then always holding keyboard focus
+│   ├── visible: bool                 # Open; opening it moves keyboard input to it
 │   └── swimlanes: Vec<ProjectId>     # Source of truth for visible swimlanes
 └── (global UI state: input_mode, dialog, picker, message, etc.)
 

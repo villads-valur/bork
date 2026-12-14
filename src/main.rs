@@ -21,6 +21,7 @@ mod rex_sync;
 mod stack;
 #[cfg(test)]
 mod test_support;
+mod text;
 mod toml_lite;
 mod types;
 mod ui;

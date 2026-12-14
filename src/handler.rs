@@ -3,14 +3,15 @@ use std::sync::mpsc;
 use std::thread;
 
 use crate::app::{
-    count_of, ActionContext, App, ConfirmAction, ImportSource, InputMode, LinearPickerContext,
-    MessageKind, Project, ProjectId, ProjectRename,
+    ActionContext, App, ConfirmAction, ImportSource, InputMode, LinearPickerContext, MessageKind,
+    Project, ProjectId, ProjectRename,
 };
 use crate::config::AppConfig;
 use crate::external::linear::LinearProject;
 use crate::external::{agent, browser, github, mux, tuicr};
 use crate::global_config::ReloadResult;
 use crate::input::Action;
+use crate::text::count_of;
 use crate::types::{
     AgentKind, Column, DeletedIssue, Issue, IssueDraft, IssueKind, LinkedGithubPr, LinkedLinear,
     PrImportSource,
@@ -4179,7 +4180,7 @@ mod tests {
             vec![test_linear_issue("uuid-1", "TEST-1", "First issue")];
 
         let ctx = app.action_context();
-        app.open_import_picker_with_context(LinearPickerContext::Import, &ctx);
+        app.open_import_picker(&ctx);
         assert_eq!(app.input_mode, crate::app::InputMode::LinearPicker);
 
         handle_action(&mut app, Action::LinearPickerSelect, &ctx, &test_channels());
@@ -4204,12 +4205,12 @@ mod tests {
         let ctx = app.action_context();
 
         // Import once
-        app.open_import_picker_with_context(LinearPickerContext::Import, &ctx);
+        app.open_import_picker(&ctx);
         handle_action(&mut app, Action::LinearPickerSelect, &ctx, &test_channels());
         assert_eq!(app.project().issues.len(), 1);
 
         // Try to import again (should show issue but reject the import)
-        app.open_import_picker_with_context(LinearPickerContext::Import, &ctx);
+        app.open_import_picker(&ctx);
 
         // The picker should still show the issue (visible but marked as imported)
         let filtered = app.filtered_linear_issues();
@@ -4230,7 +4231,7 @@ mod tests {
         ];
 
         let ctx = app.action_context();
-        app.open_import_picker_with_context(LinearPickerContext::Import, &ctx);
+        app.open_import_picker(&ctx);
 
         // Type search
         handle_action(
@@ -4268,7 +4269,7 @@ mod tests {
         ];
 
         let ctx = app.action_context();
-        app.open_import_picker_with_context(LinearPickerContext::Import, &ctx);
+        app.open_import_picker(&ctx);
         assert_eq!(app.linear_picker.as_ref().unwrap().selected, 0);
 
         handle_action(&mut app, Action::LinearPickerDown, &ctx, &test_channels());
@@ -4292,7 +4293,7 @@ mod tests {
         app.project_mut().live.linear_issues = vec![test_linear_issue("uuid-1", "TEST-1", "First")];
 
         let ctx = app.action_context();
-        app.open_import_picker_with_context(LinearPickerContext::Import, &ctx);
+        app.open_import_picker(&ctx);
         handle_action(&mut app, Action::LinearPickerClose, &ctx, &test_channels());
 
         assert_eq!(app.input_mode, crate::app::InputMode::Normal);
