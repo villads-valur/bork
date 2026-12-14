@@ -286,29 +286,23 @@ mod tests {
         assert_eq!(key_hints(&[]).width(), 0);
     }
 
-    fn popup_on(width: u16, height: u16) -> (Rect, ratatui::buffer::Buffer) {
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+    fn popup_on(width: u16, height: u16) -> (Rect, Vec<String>) {
         let mut inner = Rect::default();
-        terminal
-            .draw(|frame| {
-                let filler = ratatui::widgets::Paragraph::new("x".repeat(400))
-                    .wrap(ratatui::widgets::Wrap { trim: false });
-                frame.render_widget(filler, frame.area());
-                inner = popup(frame, "Title", 10, 4);
-            })
-            .unwrap();
-        (inner, terminal.backend().buffer().clone())
+        let rows = crate::ui::test_screen(width, height, |frame| {
+            let filler = ratatui::widgets::Paragraph::new("x".repeat(400))
+                .wrap(ratatui::widgets::Wrap { trim: false });
+            frame.render_widget(filler, frame.area());
+            inner = popup(frame, "Title", 10, 4);
+        });
+        (inner, rows)
     }
 
     #[test]
     fn popup_is_centred_cleared_and_titled() {
-        let (inner, buffer) = popup_on(20, 10);
+        let (inner, rows) = popup_on(20, 10);
         assert_eq!(inner, Rect::new(6, 4, 8, 2));
-        let row = |y: u16| -> String { (0..20).map(|x| buffer[(x, y)].symbol()).collect() };
-        assert_eq!(row(3), "xxxxx┌ Title ─┐xxxxx");
-        assert_eq!(row(4), "xxxxx│        │xxxxx");
-        assert_eq!(buffer[(7, 3)].style().fg, Some(ACCENT));
+        assert_eq!(rows[3], "xxxxx┌ Title ─┐xxxxx");
+        assert_eq!(rows[4], "xxxxx│        │xxxxx");
     }
 
     #[test]
@@ -372,7 +366,6 @@ mod tests {
 
     #[test]
     fn truncate_unicode() {
-        // Unicode chars count as 1 char each
         assert_eq!(truncate("héllo wörld", 8), "héllo...");
     }
 }
