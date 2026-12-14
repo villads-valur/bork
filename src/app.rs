@@ -101,6 +101,9 @@ pub struct LiveState {
     pub tuicr_drafts: crate::external::tuicr::DraftComments,
     pub git_poll_done: bool,
     pub pr_poll_done: bool,
+    /// The PR worker finished a poll cycle since startup, so PR states are
+    /// GitHub's now and not the cache from the last session.
+    pub pr_poll_fresh: bool,
     pub pr_loading_more: bool,
     pub pr_refreshing: bool,
     pub gh_missing: bool,

@@ -10,11 +10,12 @@
 //! burst of changes never starts many shells at once.
 
 use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -100,6 +101,9 @@ pub struct HookSnapshots {
     /// Whether the board has been seen once, so a card appearing now is new
     /// rather than one that was there when bork started.
     primed: bool,
+    /// The unknown `hooks.*` keys last written to the error log, so each
+    /// config only logs them once.
+    logged_unknown_keys: Vec<String>,
 }
 
 impl HookSnapshots {
@@ -123,8 +127,8 @@ struct CardSnapshot {
     /// `None` while GitHub hasn't worked out the merge state, as right after
     /// a push; the snapshot then keeps its last known value.
     conflicting: Option<bool>,
-    /// Needs-you reasons already run since the card last changed column, so
-    /// one flapping between two states runs once.
+    /// Needs-you reasons already run since the card last stopped needing
+    /// you or changed column, so one flapping between two reasons runs once.
     reported: Vec<Attention>,
     /// Start of the agent's current run, in unix seconds.
     busy_since: Option<u64>,
@@ -157,6 +161,7 @@ impl Project {
     /// Compare every card with its last snapshot and return a run per change
     /// that has a configured hook. Nothing is tracked while no hook is set.
     pub fn collect_hook_runs(&mut self, now: u64) -> Vec<HookRun> {
+        self.log_unknown_hook_keys();
         if !self
             .config
             .hooks
@@ -166,7 +171,10 @@ impl Project {
             self.hook_snapshots.reset();
             return Vec::new();
         }
-        if !self.live.pr_poll_done {
+        // The first snapshot is what every later poll is compared with, so
+        // it waits for fresh PRs and branches: the cached PRs from the last
+        // session would make every change since then look new.
+        if !self.live.pr_poll_fresh || !self.live.git_poll_done {
             return Vec::new();
         }
 
@@ -229,6 +237,27 @@ impl Project {
 }
 
 impl Project {
+    /// Note `hooks.*` keys that name no event in `.bork/errors.log`, since a
+    /// typo would otherwise leave a hook silently never running.
+    fn log_unknown_hook_keys(&mut self) {
+        let unknown = &self.config.unknown_hook_keys;
+        if *unknown == self.hook_snapshots.logged_unknown_keys {
+            return;
+        }
+        let events: Vec<&str> = HookEvent::ALL.iter().map(|event| event.name()).collect();
+        let lines: Vec<String> = unknown
+            .iter()
+            .map(|key| {
+                format!(
+                    "config: {key} names no hook event and is ignored (events: {})",
+                    events.join(", ")
+                )
+            })
+            .collect();
+        crate::config::append_error_log(&self.config.project_root, &lines);
+        self.hook_snapshots.logged_unknown_keys = unknown.clone();
+    }
+
     /// Whether the user's own open PR conflicts with its base. Read from the
     /// merge state directly, since `pr_attention` ranks failing checks and
     /// requested changes above a conflict, and GitHub doesn't run checks on a
@@ -352,6 +381,12 @@ fn card_changes(
         snapshot.ready = current.ready;
         snapshot.checks_failing = current.checks_failing;
         snapshot.changes_requested = current.changes_requested;
+    }
+    // Once nothing needs you, every reason runs again next time. A PR
+    // missing from one poll doesn't count, since its reasons go with it.
+    let pr_missed = current.pr_number.is_none() && snapshot.pr_number.is_some();
+    if attention.is_none() && !pr_missed {
+        snapshot.reported.clear();
     }
     snapshot.pr_number = current.pr_number.or(snapshot.pr_number);
     if let Some(attention) = attention.filter(|a| !snapshot.reported.contains(a)) {
@@ -578,31 +613,69 @@ fn fetch_pr(
     Ok(prs.into_iter().find(|pr| pr.head_branch == branch))
 }
 
-/// `sh -c <command>` in the hook's directory with its variables.
+/// `sh -c <command>` in the hook's directory with its variables. The agent
+/// status hooks write through `BORK_SESSION`/`BORK_STATUS_DIR`, so they are
+/// removed even when bork itself was started with them.
 fn shell_command(run: &HookRun) -> Command {
     let mut command = Command::new("sh");
     command
         .args(["-c", &run.command])
         .current_dir(&run.cwd)
+        .env_remove("BORK_SESSION")
+        .env_remove("BORK_STATUS_DIR")
         .envs(run.env.iter().map(|(key, value)| (*key, value)));
     command
 }
 
+/// Keep the last non-blank line of a hook's stderr, for its error log entry.
+/// The returned channel closes once stderr does; a hook that left something
+/// running with stderr open never closes it, so the caller waits only briefly.
+fn last_stderr_line(
+    stderr: impl std::io::Read + Send + 'static,
+) -> (Arc<Mutex<String>>, mpsc::Receiver<()>) {
+    let last = Arc::new(Mutex::new(String::new()));
+    let (done_tx, done_rx) = mpsc::channel();
+    let line = Arc::clone(&last);
+    thread::spawn(move || {
+        for text in BufReader::new(stderr).lines().map_while(Result::ok) {
+            if !text.trim().is_empty() {
+                *line.lock().unwrap_or_else(|e| e.into_inner()) = text;
+            }
+        }
+        drop(done_tx);
+    });
+    (last, done_rx)
+}
+
 /// Run one hook through `sh -c`, killing its process group after `timeout`.
-/// `running` holds the group while it runs, for `HookRunner::stop`. Output is
-/// discarded; a failure comes back as an error log line.
+/// `running` holds the group while it runs, for `HookRunner::stop`. Stdout is
+/// discarded; a failure comes back as an error log line ending in the last
+/// line the hook wrote to stderr.
 fn run_hook(run: &HookRun, timeout: Duration, running: &AtomicI32) -> Result<(), String> {
     let name = run.event.name();
     let issue_id = &run.issue_id;
     let mut child = shell_command(run)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .process_group(0)
         .spawn()
         .map_err(|e| format!("hook {name} for {issue_id} did not start: {e}"))?;
     let group = child.id() as i32;
     running.store(group, Ordering::SeqCst);
+    let stderr = child.stderr.take().map(last_stderr_line);
+    let with_stderr = |message: String| {
+        let Some((last, done)) = &stderr else {
+            return message;
+        };
+        let _ = done.recv_timeout(Duration::from_millis(500));
+        let line = last.lock().unwrap_or_else(|e| e.into_inner());
+        if line.is_empty() {
+            message
+        } else {
+            format!("{message}: {}", crate::ui::styles::truncate(&line, 200))
+        }
+    };
 
     let started = Instant::now();
     loop {
@@ -615,21 +688,23 @@ fn run_hook(run: &HookRun, timeout: Duration, running: &AtomicI32) -> Result<(),
         match waited {
             Ok(Some(status)) if status.success() => return Ok(()),
             Ok(Some(status)) => {
-                return Err(format!(
+                return Err(with_stderr(format!(
                     "hook {name} for {issue_id} exited {}",
                     status.code().unwrap_or(-1)
-                ))
+                )))
             }
             Ok(None) if started.elapsed() >= timeout => {
-                // The hook leads its own process group (`process_group(0)`),
-                // so this also stops anything it started.
+                // SAFETY: plain syscall on the hook's own group, not yet
+                // reaped, so its pid can't have been reused. The hook leads
+                // the group (`process_group(0)`), so this also stops anything
+                // it started.
                 unsafe { libc::kill(-group, libc::SIGKILL) };
                 running.store(0, Ordering::SeqCst);
                 let _ = child.wait();
-                return Err(format!(
+                return Err(with_stderr(format!(
                     "hook {name} for {issue_id} killed after {}s",
                     timeout.as_secs()
-                ));
+                )));
             }
             Ok(None) => thread::sleep(Duration::from_millis(100)),
             Err(e) => return Err(format!("hook {name} for {issue_id} not awaited: {e}")),
@@ -687,6 +762,35 @@ mod tests {
         .unwrap_err();
 
         assert_eq!(err, "hook pr_merged for bork-7 exited 3");
+    }
+
+    #[test]
+    fn a_failing_hook_reports_its_last_stderr_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = "echo first >&2; echo 'no token' >&2; echo >&2; exit 3";
+
+        let err = run_hook(
+            &test_run(dir.path(), command),
+            HOOK_TIMEOUT,
+            &AtomicI32::new(0),
+        )
+        .unwrap_err();
+
+        assert_eq!(err, "hook pr_merged for bork-7 exited 3: no token");
+    }
+
+    #[test]
+    fn a_hook_does_not_inherit_the_agent_status_variables() {
+        let dir = tempfile::tempdir().unwrap();
+        let command = shell_command(&test_run(dir.path(), "true"));
+
+        let removed: Vec<_> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(key, _)| key.to_string_lossy().into_owned())
+            .collect();
+
+        assert_eq!(removed, vec!["BORK_SESSION", "BORK_STATUS_DIR"]);
     }
 
     #[test]

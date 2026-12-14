@@ -536,7 +536,7 @@ agent_finished    = 'if [ "$BORK_RUN_SECS" -gt 600 ]; then say "$BORK_ISSUE_ID i
 | `checks_failed` | checks on your own open PR start failing (again after they passed) |
 | `changes_requested` | a reviewer requests changes on your own open PR |
 | `pr_conflicting` | your own open PR (draft or not) starts conflicting with its base branch, even while checks fail or changes are requested |
-| `needs_you` | the card has a new reason to need you (once per reason until the card changes column) |
+| `needs_you` | the card has a new reason to need you (once per reason until the card changes column or stops needing you) |
 | `card_moved` | the card changes column, by any means |
 | `agent_finished` | the card's agent goes idle after a run |
 | `review_requested` | a review card lands in Code Review: imported for a new request while bork runs, or brought back when you're asked again |
@@ -551,7 +551,7 @@ To try a hook without waiting for the change, run it by hand for a card. It runs
 bork hooks fire agent_finished bork-12 --env BORK_RUN_SECS=600
 ```
 
-Hooks run in the card's worktree, or the project root when it has none. They only run while the TUI is open, and only for the focused project. Changes made while bork was closed, or while the project was out of focus, are not replayed. Hooks run one at a time on a background thread, so a slow hook delays the ones queued after it; their variables describe the card when the change was seen. Each hook is killed after 60 seconds, and quitting bork kills the running one and drops the rest. Output is discarded; a failed hook is logged to `.bork/errors.log`.
+Hooks run in the card's worktree, or the project root when it has none. They only run while the TUI is open, and only for the focused project. Changes made while bork was closed, or while the project was out of focus, are not replayed. Hooks run one at a time on a background thread, so a slow hook delays the ones queued after it; their variables describe the card when the change was seen. Each hook is killed after 60 seconds, and quitting bork kills the running one and drops the rest. Output is discarded; a failed hook is logged to `.bork/errors.log` with the last line it wrote to stderr. A `hooks.*` key that names no event, such as a typo, is noted there too.
 
 ### Backups
 

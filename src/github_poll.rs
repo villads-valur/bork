@@ -153,6 +153,12 @@ impl Cache {
         let _ = crate::config::atomic_write(path, &bytes);
     }
 
+    /// Whether GitHub rate-limited the last poll, so polls are skipped until
+    /// the cooldown ends.
+    pub fn cooling_down(&self, now: u64) -> bool {
+        now < self.retry_after
+    }
+
     pub fn snapshot(&self, targets: &Targets) -> PrPollResult {
         let mut result = self.result.clone();
         // Missing active membership briefly delays imports to avoid duplicate cards.

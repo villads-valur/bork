@@ -64,6 +64,9 @@ pub struct AppConfig {
     /// own, so a project can add one hook and keep the global others.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub hooks: BTreeMap<HookEvent, String>,
+    /// `hooks.*` keys that name no event, such as a typo, for the error log.
+    #[serde(skip)]
+    pub unknown_hook_keys: Vec<String>,
 }
 
 /// User-controlled invocation args for a single agent, with optional
@@ -151,6 +154,7 @@ impl AppConfig {
             cloud_agents: false,
             agent_launch: HashMap::new(),
             hooks: BTreeMap::new(),
+            unknown_hook_keys: Vec::new(),
         }
     }
 }
@@ -545,7 +549,7 @@ fn config_from_tables(global: &Table, project: &Table, project_root: &Path) -> A
             }
         }
         apply_agent_launch(&mut config.agent_launch, table);
-        apply_hooks(&mut config.hooks, table);
+        apply_hooks(&mut config, table);
     }
     config
 }
@@ -578,14 +582,20 @@ fn read_table(path: &Path) -> Table {
 
 /// Lay one file's `hooks.<event>` keys over the hooks from the layer below.
 /// An empty command is kept, so a project can turn off a hook set in the
-/// global file; it is never run.
-fn apply_hooks(hooks: &mut BTreeMap<HookEvent, String>, table: &Table) {
+/// global file; it is never run. Keys naming no event are kept aside.
+fn apply_hooks(config: &mut AppConfig, table: &Table) {
     for (key, value) in table {
-        let Some(event) = key.strip_prefix("hooks.").and_then(HookEvent::parse) else {
+        let Some(name) = key.strip_prefix("hooks.") else {
+            continue;
+        };
+        let Some(event) = HookEvent::parse(name) else {
+            if !config.unknown_hook_keys.contains(key) {
+                config.unknown_hook_keys.push(key.clone());
+            }
             continue;
         };
         if let Some(command) = value.as_str() {
-            hooks.insert(event, command.to_string());
+            config.hooks.insert(event, command.to_string());
         }
     }
 }
@@ -956,6 +966,7 @@ mod tests {
                 ("card_moved", ""),
             ]
         );
+        assert_eq!(cfg.unknown_hook_keys, vec!["hooks.not_an_event"]);
     }
 
     fn merge_to_app(global: &str, project: &str) -> AppConfig {

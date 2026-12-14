@@ -17,11 +17,11 @@ fn set_status(app: &mut App, idx: usize, status: AgentStatus) {
 }
 use crate::event_hooks::HookEvent;
 
-/// Card `bork-1` in To Do with PRs polled and `hooks` configured.
+/// Card `bork-1` in To Do with PRs and git polled and `hooks` configured.
 fn hooks_app(hooks: &[(HookEvent, &str)]) -> App {
     let mut app = test_app(vec![test_issue("bork-1", Column::Todo)]);
     let project = app.project_mut();
-    project.live.pr_poll_done = true;
+    mark_polled(project);
     for (event, command) in hooks {
         project.config.hooks.insert(*event, command.to_string());
     }
@@ -33,6 +33,12 @@ fn env_of<'a>(run: &'a crate::event_hooks::HookRun, key: &str) -> Option<&'a str
         .iter()
         .find(|(name, _)| *name == key)
         .map(|(_, value)| value.as_str())
+}
+
+fn mark_polled(project: &mut Project) {
+    project.live.pr_poll_done = true;
+    project.live.pr_poll_fresh = true;
+    project.live.git_poll_done = true;
 }
 
 /// Link PR #7 to the card and mark it the user's own.
@@ -63,6 +69,80 @@ fn a_column_move_runs_card_moved_after_first_sight_runs_nothing() {
     assert_eq!(env_of(run, "BORK_FROM_COLUMN"), Some("To Do"));
     assert_eq!(env_of(run, "BORK_COLUMN"), Some("In Progress"));
     assert!(app.project_mut().collect_hook_runs(0).is_empty());
+}
+
+#[test]
+fn the_last_sessions_cached_prs_are_not_replayed_at_startup() {
+    let mut app = hooks_app(&[(HookEvent::PrMerged, "echo merged")]);
+    app.project_mut().live.pr_poll_fresh = false;
+    link_own_pr(&mut app, test_pr(7, "feature"));
+    assert!(app.project_mut().collect_hook_runs(0).is_empty());
+
+    // The first fresh poll finds the PR merged while bork was closed.
+    app.project_mut().live.user_prs[0].state = PrState::Merged;
+    app.project_mut().live.pr_poll_fresh = true;
+    let at_startup = app.project_mut().collect_hook_runs(0).len();
+
+    assert_eq!(at_startup, 0);
+}
+
+#[test]
+fn a_merged_pr_runs_pr_merged_once() {
+    let mut app = hooks_app(&[(HookEvent::PrMerged, "echo merged")]);
+    link_own_pr(&mut app, test_pr(7, "feature"));
+    app.project_mut().collect_hook_runs(0);
+
+    app.project_mut().live.user_prs[0].state = PrState::Merged;
+    let runs = app.project_mut().collect_hook_runs(0);
+
+    assert_eq!(runs.len(), 1);
+    assert_eq!(env_of(&runs[0], "BORK_PR_NUMBER"), Some("7"));
+    assert!(app.project_mut().collect_hook_runs(0).is_empty());
+}
+
+#[test]
+fn requested_changes_run_changes_requested_each_time_they_are_requested() {
+    let mut app = hooks_app(&[(HookEvent::ChangesRequested, "echo changes")]);
+    link_own_pr(&mut app, test_pr(7, "feature"));
+    app.project_mut().collect_hook_runs(0);
+
+    let mut ran = Vec::new();
+    for decision in [
+        crate::types::ReviewDecision::ChangesRequested,
+        crate::types::ReviewDecision::ChangesRequested,
+        crate::types::ReviewDecision::ReviewRequired,
+        crate::types::ReviewDecision::ChangesRequested,
+    ] {
+        app.project_mut().live.user_prs[0].review = Some(decision);
+        ran.push(app.project_mut().collect_hook_runs(0).len());
+    }
+
+    assert_eq!(ran, vec![1, 0, 0, 1]);
+}
+
+#[test]
+fn needs_you_runs_once_per_reason_until_nothing_needs_you() {
+    let mut app = hooks_app(&[(HookEvent::NeedsYou, "echo needs")]);
+    app.project_mut().issues[0].column = Column::InProgress;
+    set_status(&mut app, 0, AgentStatus::Busy);
+    app.project_mut().collect_hook_runs(0);
+
+    let mut ran = Vec::new();
+    for status in [
+        AgentStatus::WaitingPermission,
+        AgentStatus::WaitingPermission,
+        AgentStatus::Busy,
+        AgentStatus::WaitingPermission,
+    ] {
+        set_status(&mut app, 0, status);
+        let runs = app.project_mut().collect_hook_runs(0);
+        if let Some(run) = runs.first() {
+            assert!(env_of(run, "BORK_REASON").is_some());
+        }
+        ran.push(runs.len());
+    }
+
+    assert_eq!(ran, vec![1, 0, 0, 1]);
 }
 
 #[test]
@@ -147,7 +227,7 @@ fn only_the_focused_project_runs_hooks_and_refocus_starts_from_first_sight() {
     app.add_background_project(test_config_named("background"), AppState::default());
     let hooks = app.projects[0].config.hooks.clone();
     let background = &mut app.projects[1];
-    background.live.pr_poll_done = true;
+    mark_polled(background);
     background.config.hooks = hooks;
     background.issues = vec![test_issue("background-1", Column::Todo)];
     app.focused_project = app.projects[1].id();
@@ -220,4 +300,21 @@ fn a_review_card_runs_review_requested_when_imported_or_brought_back_but_not_at_
     assert_eq!(at_startup, 0);
     assert_eq!(imported, vec!["bork-3"]);
     assert_eq!(brought_back, 1);
+}
+
+#[test]
+fn an_unknown_hook_key_is_logged_once_per_config() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(dir.path().join(".bork")).unwrap();
+    let mut app = hooks_app(&[(HookEvent::PrMerged, "echo merged")]);
+    let project = app.project_mut();
+    project.config.project_root = dir.path().to_path_buf();
+    project.config.unknown_hook_keys = vec!["hooks.pr_merge".to_string()];
+
+    project.collect_hook_runs(0);
+    project.collect_hook_runs(0);
+
+    let log = std::fs::read_to_string(crate::config::error_log_path(dir.path())).unwrap();
+    assert_eq!(log.lines().count(), 1, "{log}");
+    assert!(log.contains("hooks.pr_merge names no hook event"), "{log}");
 }

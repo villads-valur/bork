@@ -94,6 +94,10 @@ struct PrPollResult {
     github_user: Option<String>,
     loading_more: bool,
     error: Option<String>,
+    /// A whole poll cycle has run since startup without an error, so this is
+    /// GitHub's state now rather than the cache from the last session.
+    #[serde(skip)]
+    fresh: bool,
 }
 
 /// Kitty keyboard protocol flags we negotiate so Ghostty/kitty/foot/WezTerm/recent
@@ -565,8 +569,16 @@ fn spawn_pr_poll_worker(
                 if disconnected.get() {
                     return;
                 }
+                let failed = cache.result.error.is_some() || cache.cooling_down(app::unix_now());
+                if !cache.result.fresh && !failed {
+                    cache.result.fresh = true;
+                    if tx.send(cache.snapshot(&snapshot)).is_err() {
+                        return;
+                    }
+                }
             } else {
                 cache.result.gh_missing = true;
+                cache.result.fresh = true;
                 let _ = tx.send(cache.result.clone());
             }
             force = false;
@@ -2387,6 +2399,7 @@ fn apply_pr_result(project: &mut app::Project, pr_result: PrPollResult) -> PrApp
         || live.review_prs_ready != Some(pr_result.reviews_ready)
         || live.stack_errors != pr_result.stack_errors
         || !live.pr_poll_done
+        || live.pr_poll_fresh != pr_result.fresh
         || live.pr_loading_more != pr_result.loading_more
         || live.github_error != pr_result.error
         || live.stacks_available != pr_result.stacks.is_some()
@@ -2430,6 +2443,7 @@ fn apply_pr_result(project: &mut app::Project, pr_result: PrPollResult) -> PrApp
     live.review_stacks = pr_result.review_stacks;
     live.changes_requested_prs = pr_result.changes_requested_prs;
     live.pr_poll_done = true;
+    live.pr_poll_fresh = pr_result.fresh;
     PrApplied::DataChanged
 }
 
