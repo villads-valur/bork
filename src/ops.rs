@@ -11,9 +11,10 @@
 //! mutates the in-memory board and `mark_dirty()`s, and the main loop flushes
 //! (via `flush_project_state`, which merges any external CLI write first).
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::agent_config;
@@ -25,28 +26,43 @@ use crate::types::{
 use crate::ui::styles::truncate;
 use crate::worktree;
 
+thread_local! {
+    /// Project roots this thread is inside a [`with_state`] call for.
+    static WRITING: RefCell<Vec<PathBuf>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Change a project's state from the CLI: takes the state lock, loads the
-/// state and config, runs `mutate`, and saves when it changed something. An
-/// error from `mutate` saves nothing. Use this (or [`with_issue`]) for every
-/// CLI write, so concurrent bork processes can't lose each other's updates.
+/// state, runs `mutate`, and saves when it changed something. An error from
+/// `mutate` saves nothing. Use this (or [`with_issue`]) for every CLI write,
+/// so concurrent bork commands can't lose each other's updates.
 ///
-/// Keep slow work (teardown scripts, git, network) outside `mutate`, since
-/// other bork commands wait for the lock. Must not nest (see
-/// [`config::with_state_lock`]): don't call another `ops` writer from inside.
+/// Other bork commands wait for the lock, so keep slow work (teardown
+/// scripts, git, network, killing a session) outside `mutate`: read what it
+/// needs first, like [`archive_issue`]. Calling an `ops` writer for the same
+/// project from inside `mutate` would wait on its own lock forever, so that
+/// fails instead.
 pub fn with_state<T>(
     project_root: &Path,
-    mutate: impl FnOnce(&mut AppState, &AppConfig) -> anyhow::Result<T>,
+    mutate: impl FnOnce(&mut AppState) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    config::with_state_lock(project_root, || {
-        let config = config::load_config_from(project_root);
+    if WRITING.with_borrow(|roots| roots.iter().any(|root| root == project_root)) {
+        anyhow::bail!(
+            "bork bug: nested state write for {}",
+            project_root.display()
+        );
+    }
+    WRITING.with_borrow_mut(|roots| roots.push(project_root.to_path_buf()));
+    let result = config::with_state_lock(project_root, || {
         let mut state = config::load_state(project_root);
         let before = serde_json::to_vec(&state)?;
-        let result = mutate(&mut state, &config)?;
+        let result = mutate(&mut state)?;
         if serde_json::to_vec(&state)? != before {
             config::save_state(&state, project_root)?;
         }
         Ok(result)
-    })
+    });
+    WRITING.with_borrow_mut(|roots| roots.retain(|root| root != project_root));
+    result
 }
 
 /// [`with_state`] for a change to one issue, found by `issue_id` as the user
@@ -54,10 +70,10 @@ pub fn with_state<T>(
 pub fn with_issue<T>(
     project_root: &Path,
     issue_id: &str,
-    mutate: impl FnOnce(&mut Issue, &AppConfig) -> anyhow::Result<T>,
+    mutate: impl FnOnce(&mut Issue) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    with_state(project_root, |state, config| {
-        mutate(find_issue_mut(&mut state.issues, issue_id)?, config)
+    with_state(project_root, |state| {
+        mutate(find_issue_mut(&mut state.issues, issue_id)?)
     })
 }
 
@@ -70,35 +86,29 @@ pub fn same_issue_id(a: &str, b: &str) -> bool {
 }
 
 /// The lowercased form of an issue id, for set and map keys (what
-/// [`linked_component`] returns), so lookups ignore case like
-/// [`same_issue_id`] does.
+/// [`linked_component`] returns).
 pub fn issue_id_key(id: &str) -> String {
     id.to_lowercase()
 }
 
-/// Position of the issue with `id`, as typed by the user.
-pub fn find_issue_index(issues: &[Issue], id: &str) -> Option<usize> {
-    issues.iter().position(|i| same_issue_id(&i.id, id))
+/// Position of the issue with `id`, as typed by the user, or an error naming
+/// it.
+pub fn find_issue_index(issues: &[Issue], id: &str) -> anyhow::Result<usize> {
+    issues
+        .iter()
+        .position(|i| same_issue_id(&i.id, id))
+        .ok_or_else(|| anyhow::anyhow!("Issue '{}' not found", id))
 }
 
 /// The issue with `id`, as typed by the user, or an error naming it.
 pub fn find_issue<'a>(issues: &'a [Issue], id: &str) -> anyhow::Result<&'a Issue> {
-    issues
-        .iter()
-        .find(|i| same_issue_id(&i.id, id))
-        .ok_or_else(|| issue_not_found(id))
+    Ok(&issues[find_issue_index(issues, id)?])
 }
 
 /// Mutable [`find_issue`].
 pub fn find_issue_mut<'a>(issues: &'a mut [Issue], id: &str) -> anyhow::Result<&'a mut Issue> {
-    issues
-        .iter_mut()
-        .find(|i| same_issue_id(&i.id, id))
-        .ok_or_else(|| issue_not_found(id))
-}
-
-fn issue_not_found(id: &str) -> anyhow::Error {
-    anyhow::anyhow!("Issue '{}' not found", id)
+    let idx = find_issue_index(issues, id)?;
+    Ok(&mut issues[idx])
 }
 
 pub fn next_issue_id(issues: &[Issue], deleted: &[DeletedIssue], project_name: &str) -> String {
@@ -333,7 +343,8 @@ pub fn default_agent_mode(config: &config::AppConfig, agent_kind: AgentKind) -> 
 }
 
 pub fn create_issue(project_root: &Path, opts: CreateOptions) -> anyhow::Result<Issue> {
-    with_state(project_root, |state, config| {
+    let config = &config::load_config_from(project_root);
+    with_state(project_root, |state| {
         let id = next_issue_id(&state.issues, &state.deleted_issues, &config.project_name);
         let column = opts.column.unwrap_or(Column::Todo);
         let kind = opts.kind.unwrap_or(IssueKind::Agentic);
@@ -415,7 +426,7 @@ pub fn update_issue(
     issue_id: &str,
     opts: UpdateOptions,
 ) -> anyhow::Result<Issue> {
-    with_issue(project_root, issue_id, |issue, config| {
+    with_issue(project_root, issue_id, |issue| {
         if let Some(kind) = opts.kind {
             if !issue.kind_change_allowed(kind) {
                 anyhow::bail!("{}: {}", issue.id, CLOUD_KIND_LOCKED);
@@ -468,7 +479,9 @@ pub fn update_issue(
             // prompt and cwd, the old agent's process, or a conversation other
             // than the attached session. A failed cleanup aborts here, before
             // the state is saved, so it cannot leave an untracked old agent
-            // running against saved changes.
+            // running against saved changes. Only this update knows the
+            // session is stale, so the kill has to hold the state lock.
+            let config = config::load_config_from(project_root);
             agent::terminate_session(project_root, &issue.session_name(&config.project_name))?;
         }
 
@@ -486,7 +499,7 @@ pub fn record_launch(
     setup_ran: bool,
     replaced_lost_session: bool,
 ) -> anyhow::Result<()> {
-    with_issue(project_root, &launched.id, |issue, _| {
+    with_issue(project_root, &launched.id, |issue| {
         // Only drop the id this launch found dead, not one a later launch stored.
         let forget_lost = replaced_lost_session
             && session_id.is_none()
@@ -501,21 +514,27 @@ pub fn record_launch(
 }
 
 /// Store `bork issue start`'s launch result: move a Todo card to In Progress
-/// and record the session. Returns the saved state.
+/// and record the session. With `link_to`, also links the started issue to
+/// that one in the same write. Returns the linked issue's stored id, or None
+/// when `link_to` isn't an issue in this project.
 pub fn record_start(
     project_root: &Path,
     launched: &Issue,
     session_id: Option<String>,
     setup_ran: bool,
-) -> anyhow::Result<AppState> {
-    with_state(project_root, |state, _| {
+    link_to: Option<&str>,
+) -> anyhow::Result<Option<String>> {
+    with_state(project_root, |state| {
         if let Ok(saved) = find_issue_mut(&mut state.issues, &launched.id) {
             if saved.column == Column::Todo {
                 saved.column = Column::InProgress;
             }
             saved.record_launch(launched.kind, launched.agent_kind, session_id, setup_ran);
         }
-        Ok(state.clone())
+        let linked_to = link_to
+            .and_then(|target| set_linked(&mut state.issues, &launched.id, target, true).ok())
+            .map(|(_, target_id)| target_id);
+        Ok(linked_to)
     })
 }
 
@@ -533,18 +552,19 @@ pub fn reset_session(
     issue_id: &str,
     agent: Option<AgentKind>,
 ) -> anyhow::Result<SessionReset> {
-    with_issue(project_root, issue_id, |issue, config| {
-        let agent = agent.unwrap_or(issue.agent_kind);
+    let config = config::load_config_from(project_root);
+    let state = config::load_state(project_root);
+    let issue = find_issue(&state.issues, issue_id)?;
+    let agent = agent.unwrap_or(issue.agent_kind);
+
+    // Kill first so a failed cleanup aborts before the state is saved.
+    if issue.forgetting_kills_session(agent) {
+        agent::terminate_session(project_root, &issue.session_name(&config.project_name))?;
+    }
+
+    with_issue(project_root, issue_id, |issue| {
         let removed = issue.sessions.contains_key(&agent);
-
-        if removed {
-            // Kill first so a failed cleanup aborts before the state is saved.
-            if issue.forgetting_kills_session(agent) {
-                agent::terminate_session(project_root, &issue.session_name(&config.project_name))?;
-            }
-            issue.forget_session(agent);
-        }
-
+        issue.forget_session(agent);
         Ok(SessionReset {
             issue_id: issue.id.clone(),
             agent,
@@ -554,13 +574,13 @@ pub fn reset_session(
 }
 
 pub fn delete_issue(project_root: &Path, issue_id: &str) -> anyhow::Result<Issue> {
-    with_state(project_root, |state, config| {
-        let idx =
-            find_issue_index(&state.issues, issue_id).ok_or_else(|| issue_not_found(issue_id))?;
+    let config = config::load_config_from(project_root);
+    let state = config::load_state(project_root);
+    let session_name = find_issue(&state.issues, issue_id)?.session_name(&config.project_name);
+    agent::terminate_session(project_root, &session_name)?;
 
-        let session_name = state.issues[idx].session_name(&config.project_name);
-        agent::terminate_session(project_root, &session_name)?;
-
+    with_state(project_root, |state| {
+        let idx = find_issue_index(&state.issues, issue_id)?;
         let removed = soft_delete(
             &mut state.issues,
             &mut state.deleted_issues,
@@ -603,7 +623,7 @@ pub fn restore_deleted(
     deleted_at: Option<u64>,
 ) -> anyhow::Result<Issue> {
     let pos = find_deleted_index(deleted, issue_id, deleted_at)?;
-    if find_issue_index(issues, issue_id).is_some() {
+    if find_issue_index(issues, issue_id).is_ok() {
         anyhow::bail!(
             "Can't restore {}: an issue with that id is already on the board",
             deleted[pos].issue.id
@@ -621,18 +641,12 @@ pub fn restore_deleted(
 /// Links to issues that are gone for good are dropped.
 fn restore_links(issues: &mut [Issue], deleted: &mut [DeletedIssue], restored: &mut Issue) {
     restored.linked_issues.retain(|linked_id| {
-        if let Some(idx) = find_issue_index(issues, linked_id) {
-            let other = &mut issues[idx];
-            if !other.is_linked_to(&restored.id) {
-                other.linked_issues.push(restored.id.clone());
-            }
+        if let Ok(other) = find_issue_mut(issues, linked_id) {
+            other.add_link(&restored.id);
             return true;
         }
         if let Ok(idx) = find_deleted_index(deleted, linked_id, None) {
-            let other = &mut deleted[idx].issue;
-            if !other.is_linked_to(&restored.id) {
-                other.linked_issues.push(restored.id.clone());
-            }
+            deleted[idx].issue.add_link(&restored.id);
         }
         false
     });
@@ -653,7 +667,7 @@ pub fn take_expired(
 }
 
 pub fn restore_issue(project_root: &Path, issue_id: &str) -> anyhow::Result<Issue> {
-    with_state(project_root, |state, _| {
+    with_state(project_root, |state| {
         restore_deleted(&mut state.issues, &mut state.deleted_issues, issue_id, None)
     })
 }
@@ -672,18 +686,17 @@ pub fn purge_deleted(
     project_root: &Path,
     target: PurgeTarget<'_>,
 ) -> anyhow::Result<Vec<DeletedIssue>> {
-    let (purged, issues) = with_state(project_root, |state, config| {
+    let (purged, issues) = with_state(project_root, |state| {
         let purged = match target {
             PurgeTarget::One(issue_id) => {
                 let pos = find_deleted_index(&state.deleted_issues, issue_id, None)?;
                 vec![state.deleted_issues.remove(pos)]
             }
             PurgeTarget::All => std::mem::take(&mut state.deleted_issues),
-            PurgeTarget::Expired => take_expired(
-                &mut state.deleted_issues,
-                now_epoch(),
-                config.keep_deleted_days,
-            ),
+            PurgeTarget::Expired => {
+                let keep_days = config::load_config_from(project_root).keep_deleted_days;
+                take_expired(&mut state.deleted_issues, now_epoch(), keep_days)
+            }
         };
         // The board is only needed to check the purged ids against.
         let issues = if purged.is_empty() {
@@ -708,7 +721,7 @@ pub fn remove_purged_plans(
     let mut failed = Vec::new();
     for entry in purged {
         let id = &entry.issue.id;
-        if find_issue_index(issues, id).is_some() {
+        if find_issue_index(issues, id).is_ok() {
             continue;
         }
         if let Err(e) = crate::issue_plan::remove_saved_plans(project_root, id) {
@@ -725,9 +738,7 @@ pub fn remove_purged_plans(
 /// after an issue is deleted or archived.
 pub fn remove_link_references(issues: &mut [Issue], removed_id: &str) {
     for issue in issues.iter_mut() {
-        issue
-            .linked_issues
-            .retain(|l| !same_issue_id(l, removed_id));
+        issue.remove_link(removed_id);
     }
 }
 
@@ -742,8 +753,8 @@ pub fn set_linked(
     b: &str,
     linked: bool,
 ) -> anyhow::Result<(String, String)> {
-    let idx_a = find_issue_index(issues, a).ok_or_else(|| issue_not_found(a))?;
-    let idx_b = find_issue_index(issues, b).ok_or_else(|| issue_not_found(b))?;
+    let idx_a = find_issue_index(issues, a)?;
+    let idx_b = find_issue_index(issues, b)?;
     if linked && idx_a == idx_b {
         anyhow::bail!("Cannot link an issue to itself");
     }
@@ -751,11 +762,10 @@ pub fn set_linked(
     let id_a = issues[idx_a].id.clone();
     let id_b = issues[idx_b].id.clone();
     for (idx, other) in [(idx_a, &id_b), (idx_b, &id_a)] {
-        let issue = &mut issues[idx];
-        if !linked {
-            issue.linked_issues.retain(|l| !same_issue_id(l, other));
-        } else if !issue.is_linked_to(other) {
-            issue.linked_issues.push(other.clone());
+        if linked {
+            issues[idx].add_link(other);
+        } else {
+            issues[idx].remove_link(other);
         }
     }
     Ok((id_a, id_b))
@@ -763,14 +773,14 @@ pub fn set_linked(
 
 /// Tie two issues together (see [`set_linked`]).
 pub fn link_issues(project_root: &Path, a: &str, b: &str) -> anyhow::Result<(String, String)> {
-    with_state(project_root, |state, _| {
+    with_state(project_root, |state| {
         set_linked(&mut state.issues, a, b, true)
     })
 }
 
 /// Remove the link between two issues (see [`set_linked`]).
 pub fn unlink_issues(project_root: &Path, a: &str, b: &str) -> anyhow::Result<(String, String)> {
-    with_state(project_root, |state, _| {
+    with_state(project_root, |state| {
         set_linked(&mut state.issues, a, b, false)
     })
 }
@@ -834,7 +844,7 @@ pub fn attach_linear(
     issue_id: &str,
     link: crate::types::LinkedLinear,
 ) -> anyhow::Result<Issue> {
-    with_issue(project_root, issue_id, |issue, _| {
+    with_issue(project_root, issue_id, |issue| {
         let existing = issue
             .linear_links
             .iter_mut()
@@ -853,7 +863,7 @@ pub fn attach_linear(
 }
 
 pub fn attach_pr(project_root: &Path, issue_id: &str, pr_number: u32) -> anyhow::Result<Issue> {
-    with_issue(project_root, issue_id, |issue, _| {
+    with_issue(project_root, issue_id, |issue| {
         if issue.kind == IssueKind::Orchestrator {
             anyhow::bail!(
                 "Cannot attach a PR to '{}': orchestrator issues have no PR links",
@@ -877,7 +887,7 @@ pub fn detach_linear(
     issue_id: &str,
     linear_identifier: &str,
 ) -> anyhow::Result<Issue> {
-    with_issue(project_root, issue_id, |issue, _| {
+    with_issue(project_root, issue_id, |issue| {
         let identifier = linear_identifier.to_uppercase();
         let before = issue.linear_links.len();
         issue.linear_links.retain(|l| l.identifier != identifier);
@@ -893,7 +903,7 @@ pub fn attach_linear_project(
     issue_id: &str,
     project: crate::types::LinkedLinearProject,
 ) -> anyhow::Result<Issue> {
-    with_issue(project_root, issue_id, |issue, _| {
+    with_issue(project_root, issue_id, |issue| {
         if !issue.kind.links_linear_projects() {
             anyhow::bail!(
                 "Cannot attach a Linear project to '{}': only orchestrator issues have project links",
@@ -913,7 +923,7 @@ pub fn detach_linear_project(
     issue_id: &str,
     slug: &str,
 ) -> anyhow::Result<Issue> {
-    with_issue(project_root, issue_id, |issue, _| {
+    with_issue(project_root, issue_id, |issue| {
         let before = issue.linear_projects.len();
         issue.linear_projects.retain(|p| p.slug != slug);
         if issue.linear_projects.len() == before {
@@ -924,7 +934,7 @@ pub fn detach_linear_project(
 }
 
 pub fn detach_pr(project_root: &Path, issue_id: &str, pr_number: u32) -> anyhow::Result<Issue> {
-    with_issue(project_root, issue_id, |issue, _| {
+    with_issue(project_root, issue_id, |issue| {
         let before = issue.github_pr_links.len();
         issue.github_pr_links.retain(|l| l.number != pr_number);
         if issue.github_pr_links.len() == before {
@@ -935,14 +945,14 @@ pub fn detach_pr(project_root: &Path, issue_id: &str, pr_number: u32) -> anyhow:
 }
 
 pub fn clear_linear(project_root: &Path, issue_id: &str) -> anyhow::Result<Issue> {
-    with_issue(project_root, issue_id, |issue, _| {
+    with_issue(project_root, issue_id, |issue| {
         issue.linear_links.clear();
         Ok(issue.clone())
     })
 }
 
 pub fn clear_pr(project_root: &Path, issue_id: &str) -> anyhow::Result<Issue> {
-    with_issue(project_root, issue_id, |issue, _| {
+    with_issue(project_root, issue_id, |issue| {
         issue.github_pr_links.clear();
         Ok(issue.clone())
     })
@@ -960,7 +970,7 @@ pub fn move_issue(project_root: &Path, issue_id: &str, column: Column) -> anyhow
         .moved
         .into_iter()
         .next()
-        .ok_or_else(|| issue_not_found(issue_id))
+        .ok_or_else(|| anyhow::anyhow!("Issue '{}' not found", issue_id))
 }
 
 pub fn move_issues(
@@ -969,12 +979,12 @@ pub fn move_issues(
     linked: Option<&str>,
     column: Column,
 ) -> anyhow::Result<MoveIssuesReport> {
-    with_state(project_root, |state, _| {
+    with_state(project_root, |state| {
         let mut targets: HashSet<String> = issue_ids.iter().map(|id| issue_id_key(id)).collect();
         let mut skipped = Vec::new();
 
         if let Some(anchor) = linked {
-            if find_issue_index(&state.issues, anchor).is_some() {
+            if find_issue_index(&state.issues, anchor).is_ok() {
                 targets.extend(linked_component(&state.issues, anchor));
             } else {
                 skipped.push(anchor.to_string());
@@ -1060,7 +1070,7 @@ pub fn archive_issue(
 
     // Only now take the lock and load the state again, so the teardown script
     // and git removal don't block other writers or clobber their updates.
-    with_state(project_root, |state, _| {
+    with_state(project_root, |state| {
         if let Ok(saved) = find_issue_mut(&mut state.issues, &issue.id) {
             saved.mark_archived(now_epoch());
         }
@@ -1220,8 +1230,8 @@ mod tests {
                 let start = &start;
                 scope.spawn(move || {
                     start.wait();
-                    record_start(root, issue, Some(format!("session-{}", issue.id)), false)
-                        .unwrap();
+                    let session = Some(format!("session-{}", issue.id));
+                    record_start(root, issue, session, false, None).unwrap();
                 });
             }
             for n in 0..CREATORS {
@@ -1289,8 +1299,7 @@ mod tests {
         let root = dir.path();
         seed_issues(root, &["test-1"]);
 
-        let count = with_state(root, |state, config| {
-            assert_eq!(config.project_name, "test");
+        let count = with_state(root, |state| {
             state.issues.push(test_issue("test-2", Column::Todo));
             Ok(state.issues.len())
         })
@@ -1306,7 +1315,7 @@ mod tests {
         let root = dir.path();
         seed_issues(root, &["test-1"]);
 
-        let result: anyhow::Result<()> = with_state(root, |state, _| {
+        let result: anyhow::Result<()> = with_state(root, |state| {
             state.issues.clear();
             anyhow::bail!("nope")
         });
@@ -1336,7 +1345,7 @@ mod tests {
         let root = dir.path();
         seed_issues(root, &["test-1"]);
 
-        let id = with_issue(root, "TEST-1", |issue, _| {
+        let id = with_issue(root, "TEST-1", |issue| {
             issue.title = "Renamed".into();
             Ok(issue.id.clone())
         })
@@ -1352,9 +1361,40 @@ mod tests {
         let root = dir.path();
         seed_issues(root, &["test-1"]);
 
-        let err = with_issue(root, "test-9", |_, _| Ok(())).unwrap_err();
+        let err = with_issue(root, "test-9", |_| Ok(())).unwrap_err();
 
         assert_eq!(err.to_string(), "Issue 'test-9' not found");
+    }
+
+    #[test]
+    fn a_nested_write_to_the_same_project_fails_instead_of_hanging() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_issues(root, &["test-1", "test-2"]);
+
+        let err = with_state(root, |_| link_issues(root, "test-1", "test-2")).unwrap_err();
+
+        assert!(err.to_string().contains("nested state write"), "{err}");
+        // The failed call released its claim on the project.
+        link_issues(root, "test-1", "test-2").unwrap();
+    }
+
+    #[test]
+    fn record_start_links_the_started_issue_in_the_same_write() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_issues(root, &["test-1", "test-2"]);
+        let started = config::load_state(root).issues.remove(1);
+
+        let linked = record_start(root, &started, None, false, Some("TEST-1")).unwrap();
+        assert_eq!(linked.as_deref(), Some("test-1"));
+        let missing = record_start(root, &started, None, false, Some("other-7")).unwrap();
+        assert_eq!(missing, None);
+
+        let state = config::load_state(root);
+        assert_eq!(state.issues[0].linked_issues, ["test-2"]);
+        assert_eq!(state.issues[1].linked_issues, ["test-1"]);
+        assert_eq!(state.issues[1].column, Column::InProgress);
     }
 
     #[test]

@@ -2149,9 +2149,7 @@ fn merge_deleted_issues(
         }
         let mut kept = entry.clone();
         for linked_id in &file_entry.issue.linked_issues {
-            if !kept.issue.is_linked_to(linked_id) {
-                kept.issue.linked_issues.push(linked_id.clone());
-            }
+            kept.issue.add_link(linked_id);
         }
         merged.push(kept);
     }

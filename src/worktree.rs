@@ -193,7 +193,7 @@ pub fn create_worktree_in(
     // `git worktree add`, so writes made meanwhile aren't lost. `find_issue`
     // ignores case: stored ids are lowercase but users may type e.g.
     // `bork worktree BORK-1` or a Linear identifier like `VIL-123`.
-    crate::ops::with_state(&config.project_root, |state, _| {
+    crate::ops::with_state(&config.project_root, |state| {
         if let Ok(issue) = crate::ops::find_issue_mut(&mut state.issues, issue_id) {
             issue.attach_worktree(worktree_dir.to_string());
         } else if let Some(title) = title {

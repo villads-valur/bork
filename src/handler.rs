@@ -2570,14 +2570,11 @@ fn archive_removal(force: bool, teardown_due: &[String], issue_id: &str) -> Remo
     }
 }
 
-/// Run the off-thread half of a TUI archive (`ops::archive_teardown`): kill
-/// the agent session, save the plan, run the teardown script, and remove the
-/// worktree. A safe `removal` stops at an unsaved plan, a failing teardown or
-/// a dirty worktree and comes back as a force offer for the main loop to
-/// confirm; a forced one goes past them and discards uncommitted changes. On
-/// success it sets `issues_to_archive` so the main thread applies the
-/// move-to-Done and worktree drop against the live in-memory board, instead
-/// of writing state.json directly and racing concurrent merges.
+/// Run the off-thread half of a TUI archive (`ops::archive_teardown`). A
+/// safe `removal` that stops short comes back as a force offer for the main
+/// loop to confirm. On success it sets `issues_to_archive` so the main thread
+/// applies the move-to-Done and worktree drop against the live in-memory
+/// board, instead of writing state.json directly and racing concurrent merges.
 fn archive_issue_off_thread(
     config: &AppConfig,
     project_id: &ProjectId,
@@ -2747,11 +2744,7 @@ pub fn archive_issue_in_app(app: &mut App, project_id: &ProjectId, issue_id: &st
     let Some(project) = app.find_project_mut(project_id) else {
         return false;
     };
-    let Some(issue) = project
-        .issues
-        .iter_mut()
-        .find(|i| i.id.eq_ignore_ascii_case(issue_id))
-    else {
+    let Ok(issue) = crate::ops::find_issue_mut(&mut project.issues, issue_id) else {
         return false;
     };
     issue.mark_archived(crate::app::unix_now());

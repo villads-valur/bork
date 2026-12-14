@@ -955,6 +955,19 @@ impl Issue {
             .iter()
             .any(|l| l.eq_ignore_ascii_case(id))
     }
+
+    /// Record a link to `id` on this side only, unless it's already there.
+    /// `ops::set_linked` links two live issues on both sides.
+    pub fn add_link(&mut self, id: &str) {
+        if !self.is_linked_to(id) {
+            self.linked_issues.push(id.to_string());
+        }
+    }
+
+    /// Drop the link to `id` on this side only.
+    pub fn remove_link(&mut self, id: &str) {
+        self.linked_issues.retain(|l| !l.eq_ignore_ascii_case(id));
+    }
 }
 
 // --- GitHub status and cache types ---
