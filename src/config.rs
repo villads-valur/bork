@@ -867,10 +867,29 @@ pub fn upsert_toml_file(
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    // `atomic_write` renames over its target, which would replace a symlink
-    // with a plain file.
-    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let target = symlink_target(path);
+    // `atomic_write` renames over its target, which would also replace a
+    // file the user made read-only.
+    if target.exists() {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .with_context(|| format!("writing {}", target.display()))?;
+    }
     atomic_write(&target, updated.as_bytes())
+}
+
+/// The file `path` points at when it is a symlink (also one whose target
+/// doesn't exist yet), else `path`. `atomic_write` renames over its target,
+/// which would replace the link with a plain file.
+fn symlink_target(path: &Path) -> PathBuf {
+    if let Ok(real) = fs::canonicalize(path) {
+        return real;
+    }
+    match (fs::read_link(path), path.parent()) {
+        (Ok(link), Some(dir)) => dir.join(link),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// A file's text, or an empty string when it doesn't exist. Any other read
@@ -1155,6 +1174,32 @@ agents = "claude"
             fs::read_to_string(&real).unwrap(),
             "model = \"x\"\ndebug = true\n"
         );
+    }
+
+    #[test]
+    fn upsert_toml_file_keeps_a_symlink_whose_target_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles-config.toml");
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink("dotfiles-config.toml", &link).unwrap();
+
+        upsert_toml_file(&link, None, "debug", "true").unwrap();
+
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "debug = true\n");
+    }
+
+    #[test]
+    fn upsert_toml_file_refuses_a_read_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "debug = false\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        assert!(upsert_toml_file(&path, None, "debug", "true").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "debug = false\n");
     }
 
     #[test]

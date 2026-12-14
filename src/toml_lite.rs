@@ -356,14 +356,15 @@ fn header_of(line: &str) -> Option<Vec<String>> {
     parse_section_header(strip_comment(line).trim())
 }
 
-/// The bare key of a `key = value` line, ignoring comments and blanks.
+/// The key of a `key = value` line without its quotes, as the reader names
+/// it. Comments and blanks have none.
 fn line_key(line: &str) -> Option<&str> {
     let trimmed = line.trim_start();
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return None;
     }
     let (key, _) = trimmed.split_once('=')?;
-    Some(key.trim())
+    Some(key.trim().trim_matches('"').trim_matches('\''))
 }
 
 #[cfg(test)]
@@ -416,6 +417,17 @@ mod tests {
             out,
             "project_name = \"bork\"\nauto_import_reviews = false\n"
         );
+    }
+
+    #[test]
+    fn upsert_replaces_a_quoted_key_the_reader_accepts() {
+        let out = upsert(
+            "\"default_mode\" = \"plan\"\n",
+            None,
+            "default_mode",
+            "\"build\"",
+        );
+        assert_eq!(out, "default_mode = \"build\"\n");
     }
 
     #[test]
