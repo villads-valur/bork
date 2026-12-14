@@ -21,14 +21,14 @@ Main Thread (50ms tick event loop)
 │   ├── Update Check Worker (every 6h - new-version banner, plus cache mtime poll every 2s)
 │   └── Backup Worker (checks 15s after startup, then hourly; runs `backup::run` when no
 │                      success in 24h or on `Shift+B`; feeds the header's backup warning)
-├── Primary ProjectWorkers (for focused project)
+├── Board workers (`BoardWorkers`: one ProjectWorkers set per shown board, i.e. the focused
+│   │              project and each visible swimlane, all started, drained and stopped the same way)
 │   ├── Agent Status Worker (polls every 2s - agent status files; under Rex, with the agents' own `OSC 7501` status records laid over them)
 │   ├── Git Status Worker (adaptive: in-progress worktrees ~5s, others 15-30s, done
 │   │                       skipped; per-worktree `git status` under a global
 │   │                       concurrency bound + one batched `git worktree list
 │   │                       --porcelain` for branches)
 │   └── PR Status Worker (polls every 60s - GitHub PRs via gh api graphql)
-├── Swimlane Workers (one ProjectWorkers set per visible swimlane, excluding focused)
 ├── Background PR Workers (per hidden project: PR poll every 180s + branch resolution
 │                          every 60s into `live.background_branches`; feed the sidebar's
 │                          needs-you dot only, no imports, assignment or cleanup)
