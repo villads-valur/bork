@@ -20,6 +20,9 @@ const LABEL_WIDTH: u16 = 10;
 /// The title always takes this many rows, so the prompt below it stays put
 /// while the title grows. A longer title scrolls.
 const TITLE_ROWS: u16 = 2;
+/// Inner height below which the title drops to one row: with every field
+/// shown, a second title row would push the prompt under the footer.
+const ROOMY_HEIGHT: u16 = 20;
 const PROMPT_VISIBLE_LINES: u16 = 12;
 
 pub fn render_dialog(frame: &mut Frame, app: &App) {
@@ -180,9 +183,14 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
         );
     }
 
+    let title_rows = if inner.height < ROOMY_HEIGHT {
+        1
+    } else {
+        TITLE_ROWS
+    };
     render_text_field(
         frame,
-        field_area(TITLE_ROWS),
+        field_area(title_rows),
         "Title:",
         &dialog.title,
         focused == DialogField::Title,
@@ -375,7 +383,13 @@ fn render_tag_field(
     for (index, tag) in tags.iter().enumerate() {
         let separator = if index > 0 { ", " } else { "" };
         let tag = Span::styled(tag.clone(), styles::accent_bold());
-        if index > 0 && used + separator.len() + tag.width() > available {
+        let hidden_after = tags.len() - index - 1;
+        let counter_width = if hidden_after > 0 {
+            format!("+{hidden_after}").len()
+        } else {
+            0
+        };
+        if index > 0 && used + separator.len() + tag.width() + counter_width > available {
             spans.push(Span::styled(
                 format!("+{}", tags.len() - index),
                 styles::dim_style(),
@@ -472,6 +486,33 @@ mod tests {
             render_tag_field(frame, area, "GitHub:", lead(), &[], false)
         });
         assert_eq!(only_stack, "GitHub:   Stack #7");
+    }
+
+    #[test]
+    fn tag_field_keeps_room_for_the_whole_overflow_count() {
+        let all = tags(&["ENG-1", "ENG-2", "ENG-3"]);
+        // `ENG-1, ENG-2` fits in 22 columns, but `+1` would not fit after it.
+        let row = row_of(23, |frame, area| {
+            render_tag_field(frame, area, "Linear:", None, &all, false)
+        });
+        assert_eq!(row, "Linear:   ENG-1+2");
+    }
+
+    #[test]
+    fn prompt_stays_above_the_footer_in_a_short_terminal() {
+        let mut dialog = DialogState::new(
+            AgentKind::Claude,
+            AgentMode::Build,
+            vec![AgentKind::Claude, AgentKind::Codex],
+            true,
+            true,
+        );
+        dialog.focused = DialogField::Prompt;
+        let app = app_with_dialog(dialog);
+        let rows = crate::ui::test_screen(100, 18, |frame| render_dialog(frame, &app));
+        let prompt = row_with(&rows, "Prompt:");
+        let footer = row_with(&rows, "Ctrl+S:start");
+        assert!(prompt < footer, "{}", rows.join("\n"));
     }
 
     fn dialog_screen(app: &App) -> Vec<String> {
