@@ -3102,8 +3102,6 @@ fn run_tui() -> anyhow::Result<()> {
                                 session_name,
                                 popup_title,
                             } => {
-                                // The popup can stay open for a long time.
-                                flush_dirty_projects(&mut app, Instant::now());
                                 fatal = show_agent_session(
                                     &mut terminal,
                                     &mut app,
@@ -3265,8 +3263,6 @@ fn run_tui() -> anyhow::Result<()> {
         }
 
         if let Some((session_name, popup_title)) = pending_popup_session.take() {
-            // The popup can stay open for a long time.
-            flush_dirty_projects(&mut app, Instant::now());
             if let Err(error) = show_agent_session(
                 &mut terminal,
                 &mut app,
@@ -3769,6 +3765,9 @@ fn show_agent_session(
     action_tx: &mpsc::Sender<ActionResult>,
 ) -> anyhow::Result<()> {
     app.message = None;
+    // The popup can stay open for a long time. After the clear, so a failed
+    // save is still shown when the board is back.
+    flush_dirty_projects(app, Instant::now());
     // Rex shows the session full-window; the board keeps the terminal, so
     // there is nothing to hand over.
     if external::mux::backend() == external::mux::Backend::Rex {
