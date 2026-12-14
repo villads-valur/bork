@@ -4,7 +4,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::Frame;
 
-use crate::app::{App, GithubPickerEntry, ImportSource, LinearPickerContext, MessageKind, Project};
+use crate::app::{App, GithubPickerEntry, ImportSource, MessageKind, Project};
 use crate::external::linear::{LinearIssue, LinearProject};
 use crate::text::count_of;
 use crate::types::PrState;
@@ -12,11 +12,11 @@ use crate::ui::picker::{self, Picker};
 use crate::ui::styles;
 
 pub fn render_import_picker(frame: &mut Frame, app: &App) {
-    let Some(state) = &app.linear_picker else {
+    let Some(state) = app.import_picker() else {
         return;
     };
     let project = app.active_project();
-    let attach = is_attaching(app);
+    let attach = app.is_attaching();
     let width = picker::row_width(frame.area());
 
     let (title, rows, empty_message) = match app.picker_tab {
@@ -87,10 +87,6 @@ pub fn render_import_picker(frame: &mut Frame, app: &App) {
             loading: on_github && project.live.github_fetching(),
         },
     );
-}
-
-fn is_attaching(app: &App) -> bool {
-    app.linear_picker_context == LinearPickerContext::Attach
 }
 
 fn picker_hints(
@@ -224,7 +220,7 @@ fn linear_project_rows<'a>(
     let picked: HashSet<&str> = picked_in_dialog(app, |dialog| {
         dialog.linear_projects.iter().map(|p| p.id.as_str())
     });
-    let attach = is_attaching(app);
+    let attach = app.is_attaching();
 
     projects
         .iter()
@@ -265,8 +261,8 @@ fn github_rows<'a>(
         picked_in_dialog(app, |dialog| dialog.github_prs.iter().map(|pr| pr.number));
     // Stacks already taken: the dialog's own when attaching, any card's
     // when importing.
-    let attached_stacks: HashSet<u32> = if is_attaching(app) {
-        app.dialog
+    let attached_stacks: HashSet<u32> = if app.is_attaching() {
+        app.dialog()
             .iter()
             .filter_map(|dialog| dialog.github_stack)
             .collect()
@@ -358,10 +354,7 @@ where
     T: std::hash::Hash + Eq,
     I: Iterator<Item = T>,
 {
-    if !is_attaching(app) {
-        return HashSet::new();
-    }
-    app.dialog.iter().flat_map(ids).collect()
+    app.dialog().into_iter().flat_map(ids).collect()
 }
 
 #[cfg(test)]

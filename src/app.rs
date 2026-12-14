@@ -78,6 +78,8 @@ fn xor_fingerprint<T: Hash>(items: impl Iterator<Item = T>) -> u64 {
     })
 }
 
+/// Which key map applies. Derived from the open overlay (`App::input_mode`),
+/// never stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputMode {
     Normal,
@@ -1901,16 +1903,16 @@ fn match_worktree<'a>(
     best
 }
 
+/// The project list. Whether it is open is part of `App::overlay`
+/// (`App::sidebar_open`).
 pub struct SidebarState {
-    /// Open. Opening it also moves keyboard input to it (`InputMode::Sidebar`).
-    pub visible: bool,
     pub selected: usize,
     pub swimlanes: Vec<ProjectId>,
-    pub rename: Option<ProjectRename>,
 }
 
 /// Rename in progress. Holds the project id so a reload that shifts the
 /// list can't move the rename onto another row.
+#[derive(Debug)]
 pub struct ProjectRename {
     pub project_id: ProjectId,
     pub buffer: String,
@@ -1952,6 +1954,13 @@ impl GithubPickerEntry<'_> {
 pub struct LinearPickerState {
     pub search: String,
     pub selected: usize,
+    pub purpose: PickerPurpose,
+}
+
+impl LinearPickerState {
+    pub fn is_attach(&self) -> bool {
+        matches!(self.purpose, PickerPurpose::Attach(_))
+    }
 }
 
 #[derive(Debug)]
@@ -2110,12 +2119,6 @@ impl ConfirmAction {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum LinearPickerContext {
-    Import,
-    Attach,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImportSource {
     Linear,
     LinearProject,
@@ -2133,6 +2136,7 @@ impl ImportSource {
 }
 
 pub use crate::dialog_state::{DialogField, DialogState};
+pub use crate::overlay::{Overlay, PickerPurpose};
 
 /// 3-way merge of the deleted list, keyed by id and delete time. An entry
 /// either side added since base is kept; one either side removed since base
@@ -2370,20 +2374,15 @@ pub struct App {
     pub focused_project: ProjectId,
     pub focused_swimlane: usize,
     pub sidebar: Option<SidebarState>,
-    pub input_mode: InputMode,
+    /// What is open over the board, and so where key presses go.
+    pub overlay: Overlay,
     pub search_query: String,
-    pub confirm_message: Option<String>,
-    pub pending_confirm: Option<ConfirmAction>,
     /// Archives that stopped short and wait to be offered as a force archive
     /// once the board is back in Normal mode.
     pub queued_force_archives: Vec<(ProjectId, String, ForceRequired)>,
     /// Worktrees a prune kept because their plan couldn't be saved, waiting
     /// to be offered for removal anyway, like `queued_force_archives`.
     pub queued_force_prunes: Vec<(ProjectId, Vec<crate::prune::PruneTarget>)>,
-    /// Mode to go back to when the confirm prompt closes.
-    confirm_return_mode: InputMode,
-    pub dialog: Option<DialogState>,
-    pub prune_dialog: Option<PruneDialogState>,
     pub should_quit: bool,
     pub close_window_requested: bool,
     pub message: Option<(String, MessageKind)>,
@@ -2404,13 +2403,9 @@ pub struct App {
     /// agent or kind. They can't launch until the kill's result arrives, or
     /// the launch would reattach to the session that is going away.
     pub session_resets: HashSet<LaunchKey>,
-    pub linear_picker: Option<LinearPickerState>,
-    pub stack_details: Option<StackDetailsState>,
-    pub linear_picker_context: LinearPickerContext,
+    /// The import picker's tab. Kept while the picker is closed, so it
+    /// reopens on the tab it was left on.
     pub picker_tab: ImportSource,
-    pub link_picker: Option<LinkPickerState>,
-    pub debug_inspector_json: Option<String>,
-    pub debug_inspector_scroll: usize,
     pub update_available: bool,
     /// Latest backup worker status; only warnings render.
     pub backup: crate::backup::schedule::BackupIndicator,
@@ -2436,15 +2431,10 @@ impl App {
             focused_project: focused_id,
             focused_swimlane: 0,
             sidebar: None,
-            input_mode: InputMode::Normal,
+            overlay: Overlay::None,
             search_query: String::new(),
-            confirm_message: None,
-            pending_confirm: None,
             queued_force_archives: Vec::new(),
             queued_force_prunes: Vec::new(),
-            confirm_return_mode: InputMode::Normal,
-            dialog: None,
-            prune_dialog: None,
             should_quit: false,
             close_window_requested: false,
             message: None,
@@ -2456,13 +2446,7 @@ impl App {
             spinner_tick: 0,
             launches: HashMap::new(),
             session_resets: HashSet::new(),
-            linear_picker: None,
-            stack_details: None,
-            linear_picker_context: LinearPickerContext::Import,
             picker_tab: ImportSource::Linear,
-            link_picker: None,
-            debug_inspector_json: None,
-            debug_inspector_scroll: 0,
             update_available: false,
             backup: Default::default(),
             backup_manual_pending: false,
@@ -2479,10 +2463,8 @@ impl App {
     pub fn enable_sidebar(&mut self) {
         if self.projects.len() > 1 {
             self.sidebar = Some(SidebarState {
-                visible: false,
                 selected: 0,
                 swimlanes: vec![self.focused_project.clone()],
-                rename: None,
             });
         }
     }
@@ -2982,8 +2964,7 @@ impl App {
             github_available,
         );
         state.target_column = Some(column);
-        self.dialog = Some(state);
-        self.input_mode = InputMode::Dialog;
+        self.overlay = Overlay::Dialog(Box::new(state));
     }
 
     /// `lost_sessions` is filled in afterwards by `handler::open_edit_dialog`.
@@ -2996,13 +2977,7 @@ impl App {
             p.linear_available,
             github_available,
         );
-        self.dialog = Some(dialog);
-        self.input_mode = InputMode::Dialog;
-    }
-
-    pub fn close_dialog(&mut self) {
-        self.dialog = None;
-        self.input_mode = InputMode::Normal;
+        self.overlay = Overlay::Dialog(Box::new(dialog));
     }
 
     pub fn open_prune_dialog(&mut self, ctx: &ActionContext) {
@@ -3011,66 +2986,68 @@ impl App {
             self.set_message("No worktrees to prune");
             return;
         }
-        self.prune_dialog = Some(PruneDialogState::new(ctx.project_id.clone(), candidates));
-        self.input_mode = InputMode::PruneDialog;
+        self.overlay =
+            Overlay::PruneDialog(PruneDialogState::new(ctx.project_id.clone(), candidates));
     }
 
-    pub fn close_prune_dialog(&mut self) {
-        self.prune_dialog = None;
-        self.input_mode = InputMode::Normal;
-    }
-
+    /// Open the picker to create a card from what is picked.
     pub fn open_import_picker(&mut self, ctx: &ActionContext) {
-        self.open_import_picker_with_context(LinearPickerContext::Import, ctx);
+        if self.choose_picker_tab(true, ctx) {
+            self.show_picker(PickerPurpose::Import);
+        }
     }
 
-    pub fn open_import_picker_with_context(
-        &mut self,
-        context: LinearPickerContext,
-        ctx: &ActionContext,
-    ) {
-        let tabs = self.picker_tabs_for(self.context_project(ctx), context);
+    /// Open the picker over the issue dialog, to attach what is picked to it.
+    pub fn open_attach_picker(&mut self, ctx: &ActionContext) {
+        let Overlay::Dialog(dialog) = &self.overlay else {
+            return;
+        };
+        let projects_allowed = dialog.kind.links_linear_projects();
+        if !self.choose_picker_tab(projects_allowed, ctx) {
+            return;
+        }
+        if let Some(dialog) = self.take_dialog() {
+            self.show_picker(PickerPurpose::Attach(dialog));
+        }
+    }
+
+    /// Keep the remembered tab when it has something to pick, else move to
+    /// the first that does. False, with a warning, when none does.
+    fn choose_picker_tab(&mut self, projects_allowed: bool, ctx: &ActionContext) -> bool {
+        let project = self.context_project(ctx);
+        let tabs = Self::picker_tabs_for(project, projects_allowed);
         let Some(&first_tab) = tabs.first() else {
-            if self.context_project(ctx).linear_available {
+            if project.linear_available {
                 self.set_warning("No issues loaded yet");
             } else {
                 self.set_warning("No import sources available");
             }
-            return;
+            return false;
         };
-
         if !tabs.contains(&self.picker_tab) {
             self.picker_tab = first_tab;
         }
-
-        self.message = None;
-        self.linear_picker_context = context;
-        self.linear_picker = Some(LinearPickerState {
-            search: String::new(),
-            selected: 0,
-        });
-        self.input_mode = InputMode::LinearPicker;
+        true
     }
 
-    pub fn close_linear_picker(&mut self) {
-        self.linear_picker = None;
-        if self.linear_picker_context == LinearPickerContext::Attach && self.dialog.is_some() {
-            self.input_mode = InputMode::Dialog;
-        } else {
-            self.input_mode = InputMode::Normal;
-        }
-        self.linear_picker_context = LinearPickerContext::Import;
+    fn show_picker(&mut self, purpose: PickerPurpose) {
+        self.message = None;
+        self.overlay = Overlay::ImportPicker(LinearPickerState {
+            search: String::new(),
+            selected: 0,
+            purpose,
+        });
     }
 
     pub fn filtered_linear_issues(&self) -> Vec<&LinearIssue> {
-        let Some(picker) = &self.linear_picker else {
+        let Some(picker) = self.import_picker() else {
             return Vec::new();
         };
         self.active_project().filtered_linear_issues(picker)
     }
 
     pub fn filtered_linear_projects(&self) -> Vec<&LinearProject> {
-        let Some(picker) = &self.linear_picker else {
+        let Some(picker) = self.import_picker() else {
             return Vec::new();
         };
         self.active_project().filtered_linear_projects(picker)
@@ -3078,23 +3055,19 @@ impl App {
 
     /// Tabs the open picker can show, in display order.
     pub fn picker_tabs(&self) -> Vec<ImportSource> {
-        self.picker_tabs_for(self.active_project(), self.linear_picker_context)
+        let Some(picker) = self.import_picker() else {
+            return Vec::new();
+        };
+        let projects_allowed = match &picker.purpose {
+            PickerPurpose::Import => true,
+            PickerPurpose::Attach(dialog) => dialog.kind.links_linear_projects(),
+        };
+        Self::picker_tabs_for(self.active_project(), projects_allowed)
     }
 
     /// Sources with something to pick. Projects can only be attached from an
     /// orchestrator's dialog, since only orchestrators carry project links.
-    fn picker_tabs_for(
-        &self,
-        project: &Project,
-        context: LinearPickerContext,
-    ) -> Vec<ImportSource> {
-        let projects_allowed = match context {
-            LinearPickerContext::Import => true,
-            LinearPickerContext::Attach => self
-                .dialog
-                .as_ref()
-                .is_some_and(|d| d.kind.links_linear_projects()),
-        };
+    fn picker_tabs_for(project: &Project, projects_allowed: bool) -> Vec<ImportSource> {
         let mut tabs = Vec::new();
         if !project.live.linear_issues.is_empty() {
             tabs.push(ImportSource::Linear);
@@ -3109,26 +3082,23 @@ impl App {
     }
 
     pub fn filtered_github_prs(&self) -> Vec<GithubPickerEntry<'_>> {
-        let Some(picker) = &self.linear_picker else {
+        let Some(picker) = self.import_picker() else {
             return Vec::new();
         };
         let project = self.active_project();
         let mut prs = project.filtered_github_prs(picker);
-        if self.linear_picker_context == LinearPickerContext::Attach {
-            if let Some(dialog) = &self.dialog {
-                let mut attached: HashSet<u32> =
-                    dialog.github_prs.iter().map(|pr| pr.number).collect();
-                if let Some(stack) = project
-                    .live
-                    .github_stacks
-                    .iter()
-                    .find(|stack| Some(stack.number) == dialog.github_stack)
-                {
-                    attached.extend(stack.pull_requests.iter().map(|pr| pr.number));
-                }
-                // Stable, so each group keeps the newest-first order.
-                prs.sort_by_key(|pr| !attached.contains(&pr.number));
+        if let PickerPurpose::Attach(dialog) = &picker.purpose {
+            let mut attached: HashSet<u32> = dialog.github_prs.iter().map(|pr| pr.number).collect();
+            if let Some(stack) = project
+                .live
+                .github_stacks
+                .iter()
+                .find(|stack| Some(stack.number) == dialog.github_stack)
+            {
+                attached.extend(stack.pull_requests.iter().map(|pr| pr.number));
             }
+            // Stable, so each group keeps the newest-first order.
+            prs.sort_by_key(|pr| !attached.contains(&pr.number));
         }
         prs
     }
@@ -3138,59 +3108,13 @@ impl App {
             .filtered_github_prs()
             .iter()
             .position(|pr| pr.number == number);
-        if let (Some(picker), Some(selected)) = (&mut self.linear_picker, selected) {
+        if let (Some(picker), Some(selected)) = (self.import_picker_mut(), selected) {
             picker.selected = selected;
         }
     }
 
-    pub fn open_help(&mut self) {
-        self.input_mode = InputMode::Help;
-    }
-
-    pub fn close_help(&mut self) {
-        self.input_mode = InputMode::Normal;
-    }
-
-    pub fn open_debug_inspector(&mut self, json: String) {
-        self.debug_inspector_json = Some(json);
-        self.debug_inspector_scroll = 0;
-        self.input_mode = InputMode::DebugInspector;
-    }
-
-    pub fn close_debug_inspector(&mut self) {
-        self.debug_inspector_json = None;
-        self.debug_inspector_scroll = 0;
-        self.input_mode = InputMode::Normal;
-    }
-
-    pub fn debug_inspector_line_count(&self) -> usize {
-        self.debug_inspector_json
-            .as_ref()
-            .map(|j| j.lines().count())
-            .unwrap_or(0)
-    }
-
-    pub fn start_confirm(&mut self, message: String, action: ConfirmAction) {
-        self.confirm_return_mode = self.input_mode;
-        self.input_mode = InputMode::Confirm;
-        self.confirm_message = Some(message);
-        self.pending_confirm = Some(action);
-    }
-
-    pub fn cancel_confirm(&mut self) {
-        self.input_mode = self.confirm_return_mode;
-        self.confirm_message = None;
-        self.pending_confirm = None;
-    }
-
-    pub fn take_confirm_action(&mut self) -> Option<ConfirmAction> {
-        self.input_mode = self.confirm_return_mode;
-        self.confirm_message = None;
-        self.pending_confirm.take()
-    }
-
     pub fn start_search(&mut self) {
-        self.input_mode = InputMode::Search;
+        self.overlay = Overlay::Search;
     }
 
     pub fn search_push_char(&mut self, c: char, ctx: &ActionContext) {
@@ -3213,16 +3137,12 @@ impl App {
         p.focus_first_match(&query);
     }
 
-    pub fn confirm_search(&mut self) {
-        self.input_mode = InputMode::Normal;
-    }
-
     pub fn cancel_search(&mut self) {
         self.search_query.clear();
         for project in &mut self.projects {
             project.clamp_all_rows("");
         }
-        self.input_mode = InputMode::Normal;
+        self.close_overlay();
     }
 
     pub fn clear_search(&mut self, ctx: &ActionContext) {
@@ -3323,23 +3243,17 @@ impl App {
             return;
         };
         let anchor_id = issue.id.clone();
-        self.link_picker = Some(LinkPickerState {
+        self.overlay = Overlay::LinkPicker(LinkPickerState {
             anchor_id,
             search: String::new(),
             selected: 0,
         });
-        self.input_mode = InputMode::LinkPicker;
-    }
-
-    pub fn close_link_picker(&mut self) {
-        self.link_picker = None;
-        self.input_mode = InputMode::Normal;
     }
 
     /// Candidate issues for the link picker: every other issue in the anchor's
     /// project, filtered by the picker search (matches id or title).
     pub fn link_picker_candidates(&self) -> Vec<(String, String, bool)> {
-        let Some(picker) = &self.link_picker else {
+        let Some(picker) = self.link_picker() else {
             return Vec::new();
         };
         let project = self.active_project();
@@ -3366,7 +3280,7 @@ impl App {
 
     pub fn link_picker_move_down(&mut self) {
         let count = self.link_picker_candidates().len();
-        if let Some(picker) = &mut self.link_picker {
+        if let Some(picker) = self.link_picker_mut() {
             if picker.selected + 1 < count {
                 picker.selected += 1;
             }
@@ -3374,20 +3288,20 @@ impl App {
     }
 
     pub fn link_picker_move_up(&mut self) {
-        if let Some(picker) = &mut self.link_picker {
+        if let Some(picker) = self.link_picker_mut() {
             picker.selected = picker.selected.saturating_sub(1);
         }
     }
 
     pub fn link_picker_push_char(&mut self, c: char) {
-        if let Some(picker) = &mut self.link_picker {
+        if let Some(picker) = self.link_picker_mut() {
             picker.search.push(c);
             picker.selected = 0;
         }
     }
 
     pub fn link_picker_delete_char(&mut self) {
-        if let Some(picker) = &mut self.link_picker {
+        if let Some(picker) = self.link_picker_mut() {
             picker.search.pop();
             picker.selected = 0;
         }
@@ -4271,7 +4185,6 @@ mod tests {
         app.project_mut().live.user_prs = vec![test_pr(7, "feature")];
         app.project_mut().link_filter = Some("bork-1".into());
         app.project_mut().attention_filter = true;
-        app.input_mode = InputMode::Normal;
         let ctx = app.action_context();
         assert!(footer_text(&app).contains("linked: bork-1"));
 
@@ -5646,7 +5559,7 @@ mod tests {
         app.project_mut().github_available = true;
         let ctx = app.action_context();
         app.open_import_picker(&ctx);
-        assert_eq!(app.input_mode, InputMode::LinearPicker);
+        assert_eq!(app.input_mode(), InputMode::LinearPicker);
         assert_eq!(app.picker_tab, ImportSource::GitHub);
     }
 
@@ -7033,11 +6946,11 @@ mod tests {
     fn start_search_preserves_existing_query() {
         let mut app = test_app(vec![]);
         app.search_query = "fix".to_string();
-        app.confirm_search();
-        assert_eq!(app.input_mode, InputMode::Normal);
+        app.close_overlay();
+        assert_eq!(app.input_mode(), InputMode::Normal);
 
         app.start_search();
-        assert_eq!(app.input_mode, InputMode::Search);
+        assert_eq!(app.input_mode(), InputMode::Search);
         assert_eq!(app.search_query, "fix", "/ should preserve existing query");
     }
 
@@ -7051,8 +6964,8 @@ mod tests {
         let ctx = app.action_context();
         app.start_search();
         app.search_push_char('f', &ctx);
-        app.confirm_search();
-        assert_eq!(app.input_mode, InputMode::Normal);
+        app.close_overlay();
+        assert_eq!(app.input_mode(), InputMode::Normal);
         assert_eq!(app.search_query, "f", "filter should remain after confirm");
     }
 
@@ -7068,7 +6981,7 @@ mod tests {
         app.search_push_char('f', &ctx);
         app.search_push_char('i', &ctx);
         app.cancel_search();
-        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.input_mode(), InputMode::Normal);
         assert!(app.search_query.is_empty());
     }
 
@@ -7214,10 +7127,10 @@ mod tests {
         let mut app = test_app(vec![]);
         let ctx = app.action_context();
         app.start_search();
-        assert_eq!(app.input_mode, InputMode::Search);
+        assert_eq!(app.input_mode(), InputMode::Search);
 
         app.search_delete_char(&ctx);
-        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.input_mode(), InputMode::Normal);
         assert!(app.search_query.is_empty());
     }
 
@@ -7229,7 +7142,7 @@ mod tests {
         app.search_push_char('f', &ctx);
         app.search_delete_char(&ctx);
 
-        assert_eq!(app.input_mode, InputMode::Search);
+        assert_eq!(app.input_mode(), InputMode::Search);
         assert!(app.search_query.is_empty());
     }
 
@@ -7316,7 +7229,7 @@ mod tests {
 
         // Start search
         app.start_search();
-        assert_eq!(app.input_mode, InputMode::Search);
+        assert_eq!(app.input_mode(), InputMode::Search);
 
         // Type query
         app.search_push_char('f', &ctx);
@@ -7330,8 +7243,8 @@ mod tests {
         );
 
         // Confirm — filter stays, back to normal
-        app.confirm_search();
-        assert_eq!(app.input_mode, InputMode::Normal);
+        app.close_overlay();
+        assert_eq!(app.input_mode(), InputMode::Normal);
         assert_eq!(app.search_query, "fix");
         let q = app.search_query.clone();
         assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 1);
@@ -7362,7 +7275,7 @@ mod tests {
 
         // Cancel — clears query, all issues back
         app.cancel_search();
-        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(app.input_mode(), InputMode::Normal);
         assert!(app.search_query.is_empty());
         assert_eq!(app.project().issues_in_column(Column::Todo, "").len(), 2);
     }
@@ -7380,7 +7293,7 @@ mod tests {
         app.search_push_char('f', &ctx);
         app.search_push_char('i', &ctx);
         app.search_push_char('x', &ctx);
-        app.confirm_search();
+        app.close_overlay();
         let q = app.search_query.clone();
         assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 2);
 
@@ -7934,8 +7847,8 @@ mod tests {
 
         let ctx = app.action_context();
         app.open_import_picker(&ctx);
-        assert_eq!(app.input_mode, InputMode::Normal);
-        assert!(app.linear_picker.is_none());
+        assert_eq!(app.input_mode(), InputMode::Normal);
+        assert!(app.import_picker().is_none());
     }
 
     #[test]
@@ -7947,8 +7860,8 @@ mod tests {
 
         let ctx = app.action_context();
         app.open_import_picker(&ctx);
-        assert_eq!(app.input_mode, InputMode::LinearPicker);
-        assert!(app.linear_picker.is_some());
+        assert_eq!(app.input_mode(), InputMode::LinearPicker);
+        assert!(app.import_picker().is_some());
     }
 
     #[test]
@@ -7960,9 +7873,9 @@ mod tests {
 
         let ctx = app.action_context();
         app.open_import_picker(&ctx);
-        app.close_linear_picker();
-        assert_eq!(app.input_mode, InputMode::Normal);
-        assert!(app.linear_picker.is_none());
+        app.close_overlay();
+        assert_eq!(app.input_mode(), InputMode::Normal);
+        assert!(app.import_picker().is_none());
     }
 
     #[test]
@@ -7998,7 +7911,7 @@ mod tests {
         let ctx = app.action_context();
         app.open_import_picker(&ctx);
 
-        if let Some(ref mut picker) = app.linear_picker {
+        if let Some(picker) = app.import_picker_mut() {
             picker.search = "add".to_string();
         }
 
@@ -8018,7 +7931,7 @@ mod tests {
         let ctx = app.action_context();
         app.open_import_picker(&ctx);
 
-        if let Some(ref mut picker) = app.linear_picker {
+        if let Some(picker) = app.import_picker_mut() {
             picker.search = "doc".to_string();
         }
 

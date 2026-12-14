@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::app::{App, InputMode};
+use crate::app::{App, Overlay};
 use crate::ui::styles;
 
 const HELP_WIDTH: u16 = 42;
@@ -122,7 +122,7 @@ fn content_height(tuicr: bool, debug: bool, multi_project: bool) -> u16 {
 }
 
 pub fn render_help(frame: &mut Frame, app: &App) {
-    if app.input_mode != InputMode::Help {
+    if !matches!(app.overlay, Overlay::Help { .. }) {
         return;
     }
 

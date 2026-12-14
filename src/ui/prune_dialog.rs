@@ -14,7 +14,7 @@ const DIALOG_WIDTH: u16 = 88;
 const MIN_HEIGHT: u16 = 10;
 
 pub fn render_prune_dialog(frame: &mut Frame, app: &App) {
-    let Some(dialog) = app.prune_dialog.as_ref() else {
+    let Some(dialog) = app.prune_dialog() else {
         return;
     };
     let loading = dialog.loading && app.is_busy_visible();
@@ -170,6 +170,7 @@ fn summarize(dialog: &PruneDialogState) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::Overlay;
     use crate::config::AppState;
     use crate::test_support::test_config;
 
@@ -181,7 +182,7 @@ mod tests {
             .collect();
         let mut dialog = PruneDialogState::new(app.active_project().id(), candidates);
         dialog.selected = 24;
-        app.prune_dialog = Some(dialog);
+        app.overlay = Overlay::PruneDialog(dialog);
 
         let screen =
             crate::ui::test_screen(100, 30, |frame| render_prune_dialog(frame, &app)).join("\n");

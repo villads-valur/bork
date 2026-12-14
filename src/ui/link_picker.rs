@@ -7,7 +7,7 @@ use crate::ui::picker::{self, Picker};
 use crate::ui::styles;
 
 pub fn render_link_picker(frame: &mut Frame, app: &App) {
-    let Some(state) = &app.link_picker else {
+    let Some(state) = app.link_picker() else {
         return;
     };
 

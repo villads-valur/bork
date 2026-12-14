@@ -29,8 +29,7 @@ pub fn render(frame: &mut Frame, app: &App) {
 
     status_bar::render_header(frame, app, vertical[0]);
 
-    let sidebar_visible = app.sidebar.as_ref().is_some_and(|s| s.visible);
-    let board_area = if sidebar_visible {
+    let board_area = if app.sidebar_open() {
         let horizontal = Layout::horizontal([
             Constraint::Length(sidebar::SIDEBAR_WIDTH),
             Constraint::Min(1),

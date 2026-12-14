@@ -4,18 +4,14 @@ use ratatui::text::Span;
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::app::{App, InputMode};
+use crate::app::App;
 use crate::ui::styles;
 
 const INSPECTOR_WIDTH_PCT: u16 = 80;
 const INSPECTOR_HEIGHT_PCT: u16 = 80;
 
 pub fn render_debug_inspector(frame: &mut Frame, app: &App) {
-    if app.input_mode != InputMode::DebugInspector {
-        return;
-    }
-
-    let Some(ref json) = app.debug_inspector_json else {
+    let Some(inspector) = app.debug_inspector() else {
         return;
     };
 
@@ -30,14 +26,14 @@ pub fn render_debug_inspector(frame: &mut Frame, app: &App) {
 
     let content = Rect::new(inner.x + 1, inner.y, inner.width - 1, inner.height - 1);
     let content_height = content.height as usize;
-    let total = app.debug_inspector_line_count();
+    let total = inspector.line_count();
 
     // The handler keeps the scroll inside the text. Only the viewport height
     // is known here, so the last page is pinned at render time.
     let max_scroll = total.saturating_sub(content_height);
-    let scroll = app.debug_inspector_scroll.min(max_scroll);
+    let scroll = inspector.scroll.min(max_scroll);
     frame.render_widget(
-        Paragraph::new(json.as_str())
+        Paragraph::new(inspector.json.as_str())
             .style(Style::default().fg(styles::TEXT))
             .scroll((scroll.min(u16::MAX as usize) as u16, 0)),
         content,
@@ -67,7 +63,7 @@ mod tests {
         let mut app = App::new(test_config(), AppState::default());
         let json: Vec<String> = (1..=line_count).map(|n| format!("line {n};")).collect();
         app.open_debug_inspector(json.join("\n"));
-        app.debug_inspector_scroll = scroll;
+        app.debug_inspector_mut().unwrap().scroll = scroll;
         crate::ui::test_screen(60, 20, |frame| render_debug_inspector(frame, &app)).join("\n")
     }
 

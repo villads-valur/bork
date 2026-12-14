@@ -30,6 +30,7 @@ pub const KIND_ORDER: [IssueKind; 3] = [
     IssueKind::NonAgentic,
 ];
 
+#[derive(Debug)]
 pub struct DialogState {
     pub kind: IssueKind,
     /// Always a single line. Read it with `title_text`.

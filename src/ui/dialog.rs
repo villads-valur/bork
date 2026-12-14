@@ -27,9 +27,8 @@ const ROOMY_HEIGHT: u16 = 20;
 const PROMPT_VISIBLE_LINES: u16 = 12;
 
 pub fn render_dialog(frame: &mut Frame, app: &App) {
-    let dialog = match &app.dialog {
-        Some(d) => d,
-        None => return,
+    let Some(dialog) = app.dialog() else {
+        return;
     };
 
     let width = (frame.area().width * 60 / 100).clamp(DIALOG_MIN_WIDTH, DIALOG_MAX_WIDTH);
@@ -394,7 +393,7 @@ fn render_tag_field(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::DialogState;
+    use crate::app::{DialogState, Overlay};
     use crate::config::AppState;
     use crate::test_support::{test_config, test_issue_titled};
     use crate::types::{AgentKind, Column, LinkedGithubPr};
@@ -518,7 +517,7 @@ mod tests {
 
     fn app_with_dialog(dialog: DialogState) -> App {
         let mut app = App::new(test_config(), AppState::default());
-        app.dialog = Some(dialog);
+        app.overlay = Overlay::Dialog(Box::new(dialog));
         app
     }
 
