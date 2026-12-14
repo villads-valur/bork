@@ -42,9 +42,7 @@ pub fn render_board(
             Color::DarkGray
         };
         let name_style = if is_focused_lane {
-            Style::default()
-                .fg(styles::ACCENT)
-                .add_modifier(Modifier::BOLD)
+            styles::accent_bold()
         } else {
             Style::default().fg(Color::DarkGray)
         };
@@ -124,17 +122,56 @@ fn render_column(
     let selected_row = project.selected_row[column.index()];
     let card_h = effective_card_height(card_size);
 
-    let border_style = styles::card_border_style(is_selected_col, false);
-    let title_style = styles::column_header_style(is_selected_col);
-    let title = format!(" {} ({}) ", column, count);
+    let border_style = styles::card_border_style(is_selected_col, false, false);
+    let title = Span::styled(
+        format!(" {} ({}) ", column, count),
+        styles::column_header_style(is_selected_col),
+    );
 
-    let block = Block::default()
+    let mut block = Block::default()
         .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(Span::styled(title, title_style));
-
+        .border_style(border_style);
     let inner = block.inner(area);
-    frame.render_widget(block, area);
+
+    let max_cards = (inner.height / card_h) as usize;
+    let hidden_above = (selected_row + 1).saturating_sub(max_cards).min(count);
+    let hidden_below = count.saturating_sub(hidden_above + max_cards);
+
+    // The hidden-card counts sit on the border, so they never take a row
+    // from the cards.
+    let count_label = |arrow: char, hidden: usize, short: bool| {
+        let text = if short {
+            format!(" {arrow}{hidden} ")
+        } else {
+            format!(" {arrow} {hidden} more ")
+        };
+        Line::styled(text, styles::dim_style())
+    };
+    let border_width = inner.width as usize;
+    let mut above =
+        (max_cards > 0 && hidden_above > 0).then(|| count_label('\u{2191}', hidden_above, false));
+    let mut below =
+        (max_cards > 0 && hidden_below > 0).then(|| count_label('\u{2193}', hidden_below, false));
+    let above_on_top = above
+        .as_ref()
+        .is_some_and(|label| title.width() + label.width() < border_width);
+    if let (false, Some(long_above), Some(long_below)) = (above_on_top, &above, &below) {
+        if long_above.width() + long_below.width() > border_width {
+            above = Some(count_label('\u{2191}', hidden_above, true));
+            below = Some(count_label('\u{2193}', hidden_below, true));
+        }
+    }
+    if let Some(above) = above {
+        block = if above_on_top {
+            block.title_top(above.right_aligned())
+        } else {
+            block.title_bottom(above)
+        };
+    }
+    if let Some(below) = below {
+        block = block.title_bottom(below.right_aligned());
+    }
+    frame.render_widget(block.title(title), area);
 
     if inner.height == 0 || inner.width == 0 || count == 0 {
         if count == 0 {
@@ -147,43 +184,12 @@ fn render_column(
         return;
     }
 
-    let max_cards = (inner.height / card_h) as usize;
-    if max_cards == 0 {
-        return;
-    }
-
-    let viewport_start = if selected_row < max_cards {
-        0
-    } else {
-        selected_row - max_cards + 1
-    };
-    let viewport_end = (viewport_start + max_cards).min(count);
-
-    let has_above = viewport_start > 0;
-    let has_below = viewport_end < count;
-
-    let mut y_offset = 0u16;
-
-    if has_above {
-        let indicator = Line::from(Span::styled(
-            format!("  {} more above", viewport_start),
-            styles::dim_style(),
-        ));
-        let indicator_area = Rect::new(inner.x, inner.y, inner.width, 1);
-        frame.render_widget(Paragraph::new(indicator), indicator_area);
-        y_offset += 1;
-    }
-
     for (visible_idx, (_global_idx, issue)) in
-        issues[viewport_start..viewport_end].iter().enumerate()
+        issues.iter().skip(hidden_above).take(max_cards).enumerate()
     {
-        let card_y = inner.y + y_offset + (visible_idx as u16 * card_h);
-        if card_y + card_h > inner.y + inner.height {
-            break;
-        }
-
+        let card_y = inner.y + visible_idx as u16 * card_h;
         let card_area = Rect::new(inner.x, card_y, inner.width, card_h);
-        let is_selected = is_selected_col && (viewport_start + visible_idx) == selected_row;
+        let is_selected = is_selected_col && (hidden_above + visible_idx) == selected_row;
         let marked = project.marked_issues.contains(&issue.id.to_lowercase());
 
         let pr = project.pr_for(issue);
@@ -204,15 +210,79 @@ fn render_column(
 
         card::render_card(frame, &ctx, card_area, card_size);
     }
+}
 
-    if has_below {
-        let remaining = count - viewport_end;
-        let indicator_y = inner.y + inner.height - 1;
-        let indicator = Line::from(Span::styled(
-            format!("  {} more below", remaining),
-            styles::dim_style(),
-        ));
-        let indicator_area = Rect::new(inner.x, indicator_y, inner.width, 1);
-        frame.render_widget(Paragraph::new(indicator), indicator_area);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppState;
+    use crate::test_support::{test_config, test_issue};
+
+    fn column_rows(issue_count: usize, selected_row: usize, height: u16) -> Vec<String> {
+        column_rows_at(40, issue_count, selected_row, height)
+    }
+
+    fn column_rows_at(
+        width: u16,
+        issue_count: usize,
+        selected_row: usize,
+        height: u16,
+    ) -> Vec<String> {
+        let issues = (1..=issue_count)
+            .map(|n| test_issue(&format!("bork-{n}"), Column::Todo))
+            .collect();
+        let state = AppState {
+            issues,
+            ..AppState::default()
+        };
+        let mut project = Project::new(test_config(), state);
+        project.selected_row[Column::Todo.index()] = selected_row;
+
+        crate::ui::test_screen(width, height, |frame| {
+            render_column(
+                frame,
+                &project,
+                Column::Todo,
+                frame.area(),
+                true,
+                CardSize::Full,
+                "",
+            )
+        })
+    }
+
+    #[test]
+    fn selected_card_stays_visible_when_cards_fill_the_column_exactly() {
+        // Inner height 28 fits exactly four full cards.
+        let rows = column_rows(6, 4, 30);
+        let text = rows.join("\n");
+        for visible in ["bork-2", "bork-3", "bork-4", "bork-5"] {
+            assert!(text.contains(visible), "{visible} missing:\n{text}");
+        }
+        assert!(!text.contains("bork-1 ") && !text.contains("bork-6"));
+    }
+
+    #[test]
+    fn hidden_card_counts_sit_on_the_column_border() {
+        let rows = column_rows(6, 4, 30);
+        assert!(rows[0].contains("\u{2191} 1 more"), "{}", rows[0]);
+        assert!(rows[29].contains("\u{2193} 1 more"), "{}", rows[29]);
+        // The last card keeps its own bottom border.
+        assert!(rows[28].starts_with("\u{2502}\u{2514}"), "{}", rows[28]);
+    }
+
+    #[test]
+    fn both_counts_stay_readable_on_a_narrow_column() {
+        // A quarter of an 80-column board: the long labels would overlap.
+        let rows = column_rows_at(20, 6, 4, 30);
+        assert!(!rows[0].contains('\u{2191}'), "{}", rows[0]);
+        assert!(rows[29].contains(" \u{2191}1 "), "{}", rows[29]);
+        assert!(rows[29].contains(" \u{2193}1 "), "{}", rows[29]);
+    }
+
+    #[test]
+    fn no_counts_when_every_card_fits() {
+        let text = column_rows(2, 0, 30).join("\n");
+        assert!(!text.contains("more"), "{text}");
     }
 }
