@@ -1964,6 +1964,7 @@ pub struct PruneDialogState {
     pub candidates: Vec<PruneCandidate>,
     pub selected: usize,
     pub error: Option<String>,
+    pub loading: bool,
 }
 
 impl PruneDialogState {
@@ -1973,6 +1974,31 @@ impl PruneDialogState {
             candidates,
             selected: 0,
             error: None,
+            loading: false,
+        }
+    }
+
+    pub fn unknown_status_names(&self) -> Vec<String> {
+        self.candidates
+            .iter()
+            .filter(|c| c.status.is_none())
+            .map(|c| c.worktree.clone())
+            .collect()
+    }
+
+    pub fn apply_statuses(&mut self, mut statuses: HashMap<String, WorktreeStatus>) {
+        self.loading = false;
+        for candidate in &mut self.candidates {
+            if candidate.status.is_some() {
+                continue;
+            }
+            let Some(status) = statuses.remove(&candidate.worktree) else {
+                continue;
+            };
+            candidate.status = Some(status);
+            if !candidate.touched {
+                candidate.action = candidate.default_action();
+            }
         }
     }
 
@@ -1996,6 +2022,7 @@ impl PruneDialogState {
             PruneAction::Keep => PruneAction::Remove,
             PruneAction::Remove => PruneAction::Keep,
         };
+        candidate.touched = true;
         self.error = None;
     }
 
@@ -2010,6 +2037,7 @@ impl PruneDialogState {
     fn set_all(&mut self, action: PruneAction) {
         for candidate in &mut self.candidates {
             candidate.action = action;
+            candidate.touched = true;
         }
         self.error = None;
     }

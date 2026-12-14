@@ -1097,6 +1097,7 @@ pub fn archive_issue(
         saved.move_to_column(Column::Done, now_epoch());
     }
     config::save_state(&state, project_root)?;
+    worktree::empty_trash(project_root);
 
     Ok(ArchiveReport {
         issue_id: issue.id,
