@@ -136,7 +136,6 @@ fn render_column(
     let max_cards = (inner.height / card_h) as usize;
     let hidden_above = (selected_row + 1).saturating_sub(max_cards).min(count);
     let hidden_below = count.saturating_sub(hidden_above + max_cards);
-    let shows_cards = max_cards > 0;
 
     // The hidden-card counts sit on the border, so they never take a row
     // from the cards.
@@ -149,26 +148,28 @@ fn render_column(
         Line::styled(text, styles::dim_style())
     };
     let border_width = inner.width as usize;
-    let shows_above = shows_cards && hidden_above > 0;
-    let shows_below = shows_cards && hidden_below > 0;
-    let above_fits_top =
-        title.width() + count_label('\u{2191}', hidden_above, false).width() < border_width;
-    let above_on_bottom = shows_above && !above_fits_top;
-    // Both counts on the bottom border use the short form when the long
-    // ones would overlap.
-    let short = above_on_bottom
-        && shows_below
-        && count_label('\u{2191}', hidden_above, false).width()
-            + count_label('\u{2193}', hidden_below, false).width()
-            > border_width;
-    if shows_above && above_fits_top {
-        block = block.title_top(count_label('\u{2191}', hidden_above, false).right_aligned());
+    let mut above =
+        (max_cards > 0 && hidden_above > 0).then(|| count_label('\u{2191}', hidden_above, false));
+    let mut below =
+        (max_cards > 0 && hidden_below > 0).then(|| count_label('\u{2193}', hidden_below, false));
+    let above_on_top = above
+        .as_ref()
+        .is_some_and(|label| title.width() + label.width() < border_width);
+    if let (false, Some(long_above), Some(long_below)) = (above_on_top, &above, &below) {
+        if long_above.width() + long_below.width() > border_width {
+            above = Some(count_label('\u{2191}', hidden_above, true));
+            below = Some(count_label('\u{2193}', hidden_below, true));
+        }
     }
-    if above_on_bottom {
-        block = block.title_bottom(count_label('\u{2191}', hidden_above, short));
+    if let Some(above) = above {
+        block = if above_on_top {
+            block.title_top(above.right_aligned())
+        } else {
+            block.title_bottom(above)
+        };
     }
-    if shows_below {
-        block = block.title_bottom(count_label('\u{2193}', hidden_below, short).right_aligned());
+    if let Some(below) = below {
+        block = block.title_bottom(below.right_aligned());
     }
     frame.render_widget(block.title(title), area);
 
