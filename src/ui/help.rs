@@ -1,7 +1,7 @@
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::{App, InputMode};
@@ -33,7 +33,7 @@ const PROJECTS_SECTION: Section = Section {
         ("Shift+J / K", "Move project (sidebar)"),
         ("Shift+R", "Rename project (sidebar)"),
         ("Shift+D", "Remove from list (sidebar)"),
-        ("Tab / S-Tab", "Switch swimlane focus"),
+        ("Ctrl+j / k", "Swimlane below / above"),
     ],
 };
 
@@ -126,31 +126,11 @@ pub fn render_help(frame: &mut Frame, app: &App) {
         return;
     }
 
-    let area = frame.area();
     let debug = app.active_project().config.debug;
     let tuicr = app.active_project().tuicr_available;
     let multi_project = app.sidebar.is_some();
-    let width = HELP_WIDTH.min(area.width);
-    let height = (content_height(tuicr, debug, multi_project) + 2).min(area.height); // +2 for border
-    let x = area.width.saturating_sub(width) / 2;
-    let y = area.height.saturating_sub(height) / 2;
-
-    let popup_area = Rect::new(x, y, width, height);
-
-    frame.render_widget(Clear, popup_area);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(styles::ACCENT))
-        .title(Span::styled(
-            " Keybindings ",
-            Style::default()
-                .fg(styles::ACCENT)
-                .add_modifier(Modifier::BOLD),
-        ));
-
-    let inner = block.inner(popup_area);
-    frame.render_widget(block, popup_area);
+    let height = content_height(tuicr, debug, multi_project) + 2; // +2 for border
+    let inner = styles::popup(frame, "Keybindings", HELP_WIDTH, height);
 
     if inner.height < 5 || inner.width < 10 {
         return;
@@ -197,9 +177,9 @@ pub fn render_help(frame: &mut Frame, app: &App) {
             let line = Line::from(vec![
                 Span::styled(
                     format!("  {:<width$}", key, width = KEY_COL_WIDTH),
-                    styles::statusbar_key_style(),
+                    styles::accent_bold(),
                 ),
-                Span::styled(*desc, styles::statusbar_desc_style()),
+                Span::styled(*desc, styles::dim_style()),
             ]);
             frame.render_widget(
                 Paragraph::new(line),
@@ -209,12 +189,8 @@ pub fn render_help(frame: &mut Frame, app: &App) {
         }
     }
 
-    let footer = Line::from(vec![
-        Span::styled("  Esc", styles::statusbar_key_style()),
-        Span::styled(" to close", styles::statusbar_desc_style()),
-    ]);
     frame.render_widget(
-        Paragraph::new(footer),
-        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+        Paragraph::new(styles::key_hints(&[("Esc", "close")])),
+        Rect::new(inner.x + 2, inner.y + inner.height - 1, inner.width - 2, 1),
     );
 }

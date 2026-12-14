@@ -5,6 +5,7 @@ pub mod dialog;
 pub mod help;
 pub mod linear_picker;
 pub mod link_picker;
+pub mod picker;
 pub mod prune_dialog;
 pub mod sidebar;
 pub mod stack_details;
@@ -73,4 +74,17 @@ pub fn render(frame: &mut Frame, app: &App) {
     stack_details::render(frame, app);
     help::render_help(frame, app);
     debug_inspector::render_debug_inspector(frame, app);
+}
+
+/// Draws onto a `width` x `height` test terminal and returns the screen as
+/// one string per row. Use it for every render test.
+#[cfg(test)]
+pub(crate) fn test_screen(width: u16, height: u16, draw: impl FnOnce(&mut Frame)) -> Vec<String> {
+    let mut terminal =
+        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+    terminal.draw(draw).unwrap();
+    let buffer = terminal.backend().buffer();
+    (0..height)
+        .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
+        .collect()
 }

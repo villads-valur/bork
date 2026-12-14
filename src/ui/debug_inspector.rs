@@ -1,7 +1,7 @@
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
-use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::style::Style;
+use ratatui::text::Span;
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::{App, InputMode};
@@ -20,55 +20,28 @@ pub fn render_debug_inspector(frame: &mut Frame, app: &App) {
     };
 
     let area = frame.area();
-    let width = (area.width * INSPECTOR_WIDTH_PCT / 100)
-        .max(40)
-        .min(area.width);
-    let height = (area.height * INSPECTOR_HEIGHT_PCT / 100)
-        .max(10)
-        .min(area.height);
-    let x = area.width.saturating_sub(width) / 2;
-    let y = area.height.saturating_sub(height) / 2;
-
-    let popup_area = Rect::new(x, y, width, height);
-
-    frame.render_widget(Clear, popup_area);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(styles::ACCENT))
-        .title(Span::styled(
-            " Debug: Issue ",
-            Style::default()
-                .fg(styles::ACCENT)
-                .add_modifier(Modifier::BOLD),
-        ));
-
-    let inner = block.inner(popup_area);
-    frame.render_widget(block, popup_area);
+    let width = (area.width * INSPECTOR_WIDTH_PCT / 100).max(40);
+    let height = (area.height * INSPECTOR_HEIGHT_PCT / 100).max(10);
+    let inner = styles::popup(frame, "Debug: Issue", width, height);
 
     if inner.height < 3 || inner.width < 10 {
         return;
     }
 
-    let content_height = inner.height.saturating_sub(1) as usize; // reserve last row for footer
-    let lines: Vec<&str> = json.lines().collect();
-    let total = lines.len();
+    let content = Rect::new(inner.x + 1, inner.y, inner.width - 1, inner.height - 1);
+    let content_height = content.height as usize;
+    let total = app.debug_inspector_line_count();
 
+    // The handler keeps the scroll inside the text. Only the viewport height
+    // is known here, so the last page is pinned at render time.
     let max_scroll = total.saturating_sub(content_height);
     let scroll = app.debug_inspector_scroll.min(max_scroll);
-
-    let visible = &lines[scroll..total.min(scroll + content_height)];
-
-    for (i, line_text) in visible.iter().enumerate() {
-        let line = Line::from(Span::styled(
-            format!(" {}", line_text),
-            Style::default().fg(styles::TEXT),
-        ));
-        frame.render_widget(
-            Paragraph::new(line),
-            Rect::new(inner.x, inner.y + i as u16, inner.width, 1),
-        );
-    }
+    frame.render_widget(
+        Paragraph::new(json.as_str())
+            .style(Style::default().fg(styles::TEXT))
+            .scroll((scroll.min(u16::MAX as usize) as u16, 0)),
+        content,
+    );
 
     let scroll_indicator = if total > content_height {
         format!(" [{}/{}]", scroll + 1, max_scroll + 1)
@@ -76,15 +49,50 @@ pub fn render_debug_inspector(frame: &mut Frame, app: &App) {
         String::new()
     };
 
-    let footer = Line::from(vec![
-        Span::styled(" Esc", styles::statusbar_key_style()),
-        Span::styled(":close  ", styles::statusbar_desc_style()),
-        Span::styled("j/k", styles::statusbar_key_style()),
-        Span::styled(":scroll", styles::statusbar_desc_style()),
-        Span::styled(scroll_indicator, styles::dim_style()),
-    ]);
+    let mut footer = styles::key_hints(&[("Esc", "close"), ("j/k", "scroll")]);
+    footer.push_span(Span::styled(scroll_indicator, styles::dim_style()));
     frame.render_widget(
         Paragraph::new(footer),
-        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+        Rect::new(inner.x + 1, inner.y + inner.height - 1, inner.width - 1, 1),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppState;
+    use crate::test_support::test_config;
+
+    fn inspector_screen(line_count: usize, scroll: usize) -> String {
+        let mut app = App::new(test_config(), AppState::default());
+        let json: Vec<String> = (1..=line_count).map(|n| format!("line {n};")).collect();
+        app.open_debug_inspector(json.join("\n"));
+        app.debug_inspector_scroll = scroll;
+        crate::ui::test_screen(60, 20, |frame| render_debug_inspector(frame, &app)).join("\n")
+    }
+
+    #[test]
+    fn scrolls_to_the_requested_line() {
+        // 80% of 20 rows is 16, minus the border and footer leaves 13 lines.
+        let screen = inspector_screen(40, 5);
+        assert!(
+            screen.contains("line 6;") && !screen.contains("line 5;"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("line 18;") && !screen.contains("line 19;"),
+            "{screen}"
+        );
+        assert!(screen.contains("Esc:close  j/k:scroll [6/28]"), "{screen}");
+    }
+
+    #[test]
+    fn a_scroll_past_the_last_page_shows_the_last_page() {
+        let screen = inspector_screen(40, 39);
+        assert!(
+            screen.contains("line 28;") && screen.contains("line 40;"),
+            "{screen}"
+        );
+        assert!(screen.contains("[28/28]"), "{screen}");
+    }
 }
