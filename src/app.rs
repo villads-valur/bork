@@ -523,15 +523,17 @@ impl Project {
         if !issue.rolled_up {
             return None;
         }
-        let hidden = self
-            .with_rolled_up_groups(|groups| groups.get(&issue.id.to_lowercase()).cloned())
-            .filter(|hidden| !hidden.is_empty())?;
-        let need_you = self
-            .issues
-            .iter()
-            .filter(|other| hidden.contains(&other.id.to_lowercase()) && self.needs_you(other))
-            .count();
-        Some((hidden.len(), need_you))
+        self.with_rolled_up_groups(|groups| {
+            let hidden = groups
+                .get(&issue.id.to_lowercase())
+                .filter(|hidden| !hidden.is_empty())?;
+            let need_you = self
+                .issues
+                .iter()
+                .filter(|other| hidden.contains(&other.id.to_lowercase()) && self.needs_you(other))
+                .count();
+            Some((hidden.len(), need_you))
+        })
     }
 
     /// Returns the status message to show.
@@ -9626,6 +9628,13 @@ mod tests {
         ])
     }
 
+    fn link(project: &mut Project, a: &str, b: &str) {
+        for (from, to) in [(a, b), (b, a)] {
+            let issue = project.issues.iter_mut().find(|i| i.id == from).unwrap();
+            issue.linked_issues.push(to.to_string());
+        }
+    }
+
     fn visible_ids(app: &App, query: &str) -> Vec<String> {
         app.active_project()
             .issues_in_column(Column::Todo, query)
@@ -9697,8 +9706,7 @@ mod tests {
     fn showing_one_of_two_rolled_up_orchestrators_names_the_one_still_hiding() {
         let mut app = roll_up_app();
         let project = app.project_mut();
-        project.issues[1].linked_issues.push("bork-4".into());
-        project.issues[3].linked_issues.push("bork-2".into());
+        link(project, "bork-2", "bork-4");
         project.issues[0].rolled_up = true;
         project.issues[3].rolled_up = true;
 
@@ -9732,9 +9740,7 @@ mod tests {
         let mut app = roll_up_app();
         let _ = app.project_mut().toggle_roll_up("");
 
-        let project = app.project_mut();
-        project.issues[4].linked_issues = vec!["bork-1".into()];
-        project.issues[0].linked_issues.push("bork-5".into());
+        link(app.project_mut(), "bork-5", "bork-1");
 
         assert_eq!(visible_ids(&app, ""), ["bork-1", "bork-4", "bork-6"]);
     }
@@ -9745,8 +9751,7 @@ mod tests {
         let project = app.project_mut();
         let _ = project.toggle_roll_up("");
         project.marked_issues.insert("bork-5".into());
-        project.issues[4].linked_issues = vec!["bork-1".into()];
-        project.issues[0].linked_issues.push("bork-5".into());
+        link(project, "bork-5", "bork-1");
 
         project.drop_marks_hidden_by_roll_up("");
 

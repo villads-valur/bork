@@ -113,28 +113,22 @@ pub fn linked_component(issues: &[Issue], anchor: &str) -> HashSet<String> {
 }
 
 /// Lowercased ids a rolled-up `orchestrator` hides: everything reachable from
-/// it through links without passing another orchestrator. Issues spawned by a
-/// sub-issue link to that sub-issue, so direct links alone would miss them.
-/// Links are symmetric, so going through a sub-orchestrator would also lead
-/// back up to its parent's issues.
-pub fn rolled_up_group(issues: &[Issue], orchestrator: &Issue) -> HashSet<String> {
+/// it through links without passing an orchestrator. A sub-issue's own spawns
+/// link only to that sub-issue, and links are symmetric, so going through a
+/// sub-orchestrator would lead back up to its parent's issues.
+pub fn rolled_up_group<'a>(issues: &'a [Issue], orchestrator: &'a Issue) -> HashSet<String> {
     let by_id: HashMap<String, &Issue> = issues.iter().map(|i| (i.id.to_lowercase(), i)).collect();
+    let lowercased = |ids: &'a [String]| ids.iter().map(|id| id.to_lowercase());
     let mut group = HashSet::new();
-    let mut queue: Vec<String> = vec![orchestrator.id.to_lowercase()];
+    let mut queue: Vec<String> = lowercased(&orchestrator.linked_issues).collect();
     while let Some(id) = queue.pop() {
         let Some(issue) = by_id.get(&id) else {
             continue;
         };
-        let is_start = issue.id.eq_ignore_ascii_case(&orchestrator.id);
-        if !is_start && (issue.kind == IssueKind::Orchestrator || !group.insert(id)) {
+        if issue.kind == IssueKind::Orchestrator || !group.insert(id) {
             continue;
         }
-        queue.extend(
-            issue
-                .linked_issues
-                .iter()
-                .map(|linked| linked.to_lowercase()),
-        );
+        queue.extend(lowercased(&issue.linked_issues));
     }
     group
 }
