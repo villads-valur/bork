@@ -135,6 +135,7 @@ fn wait_while_suspended(suspended: &AtomicBool) {
 }
 
 const SAVE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const SESSION_RESET_QUIT_WAIT: Duration = Duration::from_secs(10);
 
 /// Merges and saves under the state lock, so a CLI write can't land in
 /// between and be overwritten.
@@ -3682,6 +3683,7 @@ fn run_tui() -> anyhow::Result<()> {
     }
 
     shared.shutdown.store(true, Ordering::Relaxed);
+    handler::finish_pending_session_resets(&mut app, &action_rx, SESSION_RESET_QUIT_WAIT);
     finish_backup_before_quit(&mut terminal, &mut app);
     let saved = flush_before_exit(&mut app);
     external::rex::stop_watching_sessions();

@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::app::{
     ActionContext, App, ConfirmAction, DialogState, ImportSource, InputMode, Launch, LaunchKey,
@@ -100,6 +101,26 @@ pub struct IssueEdit {
     pub dialog: DialogState,
     pub title: String,
     pub prompt: Option<String>,
+}
+
+const SESSION_RESETTING: &str = "Session is being reset, try again in a moment";
+
+/// At quit: a reset whose kill already started would otherwise lose its edit.
+pub fn finish_pending_session_resets(
+    app: &mut App,
+    action_rx: &mpsc::Receiver<ActionResult>,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    while !app.session_resets.is_empty() {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let Ok(result) = action_rx.recv_timeout(wait) else {
+            return;
+        };
+        if let Some(reset) = result.session_reset {
+            finish_session_reset(app, reset);
+        }
+    }
 }
 
 pub struct SessionReset {
@@ -966,6 +987,16 @@ fn handle_normal(
                 return PostAction::None;
             }
 
+            // Before the live-session check: the session being killed still
+            // counts as alive until the next poll.
+            if app
+                .session_resets
+                .contains(&LaunchKey::new(&ctx.project_id, &issue.id))
+            {
+                app.set_message(SESSION_RESETTING);
+                return PostAction::None;
+            }
+
             let session_name = issue.session_name(&app.context_project(ctx).config.project_name);
             let popup_title = issue.popup_title();
 
@@ -980,15 +1011,10 @@ fn handle_normal(
                 return PostAction::None;
             }
 
-            let key = LaunchKey::new(&ctx.project_id, &issue.id);
             let config = app.context_project(ctx).config.clone();
             let started = spawn_launches(app, ch, &ctx.project_id, vec![issue], config, open_popup);
             if started == 0 {
-                app.set_message(if app.session_resets.contains(&key) {
-                    "Session is being reset, try again in a moment"
-                } else {
-                    "Session launch already in progress"
-                });
+                app.set_message("Session launch already in progress");
                 return PostAction::None;
             }
 
@@ -1632,6 +1658,15 @@ fn open_edit_dialog(
     index: usize,
     ctx: &ActionContext,
 ) {
+    // The pending edit is applied whole when the kill ends, so a second edit
+    // saved meanwhile would be overwritten.
+    if app
+        .session_resets
+        .contains(&LaunchKey::new(&ctx.project_id, &issue.id))
+    {
+        app.set_message(SESSION_RESETTING);
+        return;
+    }
     app.open_edit_dialog(issue, index, ctx);
     if issue.sessions.is_empty() {
         return;
@@ -4920,6 +4955,14 @@ mod tests {
             "Session is being reset, try again in a moment"
         );
 
+        app.message = None;
+        handle_action(&mut app, Action::EditIssue, &ctx, &ch);
+        assert_eq!(app.input_mode, InputMode::Normal);
+        assert_eq!(
+            app.message.as_ref().unwrap().0,
+            "Session is being reset, try again in a moment"
+        );
+
         let result = action_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
@@ -4931,6 +4974,44 @@ mod tests {
             "Updated bork-1 (next launch starts a new session)"
         );
         assert!(app.session_resets.is_empty());
+    }
+
+    #[test]
+    fn quitting_during_a_session_reset_still_applies_the_edit() {
+        let mut app = test_app();
+        app.project_mut().issues.push(issue_with_two_sessions());
+        let ctx = open_dialog_on_agent_field(&mut app);
+        handle_action(&mut app, Action::DialogBackspace, &ctx, &test_channels());
+        let (action_tx, action_rx) = mpsc::channel();
+        let ch = ActionChannels {
+            action_tx: &action_tx,
+            ..test_channels()
+        };
+        handle_action(&mut app, Action::DialogSubmit, &ctx, &ch);
+
+        finish_pending_session_resets(&mut app, &action_rx, Duration::from_secs(5));
+
+        assert!(app.session_resets.is_empty());
+        assert_eq!(app.project().issues[0].current_session_id(), None);
+    }
+
+    #[test]
+    fn enter_during_a_session_reset_does_not_open_the_dying_session() {
+        let mut app = test_app();
+        app.project_mut().issues.push(issue_with_two_sessions());
+        let session_name = app.project().issues[0].session_name("bork");
+        app.project_mut().live.active_sessions.insert(session_name);
+        let key = launch_key(&app, "bork-1");
+        app.session_resets.insert(key);
+        let ctx = app.action_context();
+
+        let post = handle_action(&mut app, Action::OpenSession, &ctx, &test_channels());
+
+        assert!(matches!(post, PostAction::None));
+        assert_eq!(
+            app.message.as_ref().unwrap().0,
+            "Session is being reset, try again in a moment"
+        );
     }
 
     #[test]
