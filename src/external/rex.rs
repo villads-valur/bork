@@ -21,8 +21,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
-use crate::cloud::auth::base64;
 use crate::error::AppError;
+use crate::external::curl::base64;
+use crate::external::run::{self, RunError};
 use crate::external::{ports, process};
 use crate::types::{AgentStatus, AgentStatusInfo};
 
@@ -912,10 +913,9 @@ pub fn watch_sessions(
     std::thread::spawn(move || {
         let mut backoff = std::time::Duration::from_secs(1);
         loop {
-            let mut command = Command::new("rex");
+            let mut command = rex_command();
             command
-                .args(["--autostart=false", "events", "--all", "--json"])
-                .stdin(Stdio::null())
+                .args(["events", "--all", "--json"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
             without_inherited_fds(&mut command);
@@ -1323,20 +1323,29 @@ const REX_SPAWN_FAILED: &str = "failed to run rex";
 /// Run `rex` and return its stdout, or its stderr as the error. Never
 /// starts a Rex server: one no app shows would hide the agents in it.
 fn rex<S: AsRef<str>>(args: &[S]) -> Result<String, AppError> {
-    let output = Command::new("rex")
-        .arg("--autostart=false")
-        .args(args.iter().map(AsRef::as_ref))
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| AppError::Rex(format!("{REX_SPAWN_FAILED}: {e}")))?;
-    if !output.status.success() {
-        return Err(AppError::Rex(format!(
-            "rex {} failed: {}",
-            args.first().map(AsRef::as_ref).unwrap_or(""),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    run::stdout(rex_command().args(args.iter().map(AsRef::as_ref))).map_err(|error| {
+        AppError::Rex(match &error {
+            RunError::Spawn { source, .. } => format!("{REX_SPAWN_FAILED}: {source}"),
+            RunError::Failed { stderr, .. } => format!(
+                "rex {} failed: {stderr}",
+                args.first().map(AsRef::as_ref).unwrap_or("")
+            ),
+        })
+    })
+}
+
+/// A `rex` command that never starts a Rex server and never reads the
+/// terminal.
+fn rex_command() -> Command {
+    let mut command = Command::new("rex");
+    command.arg("--autostart=false").stdin(Stdio::null());
+    command
+}
+
+/// Have a running Rex server re-read its config. Best effort: without a
+/// server, Rex reads the file when it starts.
+pub fn reload_config() {
+    let _ = rex(&["config", "reload"]);
 }
 
 #[cfg(test)]

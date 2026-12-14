@@ -2,6 +2,7 @@ mod agent_config;
 mod app;
 mod attention;
 mod backup;
+mod clock;
 mod cloud;
 mod config;
 mod dialog_state;
@@ -15,6 +16,7 @@ mod input;
 mod issue_plan;
 mod lock;
 mod ops;
+mod paths;
 mod prune;
 mod review_import;
 mod rex_sync;
@@ -498,14 +500,10 @@ fn spawn_pr_poll_worker(
 ) -> mpsc::Receiver<PrPollResult> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let remote = StdCommand::new("git")
-            .args(["config", "--get", "remote.origin.url"])
-            .current_dir(&main_worktree)
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-            .unwrap_or_default();
+        let remote =
+            external::git_stdout(&main_worktree, &["config", "--get", "remote.origin.url"])
+                .map(|url| url.trim().to_string())
+                .unwrap_or_default();
         let cache_path = main_worktree
             .parent()
             .unwrap_or(&main_worktree)

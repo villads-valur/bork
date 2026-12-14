@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Minimum on-screen time for the busy spinner. Holds the spinner visible
 /// for this long after the last in-flight action finishes so very fast
@@ -33,12 +33,7 @@ use crate::worktree::ForceRequired;
 
 pub type ProjectId = PathBuf;
 
-pub(crate) fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
+pub(crate) use crate::clock::unix_now;
 
 /// Order-independent fingerprint of a collection: hash each item on its own and
 /// XOR the results, so iteration order (e.g. `HashMap` traversal) doesn't affect
@@ -7969,7 +7964,6 @@ mod tests {
             identifier: identifier.to_string(),
             title: title.to_string(),
             url: format!("https://linear.app/test/issue/{}", identifier),
-            branch_name: format!("{}-slug", identifier.to_lowercase()),
             priority: 2,
             state_name: "In Progress".to_string(),
             team_key: "TEST".to_string(),

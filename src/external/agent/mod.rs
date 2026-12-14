@@ -13,12 +13,13 @@ use crate::types::{
     AgentKind, AgentMode, Issue, IssueKind, LinkedGithubPr, LinkedLinear, PrImportSource,
 };
 
-mod claude;
-mod codex;
+// The providers whose config dir `hooks.rs` installs into are visible to it.
+pub(crate) mod claude;
+pub(crate) mod codex;
 mod cursor;
 mod handoff;
-mod opencode;
-mod pi;
+pub(crate) mod opencode;
+pub(crate) mod pi;
 
 /// Per-provider surface behind the agent registry. One implementor per
 /// harness; `provider()` maps `AgentKind` to the matching `&'static dyn`.
@@ -781,10 +782,8 @@ fn strip_model_args(args: &[String]) -> Vec<String> {
 
 /// Generate a UUID using the system `uuidgen` command.
 pub(crate) fn generate_uuid() -> Option<String> {
-    Command::new("uuidgen")
-        .output()
+    crate::external::run::stdout(&mut Command::new("uuidgen"))
         .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
 }

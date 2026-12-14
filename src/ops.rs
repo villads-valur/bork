@@ -14,9 +14,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::agent_config;
+use crate::clock::unix_now;
 use crate::config;
 use crate::external::agent;
 use crate::types::{
@@ -73,13 +73,6 @@ fn find_deleted_index(
                 && deleted_at.is_none_or(|at| entry.deleted_at == at)
         })
         .ok_or_else(|| anyhow::anyhow!("No deleted issue '{}'", id))
-}
-
-fn now_epoch() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
 }
 
 pub struct ListOptions {
@@ -156,7 +149,7 @@ pub fn list_deleted(project_root: &Path, json: bool) -> anyhow::Result<String> {
         return Ok("No deleted issues.".to_string());
     }
 
-    let now = now_epoch();
+    let now = unix_now();
     let headers = ["ID", "TITLE", "KIND", "DELETED", "LINKS"];
     let rows: Vec<[String; 5]> = entries
         .iter()
@@ -294,7 +287,7 @@ fn create_issue_locked(project_root: &Path, opts: CreateOptions) -> anyhow::Resu
             prompt: opts.prompt,
             model: opts.model,
         },
-        now_epoch(),
+        unix_now(),
     );
 
     state.issues.push(issue.clone());
@@ -369,7 +362,7 @@ pub fn update_issue(
         issue.title = title;
     }
     if let Some(column) = opts.column {
-        issue.move_to_column(column, now_epoch());
+        issue.move_to_column(column, unix_now());
     }
     let mut session_stale = false;
     if let Some(agent_kind) = opts.agent_kind {
@@ -523,7 +516,7 @@ pub fn delete_issue(project_root: &Path, issue_id: &str) -> anyhow::Result<Issue
         &mut state.issues,
         &mut state.deleted_issues,
         idx,
-        now_epoch(),
+        unix_now(),
     );
     config::save_state(&state, project_root)?;
     Ok(removed.issue)
@@ -640,7 +633,7 @@ pub fn purge_deleted(
         PurgeTarget::All => std::mem::take(&mut state.deleted_issues),
         PurgeTarget::Expired => {
             let keep_days = config::load_config_from(project_root).keep_deleted_days;
-            take_expired(&mut state.deleted_issues, now_epoch(), keep_days)
+            take_expired(&mut state.deleted_issues, unix_now(), keep_days)
         }
     };
     if purged.is_empty() {
@@ -1033,7 +1026,7 @@ pub fn move_issues(
             skipped.push(id);
             continue;
         };
-        state.issues[idx].move_to_column(column, now_epoch());
+        state.issues[idx].move_to_column(column, unix_now());
         moved.push(state.issues[idx].clone());
     }
 
@@ -1094,7 +1087,7 @@ pub fn archive_issue(
     let mut state = config::load_state(project_root);
     if let Some(saved) = state.issues.iter_mut().find(|i| i.id == issue.id) {
         saved.worktree = None;
-        saved.move_to_column(Column::Done, now_epoch());
+        saved.move_to_column(Column::Done, unix_now());
     }
     config::save_state(&state, project_root)?;
 

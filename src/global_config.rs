@@ -28,15 +28,7 @@ pub fn global_config_dir() -> PathBuf {
 
 #[cfg(not(test))]
 fn dirs_path() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
-        return PathBuf::from(dir);
-    }
-    if let Some(home) = home_dir() {
-        return home.join(".config");
-    }
-    // Fallback: $HOME and $XDG_CONFIG_HOME both unset (broken environment).
-    // Creates config relative to cwd, which is non-ideal but avoids a hard error.
-    PathBuf::from(".config")
+    crate::paths::xdg_config_home()
 }
 
 // Tests never read XDG_CONFIG_HOME or HOME: a developer's exported value
@@ -67,11 +59,6 @@ pub(crate) fn with_test_config_home(dir: &Path, test: impl FnOnce()) {
     *TEST_CONFIG_HOME.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.to_path_buf());
     test();
     *TEST_CONFIG_HOME.lock().unwrap_or_else(|e| e.into_inner()) = None;
-}
-
-#[cfg(not(test))]
-fn home_dir() -> Option<PathBuf> {
-    std::env::var("HOME").ok().map(PathBuf::from)
 }
 
 fn global_config_path() -> PathBuf {

@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Condvar, Mutex};
 
+use crate::external::git_stdout;
 use crate::types::WorktreeStatus;
 
 /// How a worktree is classified for adaptive polling. `Hot` worktrees back an
@@ -277,7 +278,7 @@ pub fn poll_all_worktrees(project_root: &Path, skip: &HashSet<String>) -> GitPol
 
 fn list_worktree_branches(project_root: &Path) -> HashMap<String, String> {
     let main_dir = project_root.join("main");
-    let Some(stdout) = git_output(&main_dir, &["worktree", "list", "--porcelain"]) else {
+    let Ok(stdout) = git_stdout(&main_dir, &["worktree", "list", "--porcelain"]) else {
         return HashMap::new();
     };
     parse_worktree_list(&stdout)
@@ -333,28 +334,13 @@ pub(crate) fn parse_worktree_list(output: &str) -> HashMap<String, String> {
     map
 }
 
-fn git_output(worktree_path: &Path, args: &[&str]) -> Option<String> {
-    let output = crate::external::git_command()
-        .arg("-C")
-        .arg(worktree_path)
-        .args(args)
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    Some(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
 fn get_worktree_status(worktree_path: &Path) -> Option<WorktreeStatus> {
-    let stdout = git_output(worktree_path, &["status", "--short"])?;
+    let stdout = git_stdout(worktree_path, &["status", "--short"]).ok()?;
     Some(parse_git_status(&stdout))
 }
 
 fn get_branch_name(worktree_path: &Path) -> Option<String> {
-    let stdout = git_output(worktree_path, &["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let stdout = git_stdout(worktree_path, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
     let branch = stdout.trim();
     if branch.is_empty() || branch == "HEAD" {
         None

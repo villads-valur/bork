@@ -1,12 +1,24 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use crate::error::AppError;
+use crate::external::run::{self, RunError};
 
 /// Name of the tmux session that wraps the bork TUI. Dedicated so it can't
 /// collide with project names.
 pub const BORK_TUI_SESSION: &str = "bork-tui";
+
+/// Forward modifier-bearing keys (Shift+Enter, Ctrl+Enter, etc.) through to
+/// bork. Crossterm expects CSI-u; tmux's default xterm format emits CSI
+/// 27;...~ sequences for Shift+Enter, which crossterm 0.29 does not parse.
+///
+/// Older tmux knows neither option, so these always go last in a
+/// [`set_options`] batch.
+const EXTENDED_KEYS: [(&str, &str); 2] = [
+    ("extended-keys", "always"),
+    ("extended-keys-format", "csi-u"),
+];
 
 pub fn is_inside_tmux() -> bool {
     std::env::var("TMUX").is_ok()
@@ -25,10 +37,9 @@ pub fn ensure_bork_session(project_name: &str) -> Result<EnsureResult, AppError>
     }
 
     // Verify tmux is installed
-    tmux()
-        .arg("-V")
-        .output()
-        .map_err(|_| AppError::Tmux("tmux is not installed".to_string()))?;
+    if matches!(tmux_stdout(&["-V"]), Err(RunError::Spawn { .. })) {
+        return Err(AppError::Tmux("tmux is not installed".to_string()));
+    }
 
     let session_name = project_name;
 
@@ -42,8 +53,8 @@ pub fn ensure_bork_session(project_name: &str) -> Result<EnsureResult, AppError>
         let exe = std::env::current_exe()
             .map_err(|e| AppError::Tmux(format!("could not determine executable path: {e}")))?;
 
-        let status = tmux()
-            .args([
+        tmux_run(
+            &[
                 "new-session",
                 "-d",
                 "-s",
@@ -51,44 +62,35 @@ pub fn ensure_bork_session(project_name: &str) -> Result<EnsureResult, AppError>
                 "-n",
                 session_name,
                 exe.to_str().unwrap_or("bork"),
-            ])
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|e| {
-                AppError::Tmux(format!("failed to create session '{session_name}': {e}"))
-            })?;
-
-        if !status.success() {
-            return Err(AppError::Tmux(format!(
-                "failed to create session '{session_name}'"
-            )));
-        }
-
-        // Hide the tmux status bar so our ratatui footer is the only chrome
-        set_option(session_name, "status", "off");
-
-        // Forward terminal title changes to the outer terminal (e.g. Ghostty tab title)
-        set_option(session_name, "set-titles", "on");
-        set_option(session_name, "set-titles-string", "#{pane_title}");
-
-        configure_extended_keys(session_name);
+            ],
+            session_name,
+        )?;
 
         // Ctrl+q (scoped to this tmux server, not the user's outer tmux)
         // detaches an agent session, but the board handles the key itself.
         let on_board = format!("#{{==:#{{session_name}},{session_name}}}");
-        let _ = tmux()
-            .args([
-                "bind-key",
-                "-n",
-                "C-q",
-                "if-shell",
-                "-F",
-                &on_board,
-                "send-keys C-q",
-                "detach-client",
-            ])
-            .stderr(Stdio::null())
-            .status();
+        let mut commands = set_option_commands(
+            session_name,
+            &[
+                // Hide the tmux status bar so our ratatui footer is the only chrome
+                ("status", "off"),
+                // Forward terminal title changes to the outer terminal (e.g. Ghostty tab title)
+                ("set-titles", "on"),
+                ("set-titles-string", "#{pane_title}"),
+            ],
+        );
+        commands.push(vec![
+            "bind-key",
+            "-n",
+            "C-q",
+            "if-shell",
+            "-F",
+            &on_board,
+            "send-keys C-q",
+            "detach-client",
+        ]);
+        commands.extend(set_option_commands(session_name, &EXTENDED_KEYS));
+        tmux_batch(&commands);
     }
 
     // Verify the session is alive. If the inner bork crashed (e.g. lock
@@ -100,7 +102,8 @@ pub fn ensure_bork_session(project_name: &str) -> Result<EnsureResult, AppError>
         )));
     }
 
-    // Attach to the session (blocks until user detaches)
+    // Attach to the session (blocks until user detaches). Not through
+    // `tmux_run`: the exit code is passed on.
     let status = tmux()
         .args(["attach", "-t", session_name])
         .status()
@@ -119,31 +122,18 @@ pub fn runs_in_wrapper_session() -> bool {
 }
 
 pub fn detach_wrapper_clients() {
-    let _ = tmux()
-        .args(["detach-client", "-s", BORK_TUI_SESSION])
-        .stderr(Stdio::null())
-        .status();
+    let _ = tmux_run(&["detach-client", "-s", BORK_TUI_SESSION], BORK_TUI_SESSION);
 }
 
 fn current_session_name() -> Option<String> {
     let pane = std::env::var("TMUX_PANE").ok()?;
-    let output = tmux()
-        .args(["display-message", "-p", "-t", &pane, "#{session_name}"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let name = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    (!name.is_empty()).then_some(name)
+    let name = tmux_stdout(&["display-message", "-p", "-t", &pane, "#{session_name}"]).ok()?;
+    let name = name.trim();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 pub fn session_exists(name: &str) -> bool {
-    tmux()
-        .args(["has-session", "-t", name])
-        .output()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    tmux_stdout(&["has-session", "-t", name]).is_ok()
 }
 
 /// Check whether the first pane's process is still alive.
@@ -151,33 +141,16 @@ pub fn session_exists(name: &str) -> bool {
 /// process inside it (bork) is dead. tmux marks this with `pane_dead`.
 pub fn is_pane_alive(session: &str) -> bool {
     let target = format!("{session}:0.0");
-    let output = tmux()
-        .args(["display-message", "-t", &target, "-p", "#{pane_dead}"])
-        .output();
-
-    match output {
-        Ok(o) if o.status.success() => {
-            let val = String::from_utf8_lossy(&o.stdout).trim().to_string();
-            // pane_dead is "1" when the process has exited, "0" when alive
-            val != "1"
-        }
-        _ => false,
-    }
+    // pane_dead is "1" when the process has exited, "0" when alive
+    tmux_stdout(&["display-message", "-t", &target, "-p", "#{pane_dead}"])
+        .is_ok_and(|value| value.trim() != "1")
 }
 
 /// List all tmux session names. Used by the background status worker.
 pub fn list_sessions() -> HashSet<String> {
-    let output = tmux()
-        .args(["list-sessions", "-F", "#{session_name}"])
-        .output();
-
-    match output {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(|s| s.to_string())
-            .collect(),
-        _ => HashSet::new(),
-    }
+    tmux_stdout(&["list-sessions", "-F", "#{session_name}"])
+        .map(|stdout| stdout.lines().map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 pub fn create_session(name: &str, cwd: &Path) -> Result<(), AppError> {
@@ -192,56 +165,54 @@ pub fn create_session_with_env(
     cwd: &Path,
     env: &[(&str, &str)],
 ) -> Result<(), AppError> {
-    let mut command = tmux();
-    command.args([
+    let env_args: Vec<String> = env
+        .iter()
+        .map(|(key, value)| format!("{key}={value}"))
+        .collect();
+    let mut args = vec![
         "new-session",
         "-d",
         "-s",
         name,
         "-c",
         cwd.to_str().unwrap_or("."),
-    ]);
-    for (key, value) in env {
-        command.arg("-e").arg(format!("{key}={value}"));
+    ];
+    for env_arg in &env_args {
+        args.extend(["-e", env_arg]);
     }
-    let status = command
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| AppError::Tmux(format!("failed to create session '{name}': {e}")))?;
-
-    if !status.success() {
-        return Err(AppError::Tmux(format!(
-            "tmux new-session failed for '{name}'"
-        )));
-    }
+    tmux_run(&args, name)?;
 
     // Show a minimal status bar with detach hint
-    set_option(name, "status", "on");
-    set_option(name, "status-style", "bg=default,fg=colour8");
-    set_option(name, "status-left", "");
-    set_option(name, "status-right", " Ctrl+q: back to board ");
-    set_option(name, "status-right-style", "bg=default,fg=colour8");
-    set_option(name, "status-justify", "right");
-    configure_extended_keys(name);
+    let mut options = vec![
+        ("status", "on"),
+        ("status-style", "bg=default,fg=colour8"),
+        ("status-left", ""),
+        ("status-right", " Ctrl+q: back to board "),
+        ("status-right-style", "bg=default,fg=colour8"),
+        ("status-justify", "right"),
+    ];
+    options.extend(EXTENDED_KEYS);
+    set_options(name, &options);
 
     Ok(())
 }
 
-/// Best-effort `tmux set-option`; failures are ignored (styling/key options are
-/// non-critical and unsupported values are silently ignored on older tmux).
-fn set_option(session_name: &str, option: &str, value: &str) {
-    let _ = tmux()
-        .args(["set-option", "-t", session_name, option, value])
-        .stderr(Stdio::null())
-        .status();
+/// Best-effort `tmux set-option` for several session options in one tmux
+/// process. Failures are ignored (styling and key options are non-critical),
+/// but tmux stops at the first option it rejects, so anything an older tmux
+/// may not know goes last.
+pub(super) fn set_options(session_name: &str, options: &[(&str, &str)]) {
+    tmux_batch(&set_option_commands(session_name, options));
 }
 
-fn configure_extended_keys(session_name: &str) {
-    // Forward modifier-bearing keys (Shift+Enter, Ctrl+Enter, etc.) through to bork.
-    // Crossterm expects CSI-u; tmux's default xterm format emits CSI 27;...~
-    // sequences for Shift+Enter, which crossterm 0.29 does not parse.
-    set_option(session_name, "extended-keys", "always");
-    set_option(session_name, "extended-keys-format", "csi-u");
+fn set_option_commands<'a>(
+    session_name: &'a str,
+    options: &[(&'a str, &'a str)],
+) -> Vec<Vec<&'a str>> {
+    options
+        .iter()
+        .map(|(option, value)| vec!["set-option", "-t", session_name, option, value])
+        .collect()
 }
 
 /// Kill a tmux session. Returns whether a live session was killed; a missing
@@ -251,66 +222,54 @@ fn configure_extended_keys(session_name: &str) {
 /// which also sweeps processes the agent leaked — calling this directly for
 /// an issue session reintroduces orphan leaks.
 pub fn kill_session(name: &str) -> Result<bool, AppError> {
-    let output = match tmux().args(["kill-session", "-t", name]).output() {
-        Ok(output) => output,
-        // No tmux binary means no session to kill; same outcome as a missing
-        // session, and CLI subcommands must keep working without tmux.
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(e) => {
-            return Err(AppError::Tmux(format!(
-                "failed to kill session '{name}': {e}"
-            )))
-        }
-    };
-
-    if output.status.success() {
-        return Ok(true);
+    match tmux_stdout(&["kill-session", "-t", name]) {
+        Ok(_) => Ok(true),
+        Err(error) if is_missing_target(&error) => Ok(false),
+        Err(error) => Err(tmux_error(error, "kill-session", name)),
     }
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if is_missing_session_error(&stderr) {
-        return Ok(false);
-    }
-
-    Err(AppError::Tmux(format!(
-        "tmux kill-session failed for '{name}': {}",
-        stderr.trim()
-    )))
 }
 
 /// Return the shell PID for every pane in a session. Missing sessions are an
 /// empty set so termination remains idempotent.
 #[cfg_attr(test, allow(dead_code))]
 pub fn pane_pids(name: &str) -> Result<Vec<i32>, AppError> {
-    let output = match tmux()
-        .args(["list-panes", "-s", "-t", name, "-F", "#{pane_pid}"])
-        .output()
-    {
-        Ok(output) => output,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(AppError::Tmux(format!(
-                "failed to list panes for session '{name}': {e}"
-            )))
-        }
-    };
-
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout)
+    match tmux_stdout(&["list-panes", "-s", "-t", name, "-F", "#{pane_pid}"]) {
+        Ok(stdout) => Ok(stdout
             .lines()
             .filter_map(|line| line.trim().parse().ok())
-            .collect());
+            .collect()),
+        Err(error) if is_missing_target(&error) => Ok(Vec::new()),
+        Err(error) => Err(tmux_error(error, "list-panes", name)),
     }
+}
 
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if is_missing_session_error(&stderr) {
-        return Ok(Vec::new());
+/// The pane shell PIDs of every session, by session name (one tmux call).
+/// Empty when tmux has no server running.
+pub fn all_pane_pids() -> HashMap<String, Vec<u32>> {
+    let Ok(stdout) = tmux_stdout(&["list-panes", "-a", "-F", "#{session_name} #{pane_pid}"]) else {
+        return HashMap::new();
+    };
+    parse_all_pane_pids(&stdout)
+}
+
+/// Session names can hold spaces, so the PID is the part after the last one.
+fn parse_all_pane_pids(stdout: &str) -> HashMap<String, Vec<u32>> {
+    let mut panes: HashMap<String, Vec<u32>> = HashMap::new();
+    for line in stdout.lines() {
+        let Some((session, pid)) = line.rsplit_once(' ') else {
+            continue;
+        };
+        if let Ok(pid) = pid.parse() {
+            panes.entry(session.to_string()).or_default().push(pid);
+        }
     }
+    panes
+}
 
-    Err(AppError::Tmux(format!(
-        "tmux list-panes failed for '{name}': {}",
-        stderr.trim()
-    )))
+/// A missing session, or no tmux at all: no session to act on, which callers
+/// treat as "nothing to do" (CLI subcommands must keep working without tmux).
+fn is_missing_target(error: &RunError) -> bool {
+    error.is_not_installed() || is_missing_session_error(error.stderr())
 }
 
 /// Whether tmux's stderr means "the target does not exist", which callers
@@ -329,18 +288,7 @@ fn is_missing_session_error(stderr: &str) -> bool {
 }
 
 pub fn send_keys(session: &str, keys: &str) -> Result<(), AppError> {
-    let status = tmux()
-        .args(["send-keys", "-t", session, keys, "Enter"])
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| AppError::Tmux(format!("failed to send keys to '{session}': {e}")))?;
-
-    if !status.success() {
-        return Err(AppError::Tmux(format!(
-            "tmux send-keys failed for '{session}'"
-        )));
-    }
-    Ok(())
+    tmux_run(&["send-keys", "-t", session, keys, "Enter"], session)
 }
 
 pub fn create_command_window(
@@ -349,8 +297,8 @@ pub fn create_command_window(
     cwd: &Path,
     command: &str,
 ) -> Result<(), AppError> {
-    let status = tmux()
-        .args([
+    tmux_run(
+        &[
             "new-window",
             "-t",
             session,
@@ -359,21 +307,14 @@ pub fn create_command_window(
             "-c",
             cwd.to_str().unwrap_or("."),
             command,
-        ])
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|error| AppError::Tmux(format!("failed to start '{name}': {error}")))?;
-    if !status.success() {
-        return Err(AppError::Tmux(format!(
-            "tmux new-window failed for '{session}:{name}'"
-        )));
-    }
-    Ok(())
+        ],
+        &format!("{session}:{name}"),
+    )
 }
 
 pub fn create_window(session: &str, window_name: &str, cwd: &Path) -> Result<(), AppError> {
-    let status = tmux()
-        .args([
+    tmux_run(
+        &[
             "new-window",
             "-d",
             "-t",
@@ -382,47 +323,24 @@ pub fn create_window(session: &str, window_name: &str, cwd: &Path) -> Result<(),
             window_name,
             "-c",
             cwd.to_str().unwrap_or("."),
-        ])
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| {
-            AppError::Tmux(format!(
-                "failed to create window '{window_name}' in '{session}': {e}"
-            ))
-        })?;
-
-    if !status.success() {
-        return Err(AppError::Tmux(format!(
-            "tmux new-window failed for '{session}:{window_name}'"
-        )));
-    }
-
-    Ok(())
+        ],
+        &format!("{session}:{window_name}"),
+    )
 }
 
 /// Ids (`@3`) of `session`'s windows named `name`, in index order. Targeting
 /// by id keeps working when two windows share the name.
 pub fn window_ids(session: &str, name: &str) -> Result<Vec<String>, AppError> {
-    let output = tmux()
-        .args([
-            "list-windows",
-            "-t",
-            session,
-            "-F",
-            "#{window_id} #{window_name}",
-        ])
-        .output()
-        .map_err(|e| AppError::Tmux(format!("failed to list windows of '{session}': {e}")))?;
+    let stdout = tmux_stdout(&[
+        "list-windows",
+        "-t",
+        session,
+        "-F",
+        "#{window_id} #{window_name}",
+    ])
+    .map_err(|error| tmux_error(error, "list-windows", session))?;
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(AppError::Tmux(format!(
-            "tmux list-windows failed for '{session}': {}",
-            stderr.trim()
-        )));
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout)
+    Ok(stdout
         .lines()
         .filter_map(|line| line.split_once(' '))
         .filter(|(_, window_name)| *window_name == name)
@@ -432,117 +350,53 @@ pub fn window_ids(session: &str, name: &str) -> Result<Vec<String>, AppError> {
 
 /// A window's user option (`@name`), or `None` when unset.
 pub fn window_option(target: &str, option: &str) -> Option<String> {
-    let output = tmux()
-        .args(["show-options", "-w", "-q", "-v", "-t", target, option])
-        .output()
-        .ok()?;
-
-    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if !output.status.success() || value.is_empty() {
-        return None;
-    }
-    Some(value)
+    let value = tmux_stdout(&["show-options", "-w", "-q", "-v", "-t", target, option]).ok()?;
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
 }
 
 pub fn set_window_option(target: &str, option: &str, value: &str) -> Result<(), AppError> {
-    let status = tmux()
-        .args(["set-option", "-w", "-t", target, option, value])
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| AppError::Tmux(format!("failed to set {option} on '{target}': {e}")))?;
-
-    if !status.success() {
-        return Err(AppError::Tmux(format!(
-            "tmux set-option {option} failed for '{target}'"
-        )));
-    }
-    Ok(())
+    tmux_run(&["set-option", "-w", "-t", target, option, value], target)
 }
 
 /// Kill whatever runs in `target`'s pane and start a fresh shell in `cwd`.
 pub fn respawn_pane(target: &str, cwd: &Path) -> Result<(), AppError> {
-    let status = tmux()
-        .args([
+    tmux_run(
+        &[
             "respawn-pane",
             "-k",
             "-t",
             target,
             "-c",
             cwd.to_str().unwrap_or("."),
-        ])
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| AppError::Tmux(format!("failed to respawn '{target}': {e}")))?;
-
-    if !status.success() {
-        return Err(AppError::Tmux(format!(
-            "tmux respawn-pane failed for '{target}'"
-        )));
-    }
-    Ok(())
+        ],
+        target,
+    )
 }
 
 /// The foreground command of `target`'s active pane, e.g. `zsh` or `tuicr`.
 pub fn pane_current_command(target: &str) -> Option<String> {
-    let output = tmux()
-        .args([
-            "display-message",
-            "-p",
-            "-t",
-            target,
-            "#{pane_current_command}",
-        ])
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    tmux_stdout(&[
+        "display-message",
+        "-p",
+        "-t",
+        target,
+        "#{pane_current_command}",
+    ])
+    .ok()
+    .map(|stdout| stdout.trim().to_string())
 }
 
 /// Rename `session`'s current window. An explicit name also switches off
 /// tmux's `automatic-rename` for that window, so the name survives the
 /// command inside it exiting.
 pub fn rename_window(session: &str, window_name: &str) -> Result<(), AppError> {
-    let status = tmux()
-        .args(["rename-window", "-t", session, window_name])
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| {
-            AppError::Tmux(format!(
-                "failed to rename window to '{window_name}' in '{session}': {e}"
-            ))
-        })?;
-
-    if !status.success() {
-        return Err(AppError::Tmux(format!(
-            "tmux rename-window failed for '{session}' -> '{window_name}'"
-        )));
-    }
-
-    Ok(())
+    tmux_run(&["rename-window", "-t", session, window_name], session)
 }
 
 pub fn select_window(session: &str, window_name: &str) -> Result<(), AppError> {
-    let status = tmux()
-        .args(["select-window", "-t", &format!("{session}:{window_name}")])
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| {
-            AppError::Tmux(format!(
-                "failed to select window '{window_name}' in '{session}': {e}"
-            ))
-        })?;
-
-    if !status.success() {
-        return Err(AppError::Tmux(format!(
-            "tmux select-window failed for '{session}:{window_name}'"
-        )));
-    }
-
-    Ok(())
+    let target = format!("{session}:{window_name}");
+    tmux_run(&["select-window", "-t", &target], &target)
 }
 
 /// Open a session as a tmux popup overlay (95% of the screen).
@@ -550,18 +404,15 @@ pub fn select_window(session: &str, window_name: &str) -> Result<(), AppError> {
 pub fn open_popup(session: &str, title: &str) -> Result<(), AppError> {
     if !is_inside_tmux() {
         // Fallback: just attach directly
-        let _ = tmux()
-            .args(["attach", "-t", session])
-            .stderr(Stdio::null())
-            .status();
+        let _ = tmux_run(&["attach", "-t", session], session);
         return Ok(());
     }
 
     let attach_cmd = format!("tmux attach -t {}", shell_escape(session));
     let popup_title = format!(" {} ", title);
 
-    let status = tmux()
-        .args([
+    tmux_run(
+        &[
             "display-popup",
             "-E",
             "-w",
@@ -571,23 +422,56 @@ pub fn open_popup(session: &str, title: &str) -> Result<(), AppError> {
             "-T",
             &popup_title,
             &attach_cmd,
-        ])
-        .stderr(Stdio::null())
-        .status()
-        .map_err(|e| AppError::Tmux(format!("failed to open popup for '{session}': {e}")))?;
-
-    if !status.success() {
-        return Err(AppError::Tmux(format!(
-            "tmux display-popup failed for '{session}'"
-        )));
-    }
-
-    Ok(())
+        ],
+        session,
+    )
 }
 
 fn shell_escape(s: &str) -> String {
     // Simple escaping: wrap in single quotes, escape any internal single quotes
     format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Run `tmux <args>` for its effect, keeping the terminal for commands that
+/// take it over (`attach`, `display-popup`). `target` names what the command
+/// acts on in the error.
+///
+/// Every tmux command that only has to succeed goes through here; ones whose
+/// output or stderr is read go through [`tmux_stdout`].
+fn tmux_run(args: &[&str], target: &str) -> Result<(), AppError> {
+    run::status(tmux().args(args).stderr(Stdio::null()))
+        .map_err(|error| tmux_error(error, args.first().copied().unwrap_or(""), target))
+}
+
+/// Run `tmux <args>` and return its stdout, untrimmed.
+fn tmux_stdout(args: &[&str]) -> Result<String, RunError> {
+    run::stdout(tmux().args(args))
+}
+
+/// Best-effort: run several tmux commands in one process, as tmux's own
+/// `a ; b ; c`. tmux stops at the first command that fails.
+fn tmux_batch(commands: &[Vec<&str>]) {
+    let mut command = tmux();
+    for (index, args) in commands.iter().enumerate() {
+        if index > 0 {
+            command.arg(";");
+        }
+        command.args(args);
+    }
+    let _ = run::status(command.stderr(Stdio::null()));
+}
+
+fn tmux_error(error: RunError, subcommand: &str, target: &str) -> AppError {
+    let message = match &error {
+        RunError::Spawn { .. } => error.to_string(),
+        RunError::Failed { stderr, .. } if stderr.is_empty() => {
+            format!("tmux {subcommand} failed for '{target}'")
+        }
+        RunError::Failed { stderr, .. } => {
+            format!("tmux {subcommand} failed for '{target}': {stderr}")
+        }
+    };
+    AppError::Tmux(message)
 }
 
 #[cfg(not(test))]
@@ -606,43 +490,21 @@ fn tmux() -> Command {
 
 #[cfg(test)]
 pub(super) fn tmux_available() -> bool {
-    tmux().arg("-V").output().is_ok_and(|o| o.status.success())
+    tmux_stdout(&["-V"]).is_ok()
 }
 
 #[cfg(test)]
 pub(super) fn active_window_name(session: &str) -> Option<String> {
-    let output = tmux()
-        .args(["display-message", "-p", "-t", session, "#{window_name}"])
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-#[cfg(test)]
-pub(super) fn set_session_option(session: &str, option: &str, value: &str) {
-    let _ = tmux()
-        .args(["set-option", "-t", session, option, value])
-        .status();
+    tmux_stdout(&["display-message", "-p", "-t", session, "#{window_name}"])
+        .ok()
+        .map(|stdout| stdout.trim().to_string())
 }
 
 #[cfg(test)]
 pub(super) fn window_names(session: &str) -> Vec<String> {
-    let output = tmux()
-        .args(["list-windows", "-t", session, "-F", "#{window_name}"])
-        .output();
-
-    match output {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
-            .lines()
-            .map(str::to_string)
-            .collect(),
-        _ => Vec::new(),
-    }
+    tmux_stdout(&["list-windows", "-t", session, "-F", "#{window_name}"])
+        .map(|stdout| stdout.lines().map(str::to_string).collect())
+        .unwrap_or_default()
 }
 
 /// The last `lines` lines of `target`'s pane, scrollback included, with
@@ -650,22 +512,14 @@ pub(super) fn window_names(session: &str) -> Vec<String> {
 /// when the pane can't be read.
 pub fn capture_pane_history(target: &str, lines: usize) -> String {
     let start = format!("-{lines}");
-    let output = tmux()
-        .args(["capture-pane", "-p", "-J", "-S", &start, "-t", target])
-        .output();
-    match output {
-        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim_end().to_string(),
-        _ => String::new(),
-    }
+    tmux_stdout(&["capture-pane", "-p", "-J", "-S", &start, "-t", target])
+        .map(|stdout| stdout.trim_end().to_string())
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
 pub(super) fn capture_pane(target: &str) -> String {
-    tmux()
-        .args(["capture-pane", "-p", "-t", target])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-        .unwrap_or_default()
+    tmux_stdout(&["capture-pane", "-p", "-t", target]).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -750,6 +604,121 @@ mod tests {
     #[test]
     fn pane_history_of_a_missing_session_is_empty() {
         assert_eq!(capture_pane_history("bork-no-such-session", 200), "");
+    }
+
+    fn session_option(session: &str, option: &str) -> String {
+        tmux_stdout(&["show-options", "-v", "-t", session, option])
+            .unwrap_or_default()
+            .trim_end_matches('\n')
+            .to_string()
+    }
+
+    #[test]
+    fn a_new_session_gets_its_status_bar_and_key_options() {
+        if !tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let session = format!("bork-options-{}", std::process::id());
+        create_session(&session, &std::env::temp_dir()).unwrap();
+        let options: Vec<String> = [
+            "status",
+            "status-style",
+            "status-left",
+            "status-right",
+            "status-right-style",
+            "status-justify",
+            "extended-keys",
+            "extended-keys-format",
+        ]
+        .iter()
+        .map(|option| session_option(&session, option))
+        .collect();
+        let _ = kill_session(&session);
+
+        assert_eq!(
+            options,
+            [
+                "on",
+                "bg=default,fg=colour8",
+                "",
+                " Ctrl+q: back to board ",
+                "bg=default,fg=colour8",
+                "right",
+                "always",
+                "csi-u",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_option_tmux_rejects_keeps_the_ones_before_it() {
+        if !tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let session = format!("bork-partial-{}", std::process::id());
+        create_session(&session, &std::env::temp_dir()).unwrap();
+        set_options(
+            &session,
+            &[
+                ("status-left", "kept"),
+                ("bork-no-such-option", "x"),
+                ("status-right", "skipped"),
+            ],
+        );
+        let left = session_option(&session, "status-left");
+        let right = session_option(&session, "status-right");
+        let _ = kill_session(&session);
+
+        assert_eq!(left, "kept");
+        assert_eq!(right, " Ctrl+q: back to board ");
+    }
+
+    #[test]
+    fn pane_pids_are_grouped_by_session() {
+        let panes = parse_all_pane_pids("bork-1 101\nbork-1 102\nmy session 7\nbroken\nx y\n");
+        assert_eq!(panes.len(), 2);
+        assert_eq!(panes["bork-1"], [101, 102]);
+        assert_eq!(panes["my session"], [7]);
+    }
+
+    #[test]
+    fn all_pane_pids_uses_the_private_test_server() {
+        if !tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let session = format!("bork-allpanes-{}", std::process::id());
+        create_session(&session, &std::env::temp_dir()).unwrap();
+        let all = all_pane_pids();
+        let own = pane_pids(&session).unwrap();
+        let _ = kill_session(&session);
+
+        let own: Vec<u32> = own.into_iter().map(|pid| pid as u32).collect();
+        assert!(!own.is_empty());
+        assert_eq!(all.get(&session), Some(&own));
+    }
+
+    #[test]
+    fn a_failed_command_names_the_subcommand_and_target() {
+        if !tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let error = send_keys("bork-no-such-session", "ls").unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            AppError::Tmux("tmux send-keys failed for 'bork-no-such-session'".into()).to_string()
+        );
+
+        let error = window_ids("bork-no-such-session", "tuicr")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("tmux list-windows failed for 'bork-no-such-session': "),
+            "{error}"
+        );
     }
 
     #[test]

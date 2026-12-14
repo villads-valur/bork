@@ -1,6 +1,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use anyhow::Context;
+
+use crate::external::agent::{claude, codex, opencode, pi};
+
 const OPENCODE_PLUGIN: &str = include_str!("../../plugins/bork-status.ts");
 
 const PI_EXTENSION: &str = include_str!("../../plugins/bork-status-pi.ts");
@@ -193,8 +197,9 @@ pub fn uninstall() -> anyhow::Result<()> {
 }
 
 fn opencode_plugin_path() -> PathBuf {
-    let config_dir = dirs_global_config().join("opencode").join("plugins");
-    config_dir.join("bork-status.ts")
+    opencode::config_dir()
+        .join("plugins")
+        .join("bork-status.ts")
 }
 
 pub(crate) fn install_opencode_plugin() -> anyhow::Result<()> {
@@ -231,18 +236,21 @@ pub(crate) fn uninstall_opencode_plugin() -> anyhow::Result<()> {
 // --- Pi extension ---
 
 /// Pi loads extensions from `<PI_CODING_AGENT_DIR or ~/.pi/agent>/extensions/`.
-fn pi_extension_path() -> PathBuf {
-    let root = if let Ok(dir) = std::env::var("PI_CODING_AGENT_DIR") {
-        PathBuf::from(dir)
-    } else {
-        let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-        PathBuf::from(home).join(".pi").join("agent")
-    };
-    root.join("extensions").join("bork-status.ts")
+fn pi_extension_path() -> anyhow::Result<PathBuf> {
+    Ok(agent_dir(pi::agent_dir(), "Pi")?
+        .join("extensions")
+        .join("bork-status.ts"))
+}
+
+/// An agent's own dir, from its provider. Without a home dir there is
+/// nowhere to install into, which is an error rather than a path relative
+/// to the cwd.
+fn agent_dir(dir: Option<PathBuf>, agent: &str) -> anyhow::Result<PathBuf> {
+    dir.with_context(|| format!("can't locate {agent}'s config dir: HOME is not set"))
 }
 
 pub(crate) fn install_pi_extension() -> anyhow::Result<()> {
-    let path = pi_extension_path();
+    let path = pi_extension_path()?;
 
     if file_has_content(&path, PI_EXTENSION) {
         println!("  Pi extension already installed (skipped)");
@@ -258,7 +266,7 @@ pub(crate) fn install_pi_extension() -> anyhow::Result<()> {
 }
 
 pub(crate) fn uninstall_pi_extension() -> anyhow::Result<()> {
-    let path = pi_extension_path();
+    let path = pi_extension_path()?;
     if path.exists() {
         fs::remove_file(&path)?;
         println!("  Pi extension removed from {}", path.display());
@@ -268,29 +276,16 @@ pub(crate) fn uninstall_pi_extension() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Claude's config dir: `CLAUDE_CONFIG_DIR` when set, else `~/.claude`.
-pub(crate) fn claude_config_dir() -> PathBuf {
-    match std::env::var("CLAUDE_CONFIG_DIR") {
-        Ok(dir) if !dir.is_empty() => PathBuf::from(dir),
-        _ => {
-            let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-            PathBuf::from(home).join(".claude")
-        }
-    }
+fn claude_settings_path() -> anyhow::Result<PathBuf> {
+    Ok(agent_dir(claude::config_dir(), "Claude Code")?.join("settings.json"))
 }
 
-fn claude_settings_path() -> PathBuf {
-    claude_config_dir().join("settings.json")
+fn codex_hooks_path() -> anyhow::Result<PathBuf> {
+    Ok(agent_dir(codex::codex_dir(), "Codex")?.join("hooks.json"))
 }
 
-fn codex_hooks_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".codex").join("hooks.json")
-}
-
-fn codex_config_path() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".codex").join("config.toml")
+fn codex_config_path() -> anyhow::Result<PathBuf> {
+    Ok(agent_dir(codex::codex_dir(), "Codex")?.join("config.toml"))
 }
 
 // --- Shared hooks helpers ---
@@ -429,7 +424,7 @@ fn parse_hook_entries(
 // --- Claude hooks ---
 
 pub(crate) fn install_claude_hooks() -> anyhow::Result<()> {
-    let path = claude_settings_path();
+    let path = claude_settings_path()?;
     let expected = parse_hook_entries(CLAUDE_HOOKS, None);
 
     if path.exists() && json_hooks_already_installed(&path, &expected) {
@@ -443,7 +438,7 @@ pub(crate) fn install_claude_hooks() -> anyhow::Result<()> {
 }
 
 pub(crate) fn uninstall_claude_hooks() -> anyhow::Result<()> {
-    let path = claude_settings_path();
+    let path = claude_settings_path()?;
     if remove_hooks_from_file(&path)? {
         println!("  Claude Code hooks removed from {}", path.display());
     } else {
@@ -457,7 +452,7 @@ pub(crate) fn uninstall_claude_hooks() -> anyhow::Result<()> {
 pub(crate) fn install_codex_hooks() -> anyhow::Result<()> {
     ensure_codex_hooks_feature_enabled()?;
 
-    let path = codex_hooks_path();
+    let path = codex_hooks_path()?;
     let expected = parse_hook_entries(CODEX_HOOKS, Some("hooks"));
 
     if path.exists() && json_hooks_already_installed(&path, &expected) {
@@ -471,7 +466,7 @@ pub(crate) fn install_codex_hooks() -> anyhow::Result<()> {
 }
 
 pub(crate) fn uninstall_codex_hooks() -> anyhow::Result<()> {
-    let path = codex_hooks_path();
+    let path = codex_hooks_path()?;
     if remove_hooks_from_file(&path)? {
         println!("  Codex hooks removed from {}", path.display());
     } else {
@@ -481,7 +476,7 @@ pub(crate) fn uninstall_codex_hooks() -> anyhow::Result<()> {
 }
 
 fn ensure_codex_hooks_feature_enabled() -> anyhow::Result<()> {
-    let path = codex_config_path();
+    let path = codex_config_path()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -552,14 +547,6 @@ fn is_bork_hook(entry: &serde_json::Value) -> bool {
                     .is_some_and(|cmd| cmd.contains("BORK_STATUS_DIR"))
             })
         })
-}
-
-fn dirs_global_config() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        return PathBuf::from(xdg);
-    }
-    let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home).join(".config")
 }
 
 #[cfg(test)]

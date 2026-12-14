@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 
+use crate::external::run::{self, RunError};
 use crate::types::{
     ChecksStatus, GithubStack, GithubStackPullRequest, MergeBlocker, MergeQueueState, PrState,
     PrStatus, ReviewDecision,
@@ -11,6 +12,13 @@ use crate::types::{
 struct RepoIdentity {
     owner: String,
     name: String,
+}
+
+impl RepoIdentity {
+    /// The `$owner` and `$repo` variables of a repository query.
+    fn vars(&self) -> [(&str, &str); 2] {
+        [("owner", &self.owner), ("repo", &self.name)]
+    }
 }
 
 /// Single-flight state for one cache key: either a fetch is in progress, or a
@@ -136,26 +144,62 @@ fn get_repo_identity(main_worktree: &Path) -> Result<RepoIdentity, String> {
     identity
 }
 
-fn checked_gh_output(output: std::io::Result<std::process::Output>) -> Result<String, String> {
-    let output = output.map_err(|error| format!("Could not run gh: {error}"))?;
-    if !output.status.success() {
-        let message = String::from_utf8_lossy(&output.stderr);
-        return Err(message
+/// Run `gh <args>` in `dir` and return its stdout. Pass the result to
+/// [`checked_gh_output`] for a one-line error.
+fn gh(dir: &Path, args: &[&str]) -> Result<String, RunError> {
+    run::stdout(crate::external::gh_command().args(args).current_dir(dir))
+}
+
+/// Turn a `gh` failure into one line for the status bar.
+fn checked_gh_output(result: Result<String, RunError>) -> Result<String, String> {
+    result.map_err(|error| match error {
+        RunError::Spawn { source, .. } => format!("Could not run gh: {source}"),
+        RunError::Failed { stderr, .. } => stderr
             .lines()
             .next()
             .unwrap_or("GitHub request failed")
-            .to_string());
+            .to_string(),
+    })
+}
+
+/// Send `query` through `gh api graphql` from `dir`, with each of `vars` as a
+/// string variable, and return the response body.
+///
+/// Every GraphQL request goes through here. Use [`gh_graphql_response`]
+/// instead only when the body of a failed request is needed too.
+fn gh_graphql(dir: &Path, query: &str, vars: &[(&str, &str)]) -> Result<String, String> {
+    checked_gh_output(gh_graphql_response(dir, query, vars))
+}
+
+/// [`gh_graphql`] without the error mapping: `gh` prints the response body
+/// and still exits non-zero when it holds GraphQL errors, and the
+/// `RunError` keeps that body.
+fn gh_graphql_response(dir: &Path, query: &str, vars: &[(&str, &str)]) -> Result<String, RunError> {
+    let fields = graphql_fields(query, vars);
+    let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
+    gh(dir, &graphql_args(&fields))
+}
+
+/// The query and its variables as `name=value` fields.
+fn graphql_fields(query: &str, vars: &[(&str, &str)]) -> Vec<String> {
+    std::iter::once(("query", query))
+        .chain(vars.iter().copied())
+        .map(|(name, value)| format!("{name}={value}"))
+        .collect()
+}
+
+/// `-f` (not `-F`): every value is sent as a string, never read as a file
+/// or a number.
+fn graphql_args<'a>(fields: &[&'a str]) -> Vec<&'a str> {
+    let mut args = vec!["api", "graphql"];
+    for field in fields {
+        args.extend(["-f", field]);
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    args
 }
 
 fn fetch_repo_identity(main_worktree: &Path) -> Result<RepoIdentity, String> {
-    let stdout = checked_gh_output(
-        crate::external::gh_command()
-            .args(["repo", "view", "--json", "owner,name"])
-            .current_dir(main_worktree)
-            .output(),
-    )?;
+    let stdout = checked_gh_output(gh(main_worktree, &["repo", "view", "--json", "owner,name"]))?;
     parse_repo_identity(&stdout).ok_or_else(|| "Invalid GitHub repository response".to_string())
 }
 
@@ -174,21 +218,7 @@ pub fn fetch_prs(main_worktree: &Path) -> Result<Vec<PrStatus>, String> {
         }}"#
     );
 
-    let output = crate::external::gh_command()
-        .args([
-            "api",
-            "graphql",
-            "-f",
-            &format!("query={query}"),
-            "-f",
-            &format!("owner={}", repo.owner),
-            "-f",
-            &format!("repo={}", repo.name),
-        ])
-        .current_dir(main_worktree)
-        .output();
-
-    let stdout = checked_gh_output(output)?;
+    let stdout = gh_graphql(main_worktree, &query, &repo.vars())?;
     Ok(parse_graphql_response(&stdout))
 }
 
@@ -215,33 +245,26 @@ pub fn fetch_missing_prs(
             .collect::<Vec<_>>()
             .join("\n");
         let query = format!("query($owner: String!, $repo: String!) {{ repository(owner: $owner, name: $repo) {{ {fields} }} }}");
-        let output = crate::external::gh_command()
-            .args([
-                "api",
-                "graphql",
-                "-f",
-                &format!("query={query}"),
-                "-f",
-                &format!("owner={}", repo.owner),
-                "-f",
-                &format!("repo={}", repo.name),
-            ])
-            .current_dir(main_worktree)
-            .output();
-        let output = output.map_err(|error| format!("Could not run gh: {error}"))?;
-        collect_status_response(output, prs)?;
+        let response = gh_graphql_response(main_worktree, &query, &repo.vars());
+        collect_status_response(response, prs)?;
     }
     Ok(())
 }
 
 fn collect_status_response(
-    output: std::process::Output,
+    response: Result<String, RunError>,
     prs: &mut Vec<PrStatus>,
 ) -> Result<(), String> {
-    let value = match serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+    // A failed request can still carry a body with the PRs that were found.
+    let body = match &response {
+        Ok(body) => body.as_str(),
+        Err(RunError::Failed { stdout, .. }) => stdout.as_str(),
+        Err(RunError::Spawn { .. }) => "",
+    };
+    let value = match serde_json::from_str::<serde_json::Value>(body) {
         Ok(value) => value,
         Err(_) => {
-            checked_gh_output(Ok(output))?;
+            checked_gh_output(response)?;
             return Err("Invalid GitHub PR response".into());
         }
     };
@@ -274,7 +297,7 @@ fn collect_status_response(
             }
         }
     }
-    checked_gh_output(Ok(output))?;
+    checked_gh_output(response)?;
     if let Some(errors) = value
         .get("errors")
         .and_then(|v| v.as_array())
@@ -299,18 +322,14 @@ fn collect_status_response(
 pub fn fetch_stacks(main_worktree: &Path) -> Result<Option<Vec<GithubStack>>, String> {
     let repo = get_repo_identity(main_worktree)?;
     let endpoint = format!("repos/{}/{}/stacks?per_page=100", repo.owner, repo.name);
-    let output = crate::external::gh_command()
-        .args(["api", "--paginate", "--slurp", &endpoint])
-        .current_dir(main_worktree)
-        .output();
-
-    if output.as_ref().is_ok_and(|output| {
-        !output.status.success()
-            && stack_endpoint_unsupported(&String::from_utf8_lossy(&output.stderr))
-    }) {
+    let response = gh(main_worktree, &["api", "--paginate", "--slurp", &endpoint]);
+    if response
+        .as_ref()
+        .is_err_and(|error| stack_endpoint_unsupported(error.stderr()))
+    {
         return Ok(None);
     }
-    let stdout = checked_gh_output(output)?;
+    let stdout = checked_gh_output(response)?;
     parse_stacks_response(&stdout)
         .map(Some)
         .ok_or_else(|| "Invalid GitHub stack response".to_string())
@@ -319,12 +338,7 @@ pub fn fetch_stacks(main_worktree: &Path) -> Result<Option<Vec<GithubStack>>, St
 pub fn fetch_stack(main_worktree: &Path, number: u32) -> Result<GithubStack, String> {
     let repo = get_repo_identity(main_worktree)?;
     let endpoint = format!("repos/{}/{}/stacks/{number}", repo.owner, repo.name);
-    let stdout = checked_gh_output(
-        crate::external::gh_command()
-            .args(["api", &endpoint])
-            .current_dir(main_worktree)
-            .output(),
-    )?;
+    let stdout = checked_gh_output(gh(main_worktree, &["api", &endpoint]))?;
     let value = serde_json::from_str(&stdout).map_err(|_| "Invalid GitHub stack response")?;
     parse_stack(&value).ok_or_else(|| "Invalid GitHub stack response".to_string())
 }
@@ -335,21 +349,7 @@ pub fn fetch_branch_prs(
 ) -> Result<Vec<PrStatus>, String> {
     let repo = get_repo_identity(main_worktree)?;
     fetch_branch_pages(branches, |query| {
-        checked_gh_output(
-            crate::external::gh_command()
-                .args([
-                    "api",
-                    "graphql",
-                    "-f",
-                    &format!("query={query}"),
-                    "-f",
-                    &format!("owner={}", repo.owner),
-                    "-f",
-                    &format!("repo={}", repo.name),
-                ])
-                .current_dir(main_worktree)
-                .output(),
-        )
+        gh_graphql(main_worktree, query, &repo.vars())
     })
 }
 
@@ -712,21 +712,7 @@ fn fetch_threads_by_you(
     let query = format!(
         "query($owner: String!, $repo: String!) {{ repository(owner: $owner, name: $repo) {{ {fields} }} }}"
     );
-    let stdout = checked_gh_output(
-        crate::external::gh_command()
-            .args([
-                "api",
-                "graphql",
-                "-f",
-                &format!("query={query}"),
-                "-f",
-                &format!("owner={}", repo.owner),
-                "-f",
-                &format!("repo={}", repo.name),
-            ])
-            .current_dir(main_worktree)
-            .output(),
-    )?;
+    let stdout = gh_graphql(main_worktree, &query, &repo.vars())?;
     parse_threads_by_you(&stdout)
 }
 
@@ -852,19 +838,7 @@ pub fn fetch_user_prs(main_worktree: &Path) -> Result<Vec<PrStatus>, String> {
         }}"#
     );
 
-    let output = crate::external::gh_command()
-        .args([
-            "api",
-            "graphql",
-            "-f",
-            &format!("query={query}"),
-            "-f",
-            &format!("search={search_query}"),
-        ])
-        .current_dir(main_worktree)
-        .output();
-
-    let stdout = checked_gh_output(output)?;
+    let stdout = run_graphql_search(main_worktree, &query, &search_query)?;
     Ok(parse_search_response(&stdout))
 }
 
@@ -897,19 +871,7 @@ pub fn fetch_review_requested_prs(main_worktree: &Path) -> Result<ReviewDiscover
 }
 
 fn run_graphql_search(main_worktree: &Path, query: &str, search: &str) -> Result<String, String> {
-    checked_gh_output(
-        crate::external::gh_command()
-            .args([
-                "api",
-                "graphql",
-                "-f",
-                &format!("query={query}"),
-                "-f",
-                &format!("search={search}"),
-            ])
-            .current_dir(main_worktree)
-            .output(),
-    )
+    gh_graphql(main_worktree, query, &[("search", search)])
 }
 
 fn fetch_changes_requested_pages(
@@ -1133,17 +1095,8 @@ pub fn fetch_current_user(main_worktree: &Path) -> Option<String> {
 }
 
 fn fetch_current_user_uncached(main_worktree: &Path) -> Option<String> {
-    let output = crate::external::gh_command()
-        .args(["api", "user", "-q", ".login"])
-        .current_dir(main_worktree)
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    let login = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stdout = gh(main_worktree, &["api", "user", "-q", ".login"]).ok()?;
+    let login = stdout.trim().to_string();
     if login.is_empty() {
         return None;
     }
@@ -1368,33 +1321,86 @@ mod tests {
 
     #[test]
     fn partial_not_found_is_local_but_auth_errors_keep_their_message() {
-        use std::os::unix::process::ExitStatusExt;
+        let failed = |stdout: String, stderr: &str| {
+            Err(RunError::Failed {
+                program: "gh".into(),
+                stdout,
+                stderr: stderr.into(),
+            })
+        };
         let mut prs = Vec::new();
-        let output = std::process::Output {
-            status: std::process::ExitStatus::from_raw(256),
-            stdout: serde_json::json!({"data":{"repository":{"pr42":make_pr_node(""),"pr999":null}},
-                "errors":[{"type":"NOT_FOUND","path":["repository","pr999"],"message":"Could not resolve to a PullRequest"}]}).to_string().into_bytes(),
-            stderr: b"gh: Could not resolve to a PullRequest".to_vec(),
-        };
-        assert!(collect_status_response(output, &mut prs).is_ok());
+        let response = failed(
+            serde_json::json!({"data":{"repository":{"pr42":make_pr_node(""),"pr999":null}},
+                "errors":[{"type":"NOT_FOUND","path":["repository","pr999"],"message":"Could not resolve to a PullRequest"}]}).to_string(),
+            "gh: Could not resolve to a PullRequest",
+        );
+        assert!(collect_status_response(response, &mut prs).is_ok());
         assert_eq!(prs.len(), 1);
-        let output = std::process::Output {
-            status: std::process::ExitStatus::from_raw(256),
-            stdout: Vec::new(),
-            stderr: b"gh: not logged in".to_vec(),
-        };
+        let response = failed(String::new(), "gh: not logged in");
         assert_eq!(
-            collect_status_response(output, &mut prs).unwrap_err(),
+            collect_status_response(response, &mut prs).unwrap_err(),
             "gh: not logged in"
         );
-        let output = std::process::Output {
-            status: std::process::ExitStatus::from_raw(256),
-            stdout: br#"{"data":{"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"]}]}"#.to_vec(),
-            stderr: b"repository inaccessible".to_vec(),
+        let response = failed(
+            r#"{"data":{"repository":null},"errors":[{"type":"NOT_FOUND","path":["repository"]}]}"#
+                .into(),
+            "repository inaccessible",
+        );
+        assert_eq!(
+            collect_status_response(response, &mut prs).unwrap_err(),
+            "repository inaccessible"
+        );
+    }
+
+    #[test]
+    fn a_missing_gh_is_reported_as_such() {
+        let missing = Err(RunError::Spawn {
+            program: "gh".into(),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "No such file"),
+        });
+        assert_eq!(
+            collect_status_response(missing, &mut Vec::new()).unwrap_err(),
+            "Could not run gh: No such file"
+        );
+    }
+
+    #[test]
+    fn a_gh_failure_is_cut_to_its_first_line() {
+        let failed = |stderr: &str| {
+            Err(RunError::Failed {
+                program: "gh".into(),
+                stdout: String::new(),
+                stderr: stderr.into(),
+            })
         };
         assert_eq!(
-            collect_status_response(output, &mut prs).unwrap_err(),
-            "repository inaccessible"
+            checked_gh_output(failed("HTTP 502\nsecond line")).unwrap_err(),
+            "HTTP 502"
+        );
+        assert_eq!(
+            checked_gh_output(failed("")).unwrap_err(),
+            "GitHub request failed"
+        );
+        assert_eq!(checked_gh_output(Ok("body".into())).unwrap(), "body");
+    }
+
+    #[test]
+    fn graphql_variables_are_passed_as_string_fields() {
+        let fields = graphql_fields("query { x }", &[("owner", "acme"), ("repo", "a=b c")]);
+        let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
+
+        assert_eq!(
+            graphql_args(&fields),
+            [
+                "api",
+                "graphql",
+                "-f",
+                "query=query { x }",
+                "-f",
+                "owner=acme",
+                "-f",
+                "repo=a=b c"
+            ]
         );
     }
 

@@ -58,8 +58,7 @@ impl AgentProvider for Cursor {
 }
 
 fn chats_dir() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    Some(PathBuf::from(home).join(".cursor").join("chats"))
+    Some(crate::paths::home_dir()?.join(".cursor").join("chats"))
 }
 
 /// Chats live in `~/.cursor/chats/<workspace hash>/<chat id>/`. The folder only
@@ -107,15 +106,12 @@ fn build_cmd_with_minter(
 /// Mint in the agent's launch cwd so the chat belongs to the same workspace.
 #[cfg(not(test))]
 fn mint_chat_id(project_root: &Path) -> Option<String> {
-    let output = Command::new("cursor-agent")
-        .arg("create-chat")
-        .current_dir(project_root)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8(output.stdout).ok()?;
+    let stdout = crate::external::run::stdout(
+        Command::new("cursor-agent")
+            .arg("create-chat")
+            .current_dir(project_root),
+    )
+    .ok()?;
     parse_cursor_chat_id(&stdout)
 }
 

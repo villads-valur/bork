@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::config::AppState;
+use crate::external::git_stdout;
 use crate::types::Column;
 
 pub const MANIFEST_VERSION: u32 = 1;
@@ -239,28 +240,16 @@ fn default_branch(main: &Path, remotes: &[Remote]) -> Option<String> {
         .or_else(|| remotes.first());
     if let Some(remote) = remote {
         let head_ref = format!("refs/remotes/{}/HEAD", remote.name);
-        if let Some(full) = git_stdout(main, &["symbolic-ref", "--short", &head_ref]) {
+        if let Ok(full) = git_stdout(main, &["symbolic-ref", "--short", &head_ref]) {
             let full = full.trim();
             let prefix = format!("{}/", remote.name);
             return Some(full.strip_prefix(&prefix).unwrap_or(full).to_string());
         }
     }
     git_stdout(main, &["symbolic-ref", "--short", "HEAD"])
+        .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-}
-
-fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = crate::external::git_command()
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
 #[cfg(test)]

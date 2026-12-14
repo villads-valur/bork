@@ -1,8 +1,8 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crate::external::hooks;
+use crate::external::{hooks, run};
 use crate::types::AgentMode;
 
 use super::{
@@ -81,15 +81,18 @@ impl AgentProvider for OpenCode {
     }
 }
 
+/// OpenCode's config dir, `opencode/` in the XDG config dir. Its `plugins/`
+/// is where bork's status plugin goes.
+pub(crate) fn config_dir() -> PathBuf {
+    crate::paths::xdg_config_home().join("opencode")
+}
+
 /// Run `opencode session list` and return every session ID found.
 /// Session IDs start with "ses_", one per line.
 pub(super) fn list_session_ids() -> HashSet<String> {
-    let Ok(output) = Command::new("opencode").args(["session", "list"]).output() else {
-        return HashSet::new();
-    };
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_all_session_ids(&stdout)
+    run::stdout(Command::new("opencode").args(["session", "list"]))
+        .map(|stdout| parse_all_session_ids(&stdout))
+        .unwrap_or_default()
 }
 
 /// Parse every session ID from `opencode session list` output.

@@ -5,6 +5,7 @@ use anyhow::{bail, Context};
 
 use crate::agent_config;
 use crate::config;
+use crate::external::git_stdout;
 use crate::types::{Column, Issue, IssueKind};
 
 /// Create a git worktree and register it with bork's state.json.
@@ -72,27 +73,14 @@ fn fetch_origin(main_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Run a git command in `dir` and return its trimmed stdout, or `None` if
-/// the command failed.
-fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = crate::external::git_command()
-        .args(args)
-        .current_dir(dir)
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
 /// Count commits the current branch is behind its upstream. Returns the
 /// upstream name and count, or `None` if there is no upstream or git fails.
 fn commits_behind_upstream(main_dir: &Path) -> Option<(String, u32)> {
     let upstream = git_stdout(main_dir, &["rev-parse", "--abbrev-ref", "@{upstream}"])
+        .ok()
         .filter(|name| !name.is_empty())?;
-    let behind = git_stdout(main_dir, &["rev-list", "HEAD..@{upstream}", "--count"])?
+    let behind = git_stdout(main_dir, &["rev-list", "HEAD..@{upstream}", "--count"])
+        .ok()?
         .parse()
         .ok()?;
     Some((upstream, behind))
