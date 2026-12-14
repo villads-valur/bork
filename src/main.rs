@@ -2478,7 +2478,13 @@ fn drain_project_workers(
 
     // --- Git status ---
     let mut git_data_changed = false;
-    while let Ok(git_result) = workers.git_rx.try_recv() {
+    while let Ok(mut git_result) = workers.git_rx.try_recv() {
+        // A poll that started before a prune or archive still lists the
+        // worktrees it removed, and would hand them back to their issues.
+        let project_root = &project.config.project_root;
+        git_result
+            .branches
+            .retain(|worktree, _| project_root.join(worktree).is_dir());
         let live = &mut project.live;
         // The first poll must always register (sets git_poll_done) even
         // when the data matches the empty default.
@@ -3042,10 +3048,7 @@ fn run_tui() -> anyhow::Result<()> {
 
             if let Some((project_id, outcome)) = result.prune_outcome {
                 if let Some(project) = app.find_project_mut(&project_id) {
-                    let now = app::unix_now();
-                    prune::apply_outcome_to_issues(&mut project.issues, &outcome, now);
-                    project.last_prune_at = Some(now);
-                    project.mark_dirty();
+                    project.apply_prune_outcome(&outcome, app::unix_now());
                     // Reset cooldown so we don't immediately re-prompt.
                     project.last_auto_prune_check = Some(std::time::Instant::now());
                 }
