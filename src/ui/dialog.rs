@@ -1,20 +1,25 @@
 use std::collections::BTreeMap;
 
 use ratatui::layout::Rect;
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
+use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap};
 use ratatui::Frame;
+use ratatui_textarea::TextArea;
 
-use crate::app::{App, DialogField, DialogState, MessageKind};
-use crate::types::{AgentKind, AgentMode, IssueKind, LinkedGithubPr};
+use crate::app::{App, DialogField, MessageKind};
+use crate::types::{AgentMode, IssueKind};
 use crate::ui::styles;
 
 const DIALOG_HEIGHT: u16 = 34;
 // Wide enough for the Kind row's three radio options plus the field label.
 const DIALOG_MIN_WIDTH: u16 = 54;
 const DIALOG_MAX_WIDTH: u16 = 80;
-const PROMPT_VISIBLE_LINES: usize = 12;
+const LABEL_WIDTH: u16 = 10;
+/// The title always takes this many rows, so the prompt below it stays put
+/// while the title grows. A longer title scrolls.
+const TITLE_ROWS: u16 = 2;
+const PROMPT_VISIBLE_LINES: u16 = 12;
 
 pub fn render_dialog(frame: &mut Frame, app: &App) {
     let dialog = match &app.dialog {
@@ -23,7 +28,7 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
     };
 
     let width = (frame.area().width * 60 / 100).clamp(DIALOG_MIN_WIDTH, DIALOG_MAX_WIDTH);
-    let dialog_title = if dialog.editing_index.is_some() {
+    let dialog_title = if dialog.is_editing() {
         "Edit Issue"
     } else {
         "New Issue"
@@ -34,68 +39,92 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
         return;
     }
 
-    let label_width = 10;
-
+    let focused = dialog.current_field();
     let mut next_row: u16 = 1;
+    // The next field's row: `height` rows plus a blank one below.
+    let mut field_area = |height: u16| {
+        let area = Rect::new(inner.x + 1, inner.y + next_row, inner.width - 2, height);
+        next_row += height + 1;
+        area
+    };
 
-    let kind_area = Rect::new(inner.x + 1, inner.y + next_row, inner.width - 2, 1);
-    render_kind_field(
+    let kind_options = [
+        (IssueKind::Agentic, "Agentic"),
+        (IssueKind::Orchestrator, "Orchestrator"),
+        (IssueKind::NonAgentic, "Todo"),
+    ];
+    let kind_field = if dialog.kind == IssueKind::Cloud {
+        // Cloud cards keep their kind; the selector never offers Cloud.
+        RadioField {
+            label: "Kind:",
+            options: vec!["Cloud".to_string()],
+            selected: Some(0),
+            note: "locked",
+        }
+    } else {
+        RadioField {
+            label: "Kind:",
+            options: kind_options.map(|(_, name)| name.to_string()).to_vec(),
+            selected: kind_options
+                .iter()
+                .position(|(kind, _)| *kind == dialog.kind),
+            note: "",
+        }
+    };
+    render_radio_field(
         frame,
-        dialog.kind,
-        kind_area,
-        dialog.current_field() == DialogField::Kind,
-        label_width,
+        field_area(1),
+        &kind_field,
+        focused == DialogField::Kind,
     );
-    next_row += 2;
 
     if dialog.linear_available {
-        let linear_area = Rect::new(inner.x + 1, inner.y + next_row, inner.width - 2, 1);
-        let identifiers: Vec<&str> = dialog
+        let identifiers: Vec<String> = dialog
             .linear_issues
             .iter()
-            .map(|li| li.identifier.as_str())
+            .map(|issue| issue.identifier.clone())
             .collect();
         render_tag_field(
             frame,
+            field_area(1),
             "Linear:",
+            None,
             &identifiers,
-            linear_area,
-            dialog.current_field() == DialogField::Linear,
-            label_width,
+            focused == DialogField::Linear,
         );
-        next_row += 2;
     }
 
     // Takes the PR row's place: orchestrators have projects instead of PRs.
     if dialog.linear_available && dialog.kind.links_linear_projects() {
-        let project_area = Rect::new(inner.x + 1, inner.y + next_row, inner.width - 2, 1);
-        let names: Vec<&str> = dialog
+        let names: Vec<String> = dialog
             .linear_projects
             .iter()
-            .map(|p| p.name.as_str())
+            .map(|project| project.name.clone())
             .collect();
         render_tag_field(
             frame,
+            field_area(1),
             "Projects:",
+            None,
             &names,
-            project_area,
-            dialog.current_field() == DialogField::LinearProject,
-            label_width,
+            focused == DialogField::LinearProject,
         );
-        next_row += 2;
     }
 
     if dialog.github_available && dialog.kind != IssueKind::Orchestrator {
-        let github_area = Rect::new(inner.x + 1, inner.y + next_row, inner.width - 2, 1);
-        render_github_pr_field(
+        let numbers: Vec<String> = dialog
+            .github_prs
+            .iter()
+            .map(|pr| format!("#{}", pr.number))
+            .collect();
+        render_tag_field(
             frame,
-            &dialog.github_prs,
-            dialog.github_stack,
-            github_area,
-            dialog.current_field() == DialogField::GithubPr,
-            label_width,
+            field_area(1),
+            "GitHub:",
+            dialog.github_stack.map(|number| format!("Stack #{number}")),
+            &numbers,
+            focused == DialogField::GithubPr,
         );
-        next_row += 2;
     }
 
     // Resume markers come from the live issue, not a dialog-open snapshot:
@@ -116,80 +145,85 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
 
     if dialog.kind.is_agentic() {
         if !dialog.available_agents.is_empty() {
-            let agent_area = Rect::new(inner.x + 1, inner.y + next_row, inner.width - 2, 1);
-            render_agent_field(
-                frame,
-                dialog,
-                sessions,
-                agent_area,
-                dialog.current_field() == DialogField::Agent,
-                label_width,
-            );
-            next_row += 2;
+            let agents = RadioField {
+                label: "Agent:",
+                options: dialog
+                    .available_agents
+                    .iter()
+                    .map(|agent| {
+                        // ↺ = this agent has a session to resume.
+                        if dialog.shows_session(*agent, sessions) {
+                            format!("{agent} \u{21ba}")
+                        } else {
+                            agent.to_string()
+                        }
+                    })
+                    .collect(),
+                selected: dialog
+                    .available_agents
+                    .iter()
+                    .position(|agent| *agent == dialog.agent_kind),
+                note: "",
+            };
+            render_radio_field(frame, field_area(1), &agents, focused == DialogField::Agent);
         }
 
-        let mode_area = Rect::new(inner.x + 1, inner.y + next_row, inner.width - 2, 1);
-        render_mode_field(
+        let mut modes = vec![AgentMode::Plan, AgentMode::Build];
+        if crate::external::agent::supports_yolo(dialog.agent_kind) {
+            modes.push(AgentMode::Yolo);
+        }
+        let mode_field = RadioField {
+            label: "Mode:",
+            options: modes.iter().map(|mode| mode.to_string()).collect(),
+            selected: modes.iter().position(|mode| *mode == dialog.agent_mode),
+            note: "",
+        };
+        render_radio_field(
             frame,
-            &dialog.agent_mode,
-            dialog.agent_kind,
-            mode_area,
-            dialog.current_field() == DialogField::Mode,
-            label_width,
+            field_area(1),
+            &mode_field,
+            focused == DialogField::Mode,
         );
-        next_row += 2;
     }
 
-    let is_title_focused = dialog.current_field() == DialogField::Title;
-    let title_rows = render_title_field(
+    render_text_field(
         frame,
-        &TitleFieldParams {
-            label: "Title:",
-            value: &dialog.title,
-            cursor: dialog.title_cursor,
-            x: inner.x + 1,
-            y: inner.y + next_row,
-            total_width: inner.width - 2,
-            focused: is_title_focused,
-            label_width,
-        },
+        field_area(TITLE_ROWS),
+        "Title:",
+        &dialog.title,
+        focused == DialogField::Title,
     );
-    next_row += title_rows + 1;
 
     let prompt_label = if dialog.kind == IssueKind::NonAgentic {
         "Notes:"
     } else {
         "Prompt:"
     };
-
-    let available_for_prompt = inner.height.saturating_sub(next_row + 2) as usize;
-    let visible_lines = available_for_prompt.clamp(3, PROMPT_VISIBLE_LINES);
-
-    let is_prompt_focused = dialog.current_field() == DialogField::Prompt;
-
-    let label_area = Rect::new(inner.x + 1, inner.y + next_row, label_width as u16, 1);
-    let label_style = field_label_style(is_prompt_focused);
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            format!("{:<width$}", prompt_label, width = label_width),
-            label_style,
-        )),
-        label_area,
-    );
-
+    let is_prompt_focused = focused == DialogField::Prompt;
+    let prompt_rows = inner
+        .height
+        .saturating_sub(next_row + 2)
+        .clamp(3, PROMPT_VISIBLE_LINES);
     let prompt_area = Rect::new(
-        inner.x + 1 + label_width as u16,
+        inner.x + 1,
         inner.y + next_row,
-        inner.width.saturating_sub(2 + label_width as u16),
-        visible_lines as u16,
+        inner.width - 2,
+        prompt_rows,
     );
-    render_prompt_field(frame, dialog, prompt_area, is_prompt_focused);
+    let prompt_text_area = render_text_field(
+        frame,
+        prompt_area,
+        prompt_label,
+        &dialog.prompt,
+        is_prompt_focused,
+    );
+    render_scrollbar(frame, &dialog.prompt, prompt_text_area);
 
     let footer_y = inner.y + inner.height - 2;
     let on_external_field = dialog.is_on_linear_field()
         || dialog.is_on_linear_project_field()
         || dialog.is_on_github_field();
-    let submit_hint = if dialog.editing_index.is_some() || dialog.kind == IssueKind::NonAgentic {
+    let submit_hint = if dialog.is_editing() || dialog.kind == IssueKind::NonAgentic {
         "save"
     } else {
         "start"
@@ -224,430 +258,293 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
     frame.render_widget(Paragraph::new(footer), footer_area);
 }
 
-fn render_prompt_field(
-    frame: &mut Frame,
-    dialog: &crate::app::DialogState,
-    area: Rect,
-    focused: bool,
-) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-
-    let content_len = dialog.prompt.lines().len();
-    let cursor_row = dialog.prompt.cursor().0;
-
-    if focused {
-        frame.render_widget(&dialog.prompt, area);
+/// The label column every field row starts with, highlighted when focused.
+fn field_label(label: &str, focused: bool) -> Span<'static> {
+    let style = if focused {
+        styles::accent_bold()
     } else {
-        let text = dialog.prompt_text();
-        let display_lines: Vec<Line> = text
-            .lines()
-            .map(|l| Line::from(Span::styled(l, styles::dim_style())))
-            .collect();
+        styles::dim_style()
+    };
+    Span::styled(
+        format!("{label:<width$}", width = LABEL_WIDTH as usize),
+        style,
+    )
+}
+
+/// A multi-line text field: the label, then the editor in the rest of
+/// `area`. Unfocused it shows the text dimmed without a cursor. Returns the
+/// area the text takes.
+fn render_text_field(
+    frame: &mut Frame,
+    area: Rect,
+    label: &str,
+    text: &TextArea,
+    focused: bool,
+) -> Rect {
+    frame.render_widget(
+        Paragraph::new(field_label(label, focused)),
+        Rect { height: 1, ..area },
+    );
+    let text_area = Rect {
+        x: area.x + LABEL_WIDTH,
+        width: area.width.saturating_sub(LABEL_WIDTH),
+        ..area
+    };
+    if focused {
+        frame.render_widget(text, text_area);
+    } else {
+        let lines: Vec<Line> = text.lines().iter().map(Line::raw).collect();
         frame.render_widget(
-            Paragraph::new(display_lines).wrap(ratatui::widgets::Wrap { trim: false }),
-            area,
+            Paragraph::new(lines)
+                .style(styles::dim_style())
+                .wrap(Wrap { trim: false }),
+            text_area,
         );
     }
+    text_area
+}
 
-    let scrollbar_content = content_len.max(area.height as usize);
+fn render_scrollbar(frame: &mut Frame, text: &TextArea, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let content = text.lines().len().max(area.height as usize);
     let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
         .thumb_style(Style::default().fg(styles::ACCENT))
         .track_style(styles::dim_style());
-    let mut state = ScrollbarState::new(scrollbar_content).position(cursor_row);
+    let mut state = ScrollbarState::new(content).position(text.cursor().0);
     frame.render_stateful_widget(scrollbar, area, &mut state);
 }
 
-const TITLE_MAX_ROWS: u16 = 3;
-
-struct TitleFieldParams<'a> {
+/// A labelled row of radio buttons: `[● chosen]  [○ other]`, with an
+/// optional dim `note` after them.
+struct RadioField<'a> {
     label: &'a str,
-    value: &'a str,
-    cursor: usize,
-    x: u16,
-    y: u16,
-    total_width: u16,
-    focused: bool,
-    label_width: usize,
+    options: Vec<String>,
+    selected: Option<usize>,
+    note: &'a str,
 }
 
-/// Renders the title field with text wrapping. Returns the number of rows used.
-fn render_title_field(frame: &mut Frame, params: &TitleFieldParams) -> u16 {
-    let TitleFieldParams {
-        label,
-        value,
-        cursor,
-        x,
-        y,
-        total_width,
-        focused,
-        label_width,
-    } = *params;
-
-    let label_style = field_label_style(focused);
-    let value_style = field_value_style(focused);
-
-    let value_width = total_width.saturating_sub(label_width as u16) as usize;
-    if value_width == 0 {
-        return 1;
-    }
-
-    let chars: Vec<char> = value.chars().collect();
-    let char_count = chars.len();
-    let safe_cursor = cursor.min(char_count);
-
-    // Build visual lines by wrapping at value_width
-    let mut visual_lines: Vec<String> = Vec::new();
-    let mut cursor_visual_row: usize = 0;
-    let mut cursor_visual_col: usize = 0;
-
-    if chars.is_empty() {
-        visual_lines.push(String::new());
-        cursor_visual_row = 0;
-        cursor_visual_col = 0;
-    } else {
-        let mut col = 0;
-        while col < chars.len() {
-            let end = (col + value_width).min(chars.len());
-            let segment: String = chars[col..end].iter().collect();
-
-            if safe_cursor >= col && safe_cursor < end {
-                cursor_visual_row = visual_lines.len();
-                cursor_visual_col = safe_cursor - col;
-            }
-
-            visual_lines.push(segment);
-            col = end;
-        }
-
-        // Cursor at end of text
-        if safe_cursor >= chars.len() {
-            if chars.len().is_multiple_of(value_width) {
-                visual_lines.push(String::new());
-                cursor_visual_row = visual_lines.len() - 1;
-                cursor_visual_col = 0;
-            } else {
-                let last_segment_start = chars.len() - (chars.len() % value_width);
-                cursor_visual_row = visual_lines.len() - 1;
-                cursor_visual_col = safe_cursor - last_segment_start;
-            }
-        }
-    }
-
-    let display_rows = (visual_lines.len() as u16).clamp(1, TITLE_MAX_ROWS);
-
-    // Scroll so cursor is visible
-    let scroll_offset = if cursor_visual_row >= display_rows as usize {
-        cursor_visual_row - display_rows as usize + 1
-    } else {
-        0
-    };
-
-    // Render label on the first row
-    let label_area = Rect::new(x, y, label_width as u16, 1);
-    frame.render_widget(
-        Paragraph::new(Span::styled(
-            format!("{:<width$}", label, width = label_width),
-            label_style,
-        )),
-        label_area,
-    );
-
-    // Render wrapped text lines
-    let value_x = x + label_width as u16;
-    let visible_end = (scroll_offset + display_rows as usize).min(visual_lines.len());
-    for (i, line) in visual_lines[scroll_offset..visible_end].iter().enumerate() {
-        let line_area = Rect::new(value_x, y + i as u16, value_width as u16, 1);
-        frame.render_widget(
-            Paragraph::new(Span::styled(line.as_str(), value_style)),
-            line_area,
-        );
-    }
-
-    // Render cursor only when focused
-    if focused {
-        let cursor_screen_row = cursor_visual_row.saturating_sub(scroll_offset);
-        if (cursor_screen_row as u16) < display_rows {
-            let cursor_x = value_x + cursor_visual_col as u16;
-            let cursor_y = y + cursor_screen_row as u16;
-
-            if cursor_x < value_x + value_width as u16 {
-                let cursor_char = visual_lines
-                    .get(cursor_visual_row)
-                    .and_then(|l| l.chars().nth(cursor_visual_col))
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| " ".to_string());
-
-                let cursor_area = Rect::new(cursor_x, cursor_y, 1, 1);
-                frame.render_widget(
-                    Paragraph::new(Span::styled(
-                        cursor_char,
-                        Style::default()
-                            .fg(styles::ACCENT)
-                            .add_modifier(Modifier::REVERSED),
-                    )),
-                    cursor_area,
-                );
-            }
-        }
-    }
-
-    display_rows
-}
-
-fn render_kind_field(
-    frame: &mut Frame,
-    kind: IssueKind,
-    area: Rect,
-    focused: bool,
-    label_width: usize,
-) {
-    let label_style = field_label_style(focused);
-    let selected_style = styles::accent_bold();
-    let unselected_style = styles::dim_style();
-    let indicator = |selected: bool| if selected { "\u{25cf}" } else { "\u{25cb}" };
-
-    let options = [
-        (IssueKind::Agentic, "Agentic"),
-        (IssueKind::Orchestrator, "Orchestrator"),
-        (IssueKind::NonAgentic, "Todo"),
-    ];
-
-    let mut spans = vec![Span::styled(
-        format!("{:<width$}", "Kind:", width = label_width),
-        label_style,
-    )];
-    if kind == IssueKind::Cloud {
-        spans.push(Span::styled(
-            format!("[{} Cloud]", indicator(true)),
-            selected_style,
-        ));
-        spans.push(Span::styled("  locked", unselected_style));
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
-        return;
-    }
-    for (i, (option, label)) in options.iter().enumerate() {
-        if i > 0 {
+fn render_radio_field(frame: &mut Frame, area: Rect, field: &RadioField, focused: bool) {
+    let mut spans = vec![field_label(field.label, focused)];
+    for (index, option) in field.options.iter().enumerate() {
+        if index > 0 {
             spans.push(Span::raw("  "));
         }
-        let selected = kind == *option;
-        spans.push(Span::styled(
-            format!("[{} {}]", indicator(selected), label),
-            if selected {
-                selected_style
-            } else {
-                unselected_style
-            },
-        ));
-    }
-
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
-fn render_agent_field(
-    frame: &mut Frame,
-    dialog: &DialogState,
-    sessions: &BTreeMap<AgentKind, String>,
-    area: Rect,
-    focused: bool,
-    label_width: usize,
-) {
-    let label_style = field_label_style(focused);
-    let selected_style = styles::accent_bold();
-    let unselected_style = styles::dim_style();
-    let indicator = |selected: bool| if selected { "\u{25cf}" } else { "\u{25cb}" };
-
-    let mut spans = vec![Span::styled(
-        format!("{:<width$}", "Agent:", width = label_width),
-        label_style,
-    )];
-
-    for (i, kind) in dialog.available_agents.iter().enumerate() {
-        if i > 0 {
-            spans.push(Span::raw("  "));
-        }
-        let selected = *kind == dialog.agent_kind;
-        // ↺ = this agent has a session to resume.
-        let resume_marker = if dialog.shows_session(*kind, sessions) {
-            " \u{21ba}"
+        let (indicator, style) = if field.selected == Some(index) {
+            ("\u{25cf}", styles::accent_bold())
         } else {
-            ""
+            ("\u{25cb}", styles::dim_style())
         };
+        spans.push(Span::styled(format!("[{indicator} {option}]"), style));
+    }
+    if !field.note.is_empty() {
         spans.push(Span::styled(
-            format!("[{} {}{}]", indicator(selected), kind, resume_marker),
-            if selected {
-                selected_style
-            } else {
-                unselected_style
-            },
+            format!("  {}", field.note),
+            styles::dim_style(),
         ));
     }
-
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 /// A labelled row of comma-separated tags that collapses the overflow into
-/// `+N`.
+/// `+N`, after an optional `lead` tag that is always shown. A dash stands in
+/// when there is nothing to show.
 fn render_tag_field(
     frame: &mut Frame,
+    area: Rect,
     label: &str,
-    tags: &[&str],
-    area: Rect,
+    lead: Option<String>,
+    tags: &[String],
     focused: bool,
-    label_width: usize,
 ) {
-    let label_style = field_label_style(focused);
-    let accent_style = styles::accent_bold();
-
-    let mut spans = vec![Span::styled(
-        format!("{:<width$}", label, width = label_width),
-        label_style,
-    )];
-
-    if tags.is_empty() {
+    let mut spans = vec![field_label(label, focused)];
+    if lead.is_none() && tags.is_empty() {
         spans.push(Span::styled("\u{2014}", styles::dim_style()));
-    } else {
-        let available = (area.width as usize).saturating_sub(label_width);
-        let mut used = 0;
-        for (i, tag) in tags.iter().enumerate() {
-            let sep = if i > 0 { ", " } else { "" };
-            let text = format!("{}{}", sep, tag);
-            if used + text.len() > available && i > 0 {
-                let remaining_count = tags.len() - i;
-                spans.push(Span::styled(
-                    format!("+{}", remaining_count),
-                    styles::dim_style(),
-                ));
-                break;
-            }
-            if i > 0 {
-                spans.push(Span::styled(", ", styles::dim_style()));
-            }
-            spans.push(Span::styled(tag.to_string(), accent_style));
-            used += text.len();
+    }
+    if let Some(lead) = lead {
+        spans.push(Span::styled(format!("{lead}  "), styles::accent_bold()));
+    }
+
+    let available = area.width as usize;
+    let mut used: usize = spans.iter().map(Span::width).sum();
+    for (index, tag) in tags.iter().enumerate() {
+        let separator = if index > 0 { ", " } else { "" };
+        let tag = Span::styled(tag.clone(), styles::accent_bold());
+        if index > 0 && used + separator.len() + tag.width() > available {
+            spans.push(Span::styled(
+                format!("+{}", tags.len() - index),
+                styles::dim_style(),
+            ));
+            break;
         }
+        used += separator.len() + tag.width();
+        spans.push(Span::styled(separator, styles::dim_style()));
+        spans.push(tag);
     }
 
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_github_pr_field(
-    frame: &mut Frame,
-    github_prs: &[LinkedGithubPr],
-    github_stack: Option<u32>,
-    area: Rect,
-    focused: bool,
-    label_width: usize,
-) {
-    let label_style = field_label_style(focused);
-    let accent_style = styles::accent_bold();
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::DialogState;
+    use crate::config::{AppConfig, AppState};
+    use crate::types::{AgentKind, Column, Issue, LinkedGithubPr};
 
-    let mut spans = vec![Span::styled(
-        format!("{:<width$}", "GitHub:", width = label_width),
-        label_style,
-    )];
-
-    if let Some(number) = github_stack {
-        spans.push(Span::styled(format!("Stack #{number}  "), accent_style));
-    }
-    if github_prs.is_empty() && github_stack.is_none() {
-        spans.push(Span::styled("\u{2014}", styles::dim_style()));
-    } else {
-        let available = (area.width as usize).saturating_sub(label_width);
-        let mut used = 0;
-        for (i, pr) in github_prs.iter().enumerate() {
-            let sep = if i > 0 { ", " } else { "" };
-            let text = format!("{}#{}", sep, pr.number);
-            if used + text.len() > available && i > 0 {
-                let remaining_count = github_prs.len() - i;
-                spans.push(Span::styled(
-                    format!("+{}", remaining_count),
-                    styles::dim_style(),
-                ));
-                break;
-            }
-            if i > 0 {
-                spans.push(Span::styled(", ", styles::dim_style()));
-            }
-            spans.push(Span::styled(format!("#{}", pr.number), accent_style));
-            used += text.len();
-        }
+    fn row_of(width: u16, draw: impl FnOnce(&mut Frame, Rect)) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 1)).unwrap();
+        terminal.draw(|frame| draw(frame, frame.area())).unwrap();
+        let buffer = terminal.backend().buffer();
+        let row: String = (0..width).map(|x| buffer[(x, 0)].symbol()).collect();
+        row.trim_end().to_string()
     }
 
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
-fn render_mode_field(
-    frame: &mut Frame,
-    mode: &AgentMode,
-    agent_kind: AgentKind,
-    area: Rect,
-    focused: bool,
-    label_width: usize,
-) {
-    let label_style = field_label_style(focused);
-
-    let selected_style = styles::accent_bold();
-    let unselected_style = styles::dim_style();
-
-    let indicator = |selected: bool| if selected { "\u{25cf}" } else { "\u{25cb}" };
-
-    let plan_selected = *mode == AgentMode::Plan;
-    let build_selected = *mode == AgentMode::Build;
-    let yolo_selected = *mode == AgentMode::Yolo;
-
-    let mut spans = vec![
-        Span::styled(
-            format!("{:<width$}", "Mode:", width = label_width),
-            label_style,
-        ),
-        Span::styled(
-            format!("[{} plan]", indicator(plan_selected)),
-            if plan_selected {
-                selected_style
-            } else {
-                unselected_style
-            },
-        ),
-        Span::raw("  "),
-        Span::styled(
-            format!("[{} build]", indicator(build_selected)),
-            if build_selected {
-                selected_style
-            } else {
-                unselected_style
-            },
-        ),
-    ];
-
-    if crate::external::agent::supports_yolo(agent_kind) {
-        spans.push(Span::raw("  "));
-        spans.push(Span::styled(
-            format!("[{} yolo]", indicator(yolo_selected)),
-            if yolo_selected {
-                selected_style
-            } else {
-                unselected_style
-            },
-        ));
+    fn tags(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| name.to_string()).collect()
     }
 
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
-fn field_label_style(focused: bool) -> Style {
-    if focused {
-        styles::accent_bold()
-    } else {
-        styles::dim_style()
+    #[test]
+    fn radio_field_marks_the_selected_option() {
+        let field = RadioField {
+            label: "Mode:",
+            options: tags(&["plan", "build", "yolo"]),
+            selected: Some(1),
+            note: "",
+        };
+        let row = row_of(60, |frame, area| {
+            render_radio_field(frame, area, &field, false)
+        });
+        assert_eq!(
+            row,
+            "Mode:     [\u{25cb} plan]  [\u{25cf} build]  [\u{25cb} yolo]"
+        );
     }
-}
 
-fn field_value_style(focused: bool) -> Style {
-    if focused {
-        Style::default().fg(styles::TEXT)
-    } else {
-        styles::dim_style()
+    #[test]
+    fn radio_field_shows_its_note() {
+        let field = RadioField {
+            label: "Kind:",
+            options: tags(&["Cloud"]),
+            selected: Some(0),
+            note: "locked",
+        };
+        let row = row_of(60, |frame, area| {
+            render_radio_field(frame, area, &field, true)
+        });
+        assert_eq!(row, "Kind:     [\u{25cf} Cloud]  locked");
+    }
+
+    #[test]
+    fn tag_field_shows_a_dash_when_empty() {
+        let row = row_of(40, |frame, area| {
+            render_tag_field(frame, area, "Linear:", None, &[], false)
+        });
+        assert_eq!(row, "Linear:   \u{2014}");
+    }
+
+    #[test]
+    fn tag_field_collapses_what_does_not_fit() {
+        let all = tags(&["ENG-1", "ENG-2", "ENG-3", "ENG-4"]);
+        let wide = row_of(60, |frame, area| {
+            render_tag_field(frame, area, "Linear:", None, &all, false)
+        });
+        assert_eq!(wide, "Linear:   ENG-1, ENG-2, ENG-3, ENG-4");
+
+        let narrow = row_of(26, |frame, area| {
+            render_tag_field(frame, area, "Linear:", None, &all, false)
+        });
+        assert_eq!(narrow, "Linear:   ENG-1, ENG-2+2");
+    }
+
+    #[test]
+    fn tag_field_counts_the_lead_tag_against_the_width() {
+        let numbers = tags(&["#11", "#12", "#13"]);
+        let lead = || Some("Stack #7".to_string());
+        let row = row_of(30, |frame, area| {
+            render_tag_field(frame, area, "GitHub:", lead(), &numbers, false)
+        });
+        assert_eq!(row, "GitHub:   Stack #7  #11, #12+1");
+
+        let only_stack = row_of(30, |frame, area| {
+            render_tag_field(frame, area, "GitHub:", lead(), &[], false)
+        });
+        assert_eq!(only_stack, "GitHub:   Stack #7");
+    }
+
+    fn dialog_screen(app: &App) -> Vec<String> {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
+        terminal.draw(|frame| render_dialog(frame, app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..40)
+            .map(|y| (0..100).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    fn app_with_dialog(dialog: DialogState) -> App {
+        let mut app = App::new(AppConfig::default(), AppState::default());
+        app.dialog = Some(dialog);
+        app
+    }
+
+    fn row_with(rows: &[String], needle: &str) -> usize {
+        rows.iter()
+            .position(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("{needle:?} not on screen:\n{}", rows.join("\n")))
+    }
+
+    #[test]
+    fn prompt_stays_put_as_the_title_grows() {
+        let mut dialog = DialogState::new(
+            AgentKind::Claude,
+            AgentMode::Build,
+            vec![AgentKind::Claude],
+            false,
+            false,
+        );
+        let short = dialog_screen(&app_with_dialog(dialog));
+
+        dialog = DialogState::new(
+            AgentKind::Claude,
+            AgentMode::Build,
+            vec![AgentKind::Claude],
+            false,
+            false,
+        );
+        dialog.title.insert_str("long title ".repeat(30));
+        let long = dialog_screen(&app_with_dialog(dialog));
+
+        assert_eq!(row_with(&short, "Prompt:"), row_with(&long, "Prompt:"));
+        assert_eq!(
+            row_with(&long, "Prompt:"),
+            row_with(&long, "Title:") + TITLE_ROWS as usize + 1
+        );
+    }
+
+    #[test]
+    fn edit_dialog_shows_the_issue_fields() {
+        let mut issue = Issue::new("bork-1", "Existing title", Column::Todo, AgentKind::Claude);
+        issue.prompt = Some("Do the thing".into());
+        issue.github_pr_links = vec![LinkedGithubPr {
+            number: 42,
+            imported: false,
+            import_source: None,
+        }];
+        let dialog = DialogState::from_issue(&issue, vec![AgentKind::Claude], true, true);
+        let screen = dialog_screen(&app_with_dialog(dialog)).join("\n");
+
+        assert!(screen.contains(" Edit Issue "), "{screen}");
+        assert!(screen.contains("Kind:     [\u{25cf} Agentic]"), "{screen}");
+        assert!(screen.contains("Linear:   \u{2014}"), "{screen}");
+        assert!(screen.contains("GitHub:   #42"), "{screen}");
+        assert!(screen.contains("Title:    Existing title"), "{screen}");
+        assert!(screen.contains("Prompt:   Do the thing"), "{screen}");
+        assert!(
+            screen.contains("Enter:next  Ctrl+S:save  Esc:cancel"),
+            "{screen}"
+        );
     }
 }
