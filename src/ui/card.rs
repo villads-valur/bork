@@ -75,8 +75,6 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
     let title_text = styles::truncate(&ctx.issue.title, max_width);
     let title_line = Line::from(highlight_spans(&title_text, ctx.search_query, title_style));
 
-    // Title, status, PR rows, then the bottom line pinned to the last row.
-    // A medium card shows one compact PR row, a full card as many as fit.
     let compact = card_size == CardSize::Medium;
     let pr_row_limit = if compact {
         1

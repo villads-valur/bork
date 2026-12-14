@@ -111,7 +111,6 @@ pub fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     render_footer_content(frame, app, content);
 }
 
-/// A footer row of key hints behind the one-column left margin.
 fn render_hints(
     frame: &mut Frame,
     area: Rect,
@@ -136,7 +135,7 @@ fn render_text_input(frame: &mut Frame, area: Rect, text: &str) {
                 .fg(styles::TEXT)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("\u{2588}", Style::default().fg(styles::ACCENT)),
+        styles::text_cursor(),
     ]);
     frame.render_widget(Paragraph::new(line), area);
 }
@@ -343,13 +342,7 @@ mod tests {
     use crate::config::{AppConfig, AppState};
 
     fn footer_row(app: &App, width: u16) -> String {
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 1)).unwrap();
-        terminal
-            .draw(|frame| render_footer(frame, app, frame.area()))
-            .unwrap();
-        let buffer = terminal.backend().buffer();
-        (0..width).map(|x| buffer[(x, 0)].symbol()).collect()
+        crate::ui::test_screen(width, 1, |frame| render_footer(frame, app, frame.area())).remove(0)
     }
 
     #[test]

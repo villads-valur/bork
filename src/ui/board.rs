@@ -134,26 +134,24 @@ fn render_column(
     let inner = block.inner(area);
 
     let max_cards = (inner.height / card_h) as usize;
-    let viewport_start = (selected_row + 1).saturating_sub(max_cards.max(1));
-    let viewport_end = (viewport_start + max_cards).min(count);
+    let hidden_above = (selected_row + 1).saturating_sub(max_cards).min(count);
+    let hidden_below = count.saturating_sub(hidden_above + max_cards);
+    let shows_cards = max_cards > 0;
 
     // The hidden-card counts sit on the border, so they never take a row
     // from the cards.
-    let hidden_above = viewport_start.min(count);
-    let hidden_below = count - viewport_end;
-    if max_cards > 0 && hidden_above > 0 {
+    if shows_cards && hidden_above > 0 {
         let above = Line::styled(
             format!(" \u{2191} {hidden_above} more "),
             styles::dim_style(),
         );
-        // Next to the column name when there is room, else on the bottom border.
         if title.width() + above.width() < inner.width as usize {
             block = block.title_top(above.right_aligned());
         } else {
             block = block.title_bottom(above);
         }
     }
-    if max_cards > 0 && hidden_below > 0 {
+    if shows_cards && hidden_below > 0 {
         let below = Line::styled(
             format!(" \u{2193} {hidden_below} more "),
             styles::dim_style(),
@@ -173,14 +171,12 @@ fn render_column(
         return;
     }
 
-    for (visible_idx, (_global_idx, issue)) in issues
-        [viewport_start.min(viewport_end)..viewport_end]
-        .iter()
-        .enumerate()
+    for (visible_idx, (_global_idx, issue)) in
+        issues.iter().skip(hidden_above).take(max_cards).enumerate()
     {
         let card_y = inner.y + visible_idx as u16 * card_h;
         let card_area = Rect::new(inner.x, card_y, inner.width, card_h);
-        let is_selected = is_selected_col && (viewport_start + visible_idx) == selected_row;
+        let is_selected = is_selected_col && (hidden_above + visible_idx) == selected_row;
         let marked = project.marked_issues.contains(&issue.id.to_lowercase());
 
         let pr = project.pr_for(issue);
@@ -220,25 +216,17 @@ mod tests {
         let mut project = Project::new(AppConfig::default(), state);
         project.selected_row[Column::Todo.index()] = selected_row;
 
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(40, height)).unwrap();
-        terminal
-            .draw(|frame| {
-                render_column(
-                    frame,
-                    &project,
-                    Column::Todo,
-                    frame.area(),
-                    true,
-                    CardSize::Full,
-                    "",
-                )
-            })
-            .unwrap();
-        let buffer = terminal.backend().buffer();
-        (0..height)
-            .map(|y| (0..40).map(|x| buffer[(x, y)].symbol()).collect())
-            .collect()
+        crate::ui::test_screen(40, height, |frame| {
+            render_column(
+                frame,
+                &project,
+                Column::Todo,
+                frame.area(),
+                true,
+                CardSize::Full,
+                "",
+            )
+        })
     }
 
     #[test]

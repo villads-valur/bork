@@ -117,6 +117,11 @@ pub fn accent_bold() -> Style {
     Style::default().fg(ACCENT).add_modifier(Modifier::BOLD)
 }
 
+/// The block cursor at the end of a one-line text input (search, rename).
+pub fn text_cursor() -> Span<'static> {
+    Span::styled("\u{2588}", Style::default().fg(ACCENT))
+}
+
 /// Opens a centred overlay: clears what is behind it, draws the accent frame
 /// with `title` and returns the area inside the border. `width` and `height`
 /// are the outer size and are capped to the terminal. Every overlay (dialog,
@@ -257,17 +262,10 @@ mod tests {
         assert_eq!(color, Color::Gray);
     }
 
-    fn line_text(line: &Line) -> String {
-        line.spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect()
-    }
-
     #[test]
     fn key_hints_join_key_and_description_pairs() {
         let line = key_hints(&[("Enter", "open"), ("Esc", "close")]);
-        assert_eq!(line_text(&line), "Enter:open  Esc:close");
+        assert_eq!(line.to_string(), "Enter:open  Esc:close");
         assert_eq!(line.spans[0].style, accent_bold());
         assert_eq!(line.spans[1].style, dim_style());
     }
