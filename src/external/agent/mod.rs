@@ -8,17 +8,17 @@ use std::time::Duration;
 use crate::config::{self, AppConfig};
 use crate::error::AppError;
 use crate::external::process::{self, BORK_ISSUE_ID_VAR, BORK_SESSION_VAR, BORK_STATUS_DIR_VAR};
-use crate::external::{github, tmux};
+use crate::external::{github, mux};
 use crate::types::{
     AgentKind, AgentMode, Issue, IssueKind, LinkedGithubPr, LinkedLinear, PrImportSource,
 };
 
-mod claude;
-mod codex;
+pub(crate) mod claude;
+pub(crate) mod codex;
 mod cursor;
 mod handoff;
-mod opencode;
-mod pi;
+pub(crate) mod opencode;
+pub(crate) mod pi;
 
 /// Per-provider surface behind the agent registry. One implementor per
 /// harness; `provider()` maps `AgentKind` to the matching `&'static dyn`.
@@ -228,7 +228,7 @@ pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome
     let session_name = issue.session_name(&config.project_name);
     let cwd = &config.project_root;
 
-    if tmux::session_exists(&session_name) {
+    if mux::session_exists(&session_name) {
         return Ok(LaunchOutcome {
             session_name,
             agent_session_id: issue.current_session_id().map(str::to_string),
@@ -250,7 +250,7 @@ pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome
     // the session keeps status hooks working when the agent is restarted
     // by hand in the pane.
     let status_dir_str = status_dir.to_str().unwrap_or("");
-    tmux::create_session_with_env(
+    mux::create_session_with_env(
         &session_name,
         cwd,
         &[
@@ -263,7 +263,7 @@ pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome
     let (session_id, setup_ran, replaced_lost_session) = match started {
         Ok(started) => started,
         Err(err) => {
-            let pane_output = tmux::capture_pane_history(&session_name, FAILED_PANE_LINES);
+            let pane_output = mux::capture_pane_history(&session_name, FAILED_PANE_LINES);
             return Err(abandon_launch(
                 &config.project_root,
                 &issue.id,
@@ -301,9 +301,9 @@ fn start_in_session(
     launch_cmd: &str,
     handoff: &handoff::Handoff,
 ) -> Result<(Option<String>, bool, bool), AppError> {
-    tmux::send_keys(session_name, launch_cmd)?;
+    mux::send_keys(session_name, launch_cmd)?;
 
-    match handoff.wait(|| tmux::is_pane_alive(session_name))? {
+    match handoff.wait(|| mux::is_pane_alive(session_name))? {
         handoff::Report::Started {
             session_id,
             setup_ran,
@@ -538,7 +538,7 @@ pub fn terminate_session(project_root: &Path, session_name: &str) -> Result<bool
 
 #[cfg(not(test))]
 fn capture_process_sessions(session_name: &str) -> Result<Vec<i32>, AppError> {
-    let pane_pids = tmux::pane_pids(session_name)?;
+    let pane_pids = mux::pane_pids(session_name)?;
     Ok(process::process_session_ids(&pane_pids))
 }
 
@@ -547,11 +547,11 @@ fn capture_process_sessions(_session_name: &str) -> Result<Vec<i32>, AppError> {
     Ok(Vec::new())
 }
 
-/// `tmux::kill_session`, stubbed under test so the suite never talks to a
+/// `mux::kill_session`, stubbed under test so the suite never talks to a
 /// live tmux server.
 #[cfg(not(test))]
 fn kill_tmux_session(session_name: &str) -> Result<bool, AppError> {
-    tmux::kill_session(session_name)
+    mux::kill_session(session_name)
 }
 
 #[cfg(test)]
@@ -781,10 +781,8 @@ fn strip_model_args(args: &[String]) -> Vec<String> {
 
 /// Generate a UUID using the system `uuidgen` command.
 pub(crate) fn generate_uuid() -> Option<String> {
-    Command::new("uuidgen")
-        .output()
+    crate::external::run::stdout(&mut Command::new("uuidgen"))
         .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())
 }
@@ -1497,12 +1495,12 @@ mod tests {
 
     fn test_issue(agent_kind: AgentKind, agent_mode: AgentMode) -> Issue {
         Issue {
+            agent_kind,
             agent_mode,
-            ..Issue::new(
+            ..crate::test_support::test_issue_titled(
                 "bork-1",
                 "Fix bug",
                 crate::types::Column::InProgress,
-                agent_kind,
             )
         }
     }
@@ -1516,26 +1514,9 @@ mod tests {
 
     fn test_config() -> AppConfig {
         AppConfig {
-            project_name: "bork".to_string(),
             project_root: std::path::PathBuf::from("/tmp/test"),
-            agent_kind: AgentKind::OpenCode,
-            agent_mode: None,
-            default_prompt: Some("The source code is in main/.".to_string()),
-            review_prompt: None,
-            stack_review_prompt: None,
-            orchestrator_prompt: None,
-            setup_script: None,
-            teardown_script: None,
-            done_session_ttl: 300,
-            debug: false,
-            auto_import_reviews: true,
-            auto_import_authored_prs: true,
-            agents_allowlist: None,
-            prune_threshold: crate::config::DEFAULT_PRUNE_THRESHOLD,
-            auto_prune_check_interval: crate::config::DEFAULT_AUTO_PRUNE_CHECK_INTERVAL,
-            keep_deleted_days: crate::config::DEFAULT_KEEP_DELETED_DAYS,
-            cloud_agents: false,
-            agent_launch: std::collections::HashMap::new(),
+            default_prompt: Some(TEST_DEFAULT.to_string()),
+            ..crate::test_support::test_config()
         }
     }
 

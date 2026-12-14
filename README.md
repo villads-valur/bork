@@ -133,7 +133,7 @@ bork --help
 | `bork install` | Install agent status hooks |
 | `bork worktree <id> [slug]` | Create a git worktree for an issue |
 | `bork uninstall` | Remove agent status hooks |
-| `bork project list` | List all registered projects |
+| `bork project list [--json]` | List all registered projects (`--json`: name, path and sidebar label) |
 | `bork project add [path]` | Register a project (defaults to current directory) |
 | `bork project remove [path]` | Unregister a project |
 | `bork issue list` | List all issues (`--json` for structured output) |
@@ -199,7 +199,7 @@ Bork ships with hooks that report agent status (Idle, Busy, Waiting, Error) back
 - **Pi**: Installs a status extension to `~/.pi/agent/extensions/bork-status.ts`
 - **Cursor**: Installs nothing, on purpose. `cursor-agent` never fires a `stop` event, so there is no Idle signal, and hooks that only ever write Busy would leave every Cursor card stuck on Busy (bork never expires an old status). With no status file, bork shows a live Cursor session as Idle instead.
 
-`bork install` also deploys the `worktree` and `bork-cli` skills into the project at `.claude/skills/` (Claude Code) and `.agents/skills/` (the cross-agent standard read by Pi and others).
+`bork install` also deploys the `worktree` and `bork-cli` skills into the project at `.claude/skills/` (Claude Code) and `.agents/skills/` (the cross-agent standard read by Pi and others). When `multiplexer` is `rex` or `auto` and `rex` is on `PATH`, it adds the [Rex Ctrl+q binding and palette actions](#rex-terminal-experimental) to Rex's `init.lua` as well.
 
 These are installed automatically by `bork init`. Use `bork install` / `bork uninstall` to manage them manually.
 
@@ -382,7 +382,7 @@ default_agent = "opencode"
 default_mode = "plan"
 ```
 
-In config files, `default_agent` and `default_mode` are aliases for `agent_kind` and `agent_mode`. The CLI requires `agent_kind` and `agent_mode`. Use one spelling for each setting in a file; if both appear, `agent_kind` and `agent_mode` take precedence.
+`default_agent` and `default_mode` are aliases for `agent_kind` and `agent_mode`, in config files and in `bork config`. Use one spelling for each setting in a file; if both appear, `agent_kind` and `agent_mode` take precedence. `bork config set` updates the spelling the file already uses.
 
 These defaults apply to new issues. Without `agent_mode`, new issues start in yolo for agents that support it (claude, codex) and build for the rest. Existing issues keep their saved agent and mode. Override either when creating an issue, or update an existing one:
 
@@ -399,6 +399,8 @@ Edit `<project>/.bork/config.toml` to offer only Claude and OpenCode in that pro
 agents = ["claude", "opencode"]
 default_agent = "claude"
 ```
+
+Or run `bork config set agents claude,opencode` (add `--global` for the global file).
 
 Use the same keys in the global file to set your usual list. A project's `agents` list replaces the whole global list, so a project can include an agent excluded globally. The list controls picker choices, not a restriction on explicit CLI `--agent` overrides.
 
@@ -433,7 +435,7 @@ Lists replace each other per key; they are not combined. Clearing the general `a
 
 Flags apply when bork launches or resumes an agent process, including sessions for existing issues. They do not change an already-running process. Each argument is shell-escaped individually, so a value containing spaces stays one argument.
 
-Agent lists and launch args must be edited in the config files; `bork config set` supports only the scalar keys shown by `bork config list`. Keep top-level settings such as `default_agent` above any `[agent.*]` section headers. Alternatively, use dotted keys at the top level:
+Launch args must be edited in the config files; `bork config set` supports the keys shown by `bork config list`. Keep top-level settings such as `default_agent` above any `[agent.*]` section headers. Alternatively, use dotted keys at the top level:
 
 ```toml
 agent.claude.args = ["--verbose"]
@@ -444,7 +446,7 @@ agent.claude.mode.plan.args = ["--permission-mode", "plan"]
 
 ```toml
 # All keys are optional. The same schema is accepted in both files.
-project_name     = "myproject"                       # project file only
+project_name     = "myproject"                       # project file; prefixes issue IDs and tmux sessions, so `bork config set` won't change it
 agent_kind       = "opencode"                        # default agent for this project
 agent_mode       = "plan"                            # default mode (plan/build/yolo) for new issues when --mode is omitted
 agents           = ["opencode", "claude", "codex", "pi", "cursor"]   # allowed agent picker entries (order matters)
@@ -457,23 +459,51 @@ teardown_script  = "docker compose down"             # run inside a worktree bef
 auto_import_reviews      = true                      # auto-create issues from PRs you're asked to review
 auto_import_authored_prs = true                      # auto-create issues from PRs you authored
 done_session_ttl = 300                               # seconds a Done tmux session lingers
+prune_threshold  = 10                                # offer to prune once this many worktrees are on disk
+auto_prune_check_interval = 86400                    # minimum seconds between prune prompts
+keep_deleted_days = 30                               # days a deleted issue stays restorable (0 = purge on the next sweep)
 debug            = false                             # enable debug-only keybindings
+cloud_agents     = false                             # experimental Cursor cloud agents
+multiplexer      = "tmux"                            # global file only: tmux, rex or auto (see below)
 ```
+
+A value bork can't use (a word where a number goes, an unknown agent) is skipped, so the setting keeps the value from the global file or the built-in default.
 
 Set `auto_import_reviews = false` (or `auto_import_authored_prs = false`) on a throwaway clone of a repo where you don't want to be pestered by PRs. Existing imported issues keep their lifecycle (completed reviews still move to Done); only new auto-imports stop. Manual import from the PR picker still works.
 
 Resolution order (later values win): built-in defaults → `~/.config/bork/config.toml` → `<project>/.bork/config.toml` → CLI flags.
 
-You can also read and write scalar settings from the CLI:
+You can also read and write every setting in the reference above from the CLI (all but `project_name` can be set):
 
 ```bash
-bork config list                              # show resolved scalar settings
+bork config list                              # show every resolved setting
 bork config get auto_import_reviews           # print a single resolved value
 bork config set auto_import_reviews false     # write to <project>/.bork/config.toml
-bork config set agent_kind claude --global # write to ~/.config/bork/config.toml
+bork config set agent_kind claude --global    # write to ~/.config/bork/config.toml
 ```
 
+`bork config set` checks the value first and keeps the rest of the file, comments included, as it is.
+
 A running TUI picks up project config changes within ~2 seconds. Restart bork after changing global defaults or the agent picker list.
+
+### Rex Terminal (experimental)
+
+bork can host agent sessions in [Rex](https://www.superlogical.com/rex) instead of tmux. Set it in the global config only, since it depends on the terminal app rather than the project:
+
+```toml
+# ~/.config/bork/config.toml
+multiplexer = "auto"   # "tmux" (default), "rex", or "auto": Rex when bork runs in a Rex terminal outside tmux
+```
+
+Or run `bork config set multiplexer auto --global`. Any other value means tmux.
+
+With Rex, bork runs straight in your Rex tab without the `bork-tui` wrapper session. Each card's agent gets its own Rex session, with its first tab named after the card, and opening a card switches the Rex app to that session. The board keeps Rex's sidebar in step (agent sessions right after the board's session, in column order, Done collapsed), and reports cards that need you as blocked tasks on the board's tab (`OSC 7501`), so Rex marks the board in its session picker and tab header.
+
+Rex tells bork when sessions change, so the session list refreshes at once (with a 30s poll as a safety net). Claude Code and Pi report their state to their terminal (`OSC 7501`), and bork reads those reports on top of its hook files, so their cards' status comes from the agent itself. Port badges come from each Rex terminal's own ports report.
+
+`bork install` writes a marked block into Rex's `init.lua` (`REX_CONFIG`, else `~/.config/rex/init.lua`) and reloads Rex's config; `bork uninstall` removes it. The block ([`src/external/rex_board.lua`](src/external/rex_board.lua)) binds Ctrl+q to switch back to the board's session, which bork records in `~/.config/bork/rex-board-session`, and adds two palette actions: `New bork Card…` and `bork Card Actions…` (from an agent session: open its PR, or move the card). The actions run the `bork` on your shell's `PATH` when `bork install` runs (else the binary that ran it), since Rex.app's `PATH` may not find it; `bork install` prints which. If the file already defines `bork_board` outside the block, `bork install` leaves it alone.
+
+Requirements and limits: the `rex` CLI must be on `PATH`, and Rex.app needs Remote Control turned on (Settings → General) so bork can switch it to a card's session. Sessions started under tmux aren't visible to a Rex board, and the other way round. With `auto`, each bork process picks for itself, so a `bork issue start` run outside Rex starts its agent in tmux; use `rex` if you also run bork from other terminals.
 
 ### Worktree Setup & Teardown Scripts
 

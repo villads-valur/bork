@@ -1,0 +1,69 @@
+//! Fixtures shared by the unit tests. Use these instead of writing another
+//! `AppConfig` literal or issue builder in a test module, and change the
+//! fields a test cares about on the returned value.
+
+use std::path::PathBuf;
+
+use crate::config::AppConfig;
+use crate::types::{AgentKind, Column, Issue};
+
+/// Config for a project called `bork` rooted at `/tmp/test-bork`.
+pub fn test_config() -> AppConfig {
+    test_config_named("bork")
+}
+
+/// Config for a project called `name` rooted at `/tmp/test-{name}`, for
+/// tests with several projects. Every setting is the built-in default, and
+/// nothing is read from the config files on this machine.
+pub fn test_config_named(name: &str) -> AppConfig {
+    AppConfig {
+        project_name: name.to_string(),
+        project_root: PathBuf::from(format!("/tmp/test-{name}")),
+        ..AppConfig::default()
+    }
+}
+
+/// An OpenCode issue titled `Test issue {id}`.
+pub fn test_issue(id: &str, column: Column) -> Issue {
+    test_issue_titled(id, &format!("Test issue {id}"), column)
+}
+
+/// An OpenCode issue with its own title, for tests that search or sort by it.
+pub fn test_issue_titled(id: &str, title: &str, column: Column) -> Issue {
+    Issue::new(id, title, column, AgentKind::OpenCode)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn named_config_differs_from_the_default_only_in_name_and_root() {
+        let config = test_config_named("alpha");
+        assert_eq!(config.project_name, "alpha");
+        assert_eq!(config.project_root, PathBuf::from("/tmp/test-alpha"));
+        assert_eq!(config.agent_kind, AgentKind::OpenCode);
+        assert_eq!(config.default_prompt, None);
+        assert_eq!(config.agents_allowlist, None);
+        assert!(config.auto_import_reviews);
+    }
+
+    #[test]
+    fn test_config_is_the_bork_project() {
+        let config = test_config();
+        assert_eq!(config.project_name, "bork");
+        assert_eq!(config.project_root, PathBuf::from("/tmp/test-bork"));
+    }
+
+    #[test]
+    fn issues_default_to_a_title_built_from_the_id() {
+        let issue = test_issue("bork-1", Column::InProgress);
+        assert_eq!(issue.id, "bork-1");
+        assert_eq!(issue.title, "Test issue bork-1");
+        assert_eq!(issue.column, Column::InProgress);
+        assert_eq!(issue.agent_kind, AgentKind::OpenCode);
+
+        let titled = test_issue_titled("bork-2", "Fix login", Column::Todo);
+        assert_eq!(titled.title, "Fix login");
+    }
+}

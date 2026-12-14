@@ -1,38 +1,35 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use serde_json::Value;
 
 use crate::error::AppError;
-use crate::external::tmux;
+use crate::external::{mux, process, run};
 
 pub fn check_available() -> bool {
-    Command::new("tuicr")
-        .arg("--help")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    run::stdout(tuicr_command().arg("--help")).is_ok()
+}
+
+fn tuicr_command() -> Command {
+    let mut command = Command::new("tuicr");
+    crate::external::harden_command(&mut command);
+    command
 }
 
 const TUICR_WINDOW: &str = "tuicr";
 const MODE_OPTION: &str = "@bork-tuicr-mode";
 
-const SHELLS: &[&str] = &[
-    "sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu",
-];
-
 /// Show tuicr in `session`, reusing its tuicr window when there is one.
 pub fn open_in_session(session: &str, cwd: &Path, pr: Option<u32>) -> Result<(), AppError> {
-    let Some(window) = tmux::window_ids(session, TUICR_WINDOW)?.into_iter().next() else {
-        tmux::create_window(session, TUICR_WINDOW, cwd)?;
+    let Some(window) = mux::window_ids(session, TUICR_WINDOW)?.into_iter().next() else {
+        mux::create_window(session, TUICR_WINDOW, cwd)?;
         start_tuicr(&format!("{session}:{TUICR_WINDOW}"), pr)?;
-        return tmux::select_window(session, TUICR_WINDOW);
+        return mux::select_window(session, TUICR_WINDOW);
     };
 
     resume_tuicr(&format!("{session}:{window}"), cwd, pr)?;
-    tmux::select_window(session, &window)
+    mux::select_window(session, &window)
 }
 
 /// tuicr is started only at a shell prompt, and restarted when it reviews
@@ -40,30 +37,27 @@ pub fn open_in_session(session: &str, cwd: &Path, pr: Option<u32>) -> Result<(),
 /// typed into.
 fn resume_tuicr(target: &str, cwd: &Path, pr: Option<u32>) -> Result<(), AppError> {
     let wanted = mode(pr);
-    match tmux::pane_current_command(target).as_deref() {
-        Some("tuicr") if tmux::window_option(target, MODE_OPTION) == Some(wanted) => Ok(()),
+    match mux::pane_current_command(target).as_deref() {
+        Some("tuicr") if mux::window_option(target, MODE_OPTION) == Some(wanted) => Ok(()),
         Some("tuicr") => {
-            tmux::respawn_pane(target, cwd)?;
+            mux::respawn_pane(target, cwd)?;
             start_tuicr(target, pr)
         }
-        Some(command) if SHELLS.contains(&command.trim_start_matches('-')) => {
-            start_tuicr(target, pr)
-        }
+        Some(command) if process::is_shell(command) => start_tuicr(target, pr),
         _ => Ok(()),
     }
 }
 
-/// Create a fresh tmux session whose first window runs tuicr.
+/// Create a fresh agent-less session whose first window runs tuicr.
 /// Used when there is no agent session for the issue but the user wants to review.
 pub fn launch_review_session(session: &str, cwd: &Path, pr: Option<u32>) -> Result<(), AppError> {
-    tmux::create_session(session, cwd)?;
-    tmux::rename_window(session, TUICR_WINDOW)?;
+    mux::create_named_session(session, cwd, TUICR_WINDOW)?;
     start_tuicr(session, pr)
 }
 
 fn start_tuicr(target: &str, pr: Option<u32>) -> Result<(), AppError> {
-    tmux::set_window_option(target, MODE_OPTION, &mode(pr))?;
-    tmux::send_keys(target, &tuicr_cmd(pr))
+    mux::set_window_option(target, MODE_OPTION, &mode(pr))?;
+    mux::send_keys(target, &tuicr_cmd(pr))
 }
 
 fn mode(pr: Option<u32>) -> String {
@@ -83,9 +77,9 @@ fn tuicr_cmd(pr: Option<u32>) -> String {
 
 pub fn open_stack(session: &str, cwd: &Path, numbers: &[u32], alive: bool) -> Result<(), AppError> {
     if !alive {
-        tmux::create_session(session, cwd)?;
+        mux::create_session(session, cwd)?;
     }
-    tmux::create_command_window(session, "stack-review", cwd, &stack_command(numbers))
+    mux::create_command_window(session, "stack-review", cwd, &stack_command(numbers))
 }
 
 fn stack_command(numbers: &[u32]) -> String {
@@ -112,17 +106,8 @@ pub struct DraftComments {
 /// Counts drafts across every persisted tuicr session. Only sessions tuicr
 /// reports as having comments are read.
 pub fn poll_drafts() -> Option<DraftComments> {
-    let mut command = Command::new("tuicr");
-    crate::external::harden_command(&mut command);
-    let output = command
-        .args(["review", "list", "--all"])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let sessions: Vec<Value> = serde_json::from_slice(&output.stdout).ok()?;
+    let stdout = run::stdout(tuicr_command().args(["review", "list", "--all"])).ok()?;
+    let sessions: Vec<Value> = serde_json::from_str(&stdout).ok()?;
 
     let mut drafts = DraftComments::default();
     for session in &sessions {
@@ -218,8 +203,10 @@ fn is_draft(comment: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::external::tmux;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
 
     fn run_stack(input: &str, fail: bool) -> String {
         let dir = tempfile::tempdir().unwrap();
@@ -377,15 +364,12 @@ fn main() {
             let name = format!("bork-tuicr-{label}-{}", std::process::id());
             tmux::create_session(&name, dir.path()).unwrap();
             // A login shell would rebuild PATH from the system profile.
-            tmux::set_session_option(
-                &name,
-                "default-command",
-                &format!(
-                    "PATH='{}:/usr/bin:/bin' FAKE_TUICR_LOG='{}' exec /bin/sh",
-                    bin.display(),
-                    log.display()
-                ),
+            let default_command = format!(
+                "PATH='{}:/usr/bin:/bin' FAKE_TUICR_LOG='{}' exec /bin/sh",
+                bin.display(),
+                log.display()
             );
+            tmux::set_options(&name, &[("default-command", &default_command)]);
             Self {
                 name,
                 log,

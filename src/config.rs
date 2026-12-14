@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::SystemTime;
 
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
 use crate::global_config::global_config_dir;
-use crate::toml_lite::{self, Table};
-use crate::types::{AgentKind, AgentMode, DeletedIssue, Issue};
+use crate::toml_lite::{self, Table, Value};
+use crate::types::{parse_agent_kind, parse_value_enum, AgentKind, AgentMode, DeletedIssue, Issue};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -117,12 +118,14 @@ Monitor progress with `bork issue list --json` and `bork issue show <id> --json`
 Inspect a running agent's output with `tmux capture-pane -p -t <project>-<issue-id>`, and if an agent is heading in the wrong direction, nudge it with `tmux send-keys -t <project>-<issue-id> 'your message' Enter`. \
 Do not create a worktree for yourself; the issues you spawn get their own worktrees.";
 
-impl Default for AppConfig {
-    fn default() -> Self {
-        let project_root = find_project_root();
+impl AppConfig {
+    /// The built-in defaults for a project at `project_root`. This is the
+    /// only place a setting's default is written: [`config_from_tables`]
+    /// starts here and lays the config files on top.
+    pub fn defaults_for(project_root: &Path) -> Self {
         Self {
-            project_name: default_project_name(&project_root),
-            project_root,
+            project_name: default_project_name(project_root),
+            project_root: project_root.to_path_buf(),
             agent_kind: AgentKind::OpenCode,
             agent_mode: None,
             default_prompt: None,
@@ -142,6 +145,12 @@ impl Default for AppConfig {
             cloud_agents: false,
             agent_launch: HashMap::new(),
         }
+    }
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self::defaults_for(&find_project_root())
     }
 }
 
@@ -227,104 +236,279 @@ pub fn global_config_path() -> PathBuf {
     global_config_dir().join("config.toml")
 }
 
+/// `multiplexer` from the global config file: `"tmux"` (the default),
+/// `"rex"` or `"auto"`. Machine-wide only, since it depends on the terminal
+/// app, not the project.
+pub fn multiplexer_setting() -> Option<String> {
+    let contents = fs::read_to_string(global_config_path()).ok()?;
+    multiplexer_from(&contents)
+}
+
+fn multiplexer_from(contents: &str) -> Option<String> {
+    let table = toml_lite::parse(contents);
+    Some(table.get("multiplexer")?.as_str()?.trim().to_string())
+}
+
 /// Path of the legacy `agents.toml` file. Kept only so we can warn the user
 /// once on startup; the file is no longer parsed.
 pub fn legacy_agents_config_path() -> PathBuf {
     global_config_dir().join("agents.toml")
 }
 
-/// A partial config, where every field is optional. Used as the layer type
-/// for the global file and the project file before merging.
-#[derive(Debug, Clone, Default)]
-pub struct PartialConfig {
-    pub project_name: Option<String>,
-    pub agent_kind: Option<AgentKind>,
-    pub agent_mode: Option<AgentMode>,
-    pub default_prompt: Option<String>,
-    pub review_prompt: Option<String>,
-    pub stack_review_prompt: Option<String>,
-    pub orchestrator_prompt: Option<String>,
-    pub setup_script: Option<String>,
-    pub teardown_script: Option<String>,
-    pub done_session_ttl: Option<u64>,
-    pub debug: Option<bool>,
-    pub auto_import_reviews: Option<bool>,
-    pub auto_import_authored_prs: Option<bool>,
-    pub agents_allowlist: Option<Vec<AgentKind>>,
-    pub prune_threshold: Option<u64>,
-    pub auto_prune_check_interval: Option<u64>,
-    pub keep_deleted_days: Option<u64>,
-    pub cloud_agents: Option<bool>,
-    /// Per-agent launch overrides parsed from `[agent.<name>]` sections.
-    pub agent_launch: HashMap<AgentKind, PartialAgentLaunch>,
+/// Which config file a key may be set in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    /// Global and project file. The project value wins.
+    Layered,
+    /// Global file only, for machine-wide settings that have their own
+    /// reader instead of an `AppConfig` field (see [`multiplexer_setting`]).
+    Global,
 }
 
-/// Partial layer for a single agent's launch config. `None` fields are
-/// inherited from the layer below; `Some` fields override.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct PartialAgentLaunch {
-    pub args: Option<Vec<String>>,
-    pub mode_args: HashMap<AgentMode, Vec<String>>,
+/// Read and write access to one `AppConfig` field.
+struct Slot<T: 'static> {
+    get: fn(&AppConfig) -> &T,
+    get_mut: fn(&mut AppConfig) -> &mut T,
 }
 
-impl PartialAgentLaunch {
-    fn merge(self, other: PartialAgentLaunch) -> PartialAgentLaunch {
-        let mut mode_args = self.mode_args;
-        for (mode, args) in other.mode_args {
-            mode_args.insert(mode, args);
+macro_rules! slot {
+    ($field:ident) => {
+        Slot {
+            get: |config| &config.$field,
+            get_mut: |config| &mut config.$field,
         }
-        PartialAgentLaunch {
-            args: other.args.or(self.args),
-            mode_args,
+    };
+}
+
+/// A key's value type, with the `AppConfig` field it fills.
+enum Field {
+    Bool(Slot<bool>),
+    U64(Slot<u64>),
+    /// Free text. An empty string is a value (an empty prompt).
+    Text(Slot<Option<String>>),
+    /// Free text where an empty string means "not set in this file".
+    NonEmptyText(Slot<Option<String>>),
+    Name(Slot<String>),
+    Agent(Slot<AgentKind>),
+    Mode(Slot<Option<AgentMode>>),
+    Agents(Slot<Option<Vec<AgentKind>>>),
+    /// `tmux`, `rex` or `auto`. Not an `AppConfig` field.
+    Multiplexer,
+}
+
+/// One setting of `config.toml`. [`CONFIG_KEYS`] lists them all, and that
+/// table is what reads the config files into an `AppConfig` and backs
+/// `bork config get|set|list`.
+pub struct ConfigKey {
+    /// The spelling `bork config` prints and writes.
+    pub name: &'static str,
+    /// Other spellings accepted in config files and by `bork config`. When a
+    /// file has both, `name` wins.
+    pub aliases: &'static [&'static str],
+    pub scope: Scope,
+    /// Whether `bork config set` may write it.
+    pub settable: bool,
+    field: Field,
+}
+
+impl ConfigKey {
+    const fn new(name: &'static str, field: Field) -> Self {
+        Self {
+            name,
+            aliases: &[],
+            scope: Scope::Layered,
+            settable: true,
+            field,
         }
     }
 
-    fn materialize(self) -> AgentLaunchConfig {
-        AgentLaunchConfig {
-            args: self.args.unwrap_or_default(),
-            mode_args: self.mode_args,
+    const fn aliases(mut self, aliases: &'static [&'static str]) -> Self {
+        self.aliases = aliases;
+        self
+    }
+
+    const fn global_only(mut self) -> Self {
+        self.scope = Scope::Global;
+        self
+    }
+
+    const fn read_only(mut self) -> Self {
+        self.settable = false;
+        self
+    }
+
+    /// `name` first, then the aliases.
+    fn spellings(&self) -> impl Iterator<Item = &'static str> {
+        std::iter::once(self.name).chain(self.aliases.iter().copied())
+    }
+
+    /// This key's raw value in one config file.
+    fn raw<'t>(&self, table: &'t Table) -> Option<&'t Value> {
+        self.spellings().find_map(|spelling| table.get(spelling))
+    }
+
+    /// Store one file's value in `config`. An invalid value is skipped, so
+    /// the field keeps what the layer below gave it.
+    fn apply(&self, config: &mut AppConfig, value: &Value) {
+        let text = || value.as_str().map(str::to_string);
+        match &self.field {
+            Field::Bool(slot) => slot.store(config, value.as_bool()),
+            Field::U64(slot) => slot.store(config, value.as_u64()),
+            Field::Text(slot) => slot.store(config, text().map(Some)),
+            Field::NonEmptyText(slot) => {
+                slot.store(config, text().filter(|s| !s.is_empty()).map(Some))
+            }
+            Field::Name(slot) => slot.store(config, text()),
+            Field::Agent(slot) => slot.store(config, value.as_str().and_then(AgentKind::parse)),
+            Field::Mode(slot) => {
+                let mode = value.as_str().and_then(|s| parse_value_enum(s).ok());
+                slot.store(config, mode.map(Some))
+            }
+            Field::Agents(slot) => {
+                let agents = value.as_list().map(|names| {
+                    names
+                        .iter()
+                        .filter_map(|name| AgentKind::parse(name))
+                        .collect()
+                });
+                slot.store(config, agents.map(Some))
+            }
+            Field::Multiplexer => {}
         }
     }
 
-    fn is_empty(&self) -> bool {
-        self.args.is_none() && self.mode_args.is_empty()
+    /// The resolved value as `bork config get` prints it. Unset text and an
+    /// unset agent list print as an empty string.
+    pub fn display(&self, config: &AppConfig) -> String {
+        match &self.field {
+            Field::Bool(slot) => (slot.get)(config).to_string(),
+            Field::U64(slot) => (slot.get)(config).to_string(),
+            Field::Text(slot) | Field::NonEmptyText(slot) => {
+                (slot.get)(config).clone().unwrap_or_default()
+            }
+            Field::Name(slot) => (slot.get)(config).clone(),
+            Field::Agent(slot) => (slot.get)(config).to_string(),
+            // Unset means "depends on the agent", so show what a new issue gets.
+            Field::Mode(_) => crate::ops::default_agent_mode(
+                config,
+                crate::agent_config::default_agent_for(config),
+            )
+            .to_string(),
+            Field::Agents(slot) => (slot.get)(config)
+                .as_deref()
+                .map(|agents| toml_lite::quote_list(&agent_names(agents)))
+                .unwrap_or_default(),
+            Field::Multiplexer => multiplexer_setting().unwrap_or_else(|| "tmux".to_string()),
+        }
+    }
+
+    /// Validate `input` from `bork config set` and render the TOML literal
+    /// to write.
+    fn literal(&self, input: &str) -> anyhow::Result<String> {
+        match &self.field {
+            Field::Bool(_) => match input {
+                "true" | "false" => Ok(input.to_string()),
+                _ => anyhow::bail!("expected 'true' or 'false', got '{input}'"),
+            },
+            Field::U64(_) => match input.parse::<u64>() {
+                Ok(number) => Ok(number.to_string()),
+                Err(_) => anyhow::bail!("expected a non-negative integer, got '{input}'"),
+            },
+            Field::Text(_) | Field::NonEmptyText(_) | Field::Name(_) => Ok(toml_lite::quote(input)),
+            Field::Agent(_) => {
+                let agent = parse_agent_kind(input).map_err(anyhow::Error::msg)?;
+                Ok(toml_lite::quote(&agent.to_string()))
+            }
+            Field::Mode(_) => {
+                let mode: AgentMode = parse_value_enum(input).map_err(anyhow::Error::msg)?;
+                Ok(toml_lite::quote(&mode.to_string()))
+            }
+            Field::Agents(_) => {
+                let input = input.trim();
+                let list = if input.starts_with('[') {
+                    input.to_string()
+                } else {
+                    format!("[{input}]")
+                };
+                let Value::List(names) = toml_lite::parse_value(&list) else {
+                    anyhow::bail!("expected a comma-separated list of agents, got '{input}'");
+                };
+                let agents = names
+                    .iter()
+                    .map(|name| parse_agent_kind(name).map_err(anyhow::Error::msg))
+                    .collect::<anyhow::Result<Vec<_>>>()?;
+                Ok(toml_lite::quote_list(&agent_names(&agents)))
+            }
+            Field::Multiplexer => match input {
+                "tmux" | "rex" | "auto" => Ok(toml_lite::quote(input)),
+                _ => anyhow::bail!("unknown multiplexer '{input}' (expected tmux, rex, or auto)"),
+            },
+        }
     }
 }
 
-impl PartialConfig {
-    /// Merge `other` on top of `self`. Any field set in `other` wins.
-    fn merge(self, other: PartialConfig) -> PartialConfig {
-        let mut agent_launch = self.agent_launch;
-        for (kind, layer) in other.agent_launch {
-            let merged = agent_launch.remove(&kind).unwrap_or_default().merge(layer);
-            agent_launch.insert(kind, merged);
-        }
-        PartialConfig {
-            project_name: other.project_name.or(self.project_name),
-            agent_kind: other.agent_kind.or(self.agent_kind),
-            agent_mode: other.agent_mode.or(self.agent_mode),
-            default_prompt: other.default_prompt.or(self.default_prompt),
-            review_prompt: other.review_prompt.or(self.review_prompt),
-            stack_review_prompt: other.stack_review_prompt.or(self.stack_review_prompt),
-            orchestrator_prompt: other.orchestrator_prompt.or(self.orchestrator_prompt),
-            setup_script: other.setup_script.or(self.setup_script),
-            teardown_script: other.teardown_script.or(self.teardown_script),
-            done_session_ttl: other.done_session_ttl.or(self.done_session_ttl),
-            debug: other.debug.or(self.debug),
-            auto_import_reviews: other.auto_import_reviews.or(self.auto_import_reviews),
-            auto_import_authored_prs: other
-                .auto_import_authored_prs
-                .or(self.auto_import_authored_prs),
-            agents_allowlist: other.agents_allowlist.or(self.agents_allowlist),
-            prune_threshold: other.prune_threshold.or(self.prune_threshold),
-            auto_prune_check_interval: other
-                .auto_prune_check_interval
-                .or(self.auto_prune_check_interval),
-            keep_deleted_days: other.keep_deleted_days.or(self.keep_deleted_days),
-            cloud_agents: other.cloud_agents.or(self.cloud_agents),
-            agent_launch,
+impl<T> Slot<T> {
+    fn store(&self, config: &mut AppConfig, parsed: Option<T>) {
+        if let Some(value) = parsed {
+            *(self.get_mut)(config) = value;
         }
     }
+}
+
+fn agent_names(agents: &[AgentKind]) -> Vec<String> {
+    agents.iter().map(AgentKind::to_string).collect()
+}
+
+/// Every setting of `config.toml`, in the order `bork config list` prints
+/// them. To add a setting: add the field to `AppConfig`, its default to
+/// [`AppConfig::defaults_for`], and one entry here.
+///
+/// Not listed: `[agent.<name>]` launch args (see [`apply_agent_launch`]) and
+/// `[backup]` (see `backup/config.rs`).
+pub const CONFIG_KEYS: &[ConfigKey] = &[
+    // Renaming a project changes its issue ids and tmux session names, so
+    // that stays a deliberate edit of the file.
+    ConfigKey::new("project_name", Field::Name(slot!(project_name))).read_only(),
+    ConfigKey::new("agent_kind", Field::Agent(slot!(agent_kind))).aliases(&["default_agent"]),
+    ConfigKey::new("agent_mode", Field::Mode(slot!(agent_mode))).aliases(&["default_mode"]),
+    ConfigKey::new("agents", Field::Agents(slot!(agents_allowlist))),
+    ConfigKey::new("default_prompt", Field::Text(slot!(default_prompt))),
+    ConfigKey::new("review_prompt", Field::Text(slot!(review_prompt))),
+    ConfigKey::new(
+        "stack_review_prompt",
+        Field::NonEmptyText(slot!(stack_review_prompt)),
+    ),
+    ConfigKey::new(
+        "orchestrator_prompt",
+        Field::Text(slot!(orchestrator_prompt)),
+    ),
+    ConfigKey::new("setup_script", Field::Text(slot!(setup_script))),
+    ConfigKey::new("teardown_script", Field::Text(slot!(teardown_script))),
+    ConfigKey::new(
+        "auto_import_reviews",
+        Field::Bool(slot!(auto_import_reviews)),
+    ),
+    ConfigKey::new(
+        "auto_import_authored_prs",
+        Field::Bool(slot!(auto_import_authored_prs)),
+    ),
+    ConfigKey::new("done_session_ttl", Field::U64(slot!(done_session_ttl))),
+    ConfigKey::new("prune_threshold", Field::U64(slot!(prune_threshold))),
+    ConfigKey::new(
+        "auto_prune_check_interval",
+        Field::U64(slot!(auto_prune_check_interval)),
+    ),
+    ConfigKey::new("keep_deleted_days", Field::U64(slot!(keep_deleted_days))),
+    ConfigKey::new("debug", Field::Bool(slot!(debug))),
+    ConfigKey::new("cloud_agents", Field::Bool(slot!(cloud_agents))),
+    ConfigKey::new("multiplexer", Field::Multiplexer).global_only(),
+];
+
+/// Look a key up by its name or one of its aliases.
+pub fn find_config_key(name: &str) -> Option<&'static ConfigKey> {
+    CONFIG_KEYS
+        .iter()
+        .find(|key| key.spellings().any(|spelling| spelling == name))
 }
 
 pub fn load_config() -> AppConfig {
@@ -332,54 +516,30 @@ pub fn load_config() -> AppConfig {
     load_config_from(&project_root)
 }
 
-/// Load and merge global + project config layers, then materialize an
-/// `AppConfig`. Missing files are treated as empty layers.
+/// Load the global and project config files into an `AppConfig`. Missing
+/// files are treated as empty.
 pub fn load_config_from(project_root: &Path) -> AppConfig {
-    let merged =
-        read_partial(&global_config_path()).merge(read_partial(&config_path(project_root)));
-    materialize(merged, project_root)
+    config_from_tables(
+        &read_table(&global_config_path()),
+        &read_table(&config_path(project_root)),
+        project_root,
+    )
 }
 
-/// Resolve a merged `PartialConfig` into a concrete `AppConfig`, applying
-/// built-in defaults for any field still unset.
-fn materialize(merged: PartialConfig, project_root: &Path) -> AppConfig {
-    let project_name = merged
-        .project_name
-        .unwrap_or_else(|| default_project_name(project_root));
-
-    let agent_launch = merged
-        .agent_launch
-        .into_iter()
-        .filter(|(_, layer)| !layer.is_empty())
-        .map(|(kind, layer)| (kind, layer.materialize()))
-        .collect();
-
-    AppConfig {
-        project_name,
-        project_root: project_root.to_path_buf(),
-        agent_kind: merged.agent_kind.unwrap_or(AgentKind::OpenCode),
-        agent_mode: merged.agent_mode,
-        default_prompt: merged.default_prompt,
-        review_prompt: merged.review_prompt,
-        stack_review_prompt: merged.stack_review_prompt,
-        orchestrator_prompt: merged.orchestrator_prompt,
-        setup_script: merged.setup_script,
-        teardown_script: merged.teardown_script,
-        done_session_ttl: merged.done_session_ttl.unwrap_or(DEFAULT_DONE_SESSION_TTL),
-        debug: merged.debug.unwrap_or(false),
-        auto_import_reviews: merged.auto_import_reviews.unwrap_or(true),
-        auto_import_authored_prs: merged.auto_import_authored_prs.unwrap_or(true),
-        agents_allowlist: merged.agents_allowlist,
-        prune_threshold: merged.prune_threshold.unwrap_or(DEFAULT_PRUNE_THRESHOLD),
-        auto_prune_check_interval: merged
-            .auto_prune_check_interval
-            .unwrap_or(DEFAULT_AUTO_PRUNE_CHECK_INTERVAL),
-        keep_deleted_days: merged
-            .keep_deleted_days
-            .unwrap_or(DEFAULT_KEEP_DELETED_DAYS),
-        cloud_agents: merged.cloud_agents.unwrap_or(false),
-        agent_launch,
+/// Build an `AppConfig` from the built-in defaults, then the global file,
+/// then the project file. Each file only overrides what it sets with a valid
+/// value, so a bad project value falls back to the global one.
+fn config_from_tables(global: &Table, project: &Table, project_root: &Path) -> AppConfig {
+    let mut config = AppConfig::defaults_for(project_root);
+    for table in [global, project] {
+        for key in CONFIG_KEYS {
+            if let Some(value) = key.raw(table) {
+                key.apply(&mut config, value);
+            }
+        }
+        apply_agent_launch(&mut config.agent_launch, table);
     }
+    config
 }
 
 fn default_project_name(project_root: &Path) -> String {
@@ -390,163 +550,52 @@ fn default_project_name(project_root: &Path) -> String {
         .to_string()
 }
 
-fn read_partial(path: &Path) -> PartialConfig {
-    if !path.exists() {
-        return PartialConfig::default();
-    }
-    let contents = match fs::read_to_string(path) {
+/// Read one config file. A missing file is an empty table.
+fn read_table(path: &Path) -> Table {
+    let contents = match read_or_empty(path) {
         Ok(contents) => contents,
         Err(err) => {
             // An unreadable config silently becoming "no config" would make
             // the user's settings vanish with no explanation.
-            eprintln!("bork: warning: could not read {}: {err}", path.display());
-            return PartialConfig::default();
+            eprintln!("bork: warning: {err:#}");
+            return Table::new();
         }
     };
     let (table, warnings) = toml_lite::parse_with_warnings(&contents);
     for warning in warnings {
         eprintln!("bork: warning: {}: {warning}", path.display());
     }
-    partial_from_table(&table)
+    table
 }
 
-#[cfg(test)]
-pub(crate) fn parse_partial(contents: &str) -> PartialConfig {
-    let (table, _) = toml_lite::parse_with_warnings(contents);
-    partial_from_table(&table)
-}
-
-fn partial_from_table(table: &Table) -> PartialConfig {
-    let project_name = table
-        .get("project_name")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-
-    // Accept both `agent_kind` (project-flavoured) and `default_agent`
-    // (global-flavoured). They mean the same thing.
-    let agent_kind = table
-        .get("agent_kind")
-        .or_else(|| table.get("default_agent"))
-        .and_then(|v| v.as_str())
-        .and_then(AgentKind::parse);
-
-    // Accept both `agent_mode` (project-flavoured) and `default_mode`
-    // (global-flavoured). They mean the same thing.
-    let agent_mode = table
-        .get("agent_mode")
-        .or_else(|| table.get("default_mode"))
-        .and_then(|v| v.as_str())
-        .and_then(AgentMode::parse);
-
-    let default_prompt = table
-        .get("default_prompt")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-
-    let stack_review_prompt = table
-        .get("stack_review_prompt")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(String::from);
-    let review_prompt = table
-        .get("review_prompt")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-
-    let orchestrator_prompt = table
-        .get("orchestrator_prompt")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-
-    let setup_script = table
-        .get("setup_script")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-
-    let teardown_script = table
-        .get("teardown_script")
-        .and_then(|v| v.as_str())
-        .map(str::to_string);
-
-    let done_session_ttl = table.get("done_session_ttl").and_then(|v| v.as_u64());
-    let debug = table.get("debug").and_then(|v| v.as_bool());
-    let auto_import_reviews = table.get("auto_import_reviews").and_then(|v| v.as_bool());
-    let auto_import_authored_prs = table
-        .get("auto_import_authored_prs")
-        .and_then(|v| v.as_bool());
-
-    let agents_allowlist = table.get("agents").and_then(|v| v.as_list()).map(|items| {
-        items
-            .iter()
-            .filter_map(|s| AgentKind::parse(s.as_str()))
-            .collect::<Vec<_>>()
-    });
-
-    let prune_threshold = table.get("prune_threshold").and_then(|v| v.as_u64());
-    let auto_prune_check_interval = table
-        .get("auto_prune_check_interval")
-        .and_then(|v| v.as_u64());
-    let keep_deleted_days = table.get("keep_deleted_days").and_then(|v| v.as_u64());
-    let cloud_agents = table.get("cloud_agents").and_then(|v| v.as_bool());
-    let agent_launch = collect_agent_launch(table);
-
-    PartialConfig {
-        project_name,
-        agent_kind,
-        agent_mode,
-        default_prompt,
-        review_prompt,
-        stack_review_prompt,
-        orchestrator_prompt,
-        setup_script,
-        teardown_script,
-        done_session_ttl,
-        debug,
-        auto_import_reviews,
-        auto_import_authored_prs,
-        agents_allowlist,
-        prune_threshold,
-        auto_prune_check_interval,
-        keep_deleted_days,
-        cloud_agents,
-        agent_launch,
-    }
-}
-
-/// Scan dotted keys of the form `agent.<name>.args` and
-/// `agent.<name>.mode.<mode>.args` and bucket them per agent.
-fn collect_agent_launch(table: &Table) -> HashMap<AgentKind, PartialAgentLaunch> {
-    let mut out: HashMap<AgentKind, PartialAgentLaunch> = HashMap::new();
+/// Lay one file's `agent.<name>.args` and `agent.<name>.mode.<mode>.args`
+/// keys (`[agent.<name>]` sections arrive as these dotted keys) over the
+/// launch config from the layer below. Each list replaces the one it names.
+fn apply_agent_launch(launch: &mut HashMap<AgentKind, AgentLaunchConfig>, table: &Table) {
     for (key, value) in table {
         let Some(rest) = key.strip_prefix("agent.") else {
             continue;
         };
+        let Some(args) = value.as_list() else {
+            continue;
+        };
         let mut parts = rest.split('.');
-        let Some(agent_name) = parts.next() else {
+        let Some(kind) = parts.next().and_then(AgentKind::parse) else {
             continue;
         };
-        let Some(kind) = AgentKind::parse(agent_name) else {
-            continue;
-        };
-        let Some(items) = value.as_list() else {
-            continue;
-        };
-        let args: Vec<String> = items.to_vec();
-
-        let entry = out.entry(kind).or_default();
-        match (parts.next(), parts.next(), parts.next()) {
-            (Some("args"), None, None) => {
-                entry.args = Some(args);
+        match (parts.next(), parts.next(), parts.next(), parts.next()) {
+            (Some("args"), None, None, None) => {
+                launch.entry(kind).or_default().args = args.to_vec();
             }
-            (Some("mode"), Some(mode_name), Some("args")) if parts.next().is_none() => {
-                if let Some(mode) = AgentMode::parse(mode_name) {
-                    entry.mode_args.insert(mode, args);
+            (Some("mode"), Some(mode_name), Some("args"), None) => {
+                if let Ok(mode) = parse_value_enum(mode_name) {
+                    let entry = launch.entry(kind).or_default();
+                    entry.mode_args.insert(mode, args.to_vec());
                 }
             }
             _ => {}
         }
     }
-    out
 }
 
 pub fn load_state(project_root: &Path) -> AppState {
@@ -623,7 +672,8 @@ fn take_corrupt_flag(path: &Path) -> bool {
 /// guarantee the design relies on: without it a crash or power loss could leave
 /// a truncated file behind the journaled rename. The temp file is cleaned up on
 /// any failure. Each write gets its own temp, `<stem>.tmp.<pid>-<seq>`, which is
-/// the name `sweep_stale_tmp_files` reclaims and backups skip.
+/// the name `sweep_stale_tmp_files` reclaims and backups skip. A file being
+/// replaced keeps its permissions.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     // The TUI saves from its main loop and from background threads, so the
     // pid alone would give two concurrent writers the same temp file.
@@ -632,6 +682,11 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
     let tmp_path = path.with_extension(format!("tmp.{}-{seq}", std::process::id()));
     let result = (|| -> anyhow::Result<()> {
         let mut file = fs::File::create(&tmp_path)?;
+        // Before the content goes in, so a private file is never readable
+        // by others in between.
+        if let Ok(replaced) = fs::metadata(path) {
+            file.set_permissions(replaced.permissions())?;
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
         fs::rename(&tmp_path, path)?;
@@ -760,115 +815,448 @@ pub fn config_mtime(project_root: &Path) -> Option<SystemTime> {
         .ok()
 }
 
-/// Set a single top-level scalar `key = value` in a config file, in place.
-///
-/// If the key already exists at the top level it is replaced; otherwise it is
-/// inserted before the first `[section]` header (or appended if there is none).
-/// Comments and unknown lines are preserved. `global` selects the global config
-/// file (`~/.config/bork/config.toml`) instead of the project file.
+/// Validate `value` for `key` and write it to the project config file, or to
+/// the global one (`~/.config/bork/config.toml`) with `global`. Returns the
+/// file and the TOML literal written to it.
 pub fn set_config_value(
     project_root: &Path,
     global: bool,
-    key: &str,
+    key: &ConfigKey,
     value: &str,
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<(PathBuf, String)> {
+    if !key.settable {
+        anyhow::bail!(
+            "{} can't be set with `bork config set`; edit the config file instead",
+            key.name
+        );
+    }
+    if key.scope == Scope::Global && !global {
+        anyhow::bail!("{} is a global setting; pass --global", key.name);
+    }
+    let literal = key.literal(value)?;
     let path = if global {
         global_config_path()
     } else {
         config_path(project_root)
     };
 
-    let existing = fs::read_to_string(&path).unwrap_or_default();
-    let new_line = format!("{} = {}", key, value);
-    let updated = upsert_toml_line(&existing, key, &new_line);
+    // Write the spelling the file already uses, so it never holds a key and
+    // its alias side by side.
+    let table = toml_lite::parse(&read_or_empty(&path)?);
+    let spelling = key
+        .spellings()
+        .find(|spelling| table.contains_key(*spelling))
+        .unwrap_or(key.name);
+    upsert_toml_file(&path, None, spelling, &literal)?;
 
+    Ok((path, literal))
+}
+
+/// Set `key = literal` in the TOML file at `path`, keeping every other line
+/// (see [`toml_lite::upsert`] for `section` and `literal`). Use this to edit
+/// any TOML file on disk, ours or another tool's. A missing file and its
+/// folder are created, and the write is atomic and goes through a symlink, so
+/// a config linked from a dotfiles repo stays a link.
+pub fn upsert_toml_file(
+    path: &Path,
+    section: Option<&str>,
+    key: &str,
+    literal: &str,
+) -> anyhow::Result<()> {
+    let updated = toml_lite::upsert(&read_or_empty(path)?, section, key, literal);
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
-    atomic_write(&path, updated.as_bytes())?;
-
-    Ok(path)
+    let target = symlink_target(path);
+    // `atomic_write` renames over its target, which would also replace a
+    // file the user made read-only.
+    if target.exists() {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .with_context(|| format!("writing {}", target.display()))?;
+    }
+    atomic_write(&target, updated.as_bytes())
 }
 
-/// Replace an existing top-level `key = ...` line with `new_line`, or insert it
-/// before the first section header. Only top-level (pre-first-section) keys are
-/// matched so we never accidentally edit a key inside a `[section]`.
-fn upsert_toml_line(contents: &str, key: &str, new_line: &str) -> String {
-    let mut lines: Vec<String> = contents.lines().map(str::to_string).collect();
-    let mut insert_at = lines.len();
-    let mut found = false;
-
-    for (i, line) in lines.iter().enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with('[') {
-            // Top-level keys can only appear before the first section.
-            insert_at = i;
-            break;
-        }
-        if line_key(trimmed) == Some(key) {
-            found = true;
-            insert_at = i;
-            break;
-        }
+/// The file `path` points at when it is a symlink (also one whose target
+/// doesn't exist yet), else `path`. `atomic_write` renames over its target,
+/// which would replace the link with a plain file.
+fn symlink_target(path: &Path) -> PathBuf {
+    if let Ok(real) = fs::canonicalize(path) {
+        return real;
     }
-
-    if found {
-        lines[insert_at] = new_line.to_string();
-    } else {
-        lines.insert(insert_at, new_line.to_string());
+    match (fs::read_link(path), path.parent()) {
+        (Ok(link), Some(dir)) => dir.join(link),
+        _ => path.to_path_buf(),
     }
-
-    let mut out = lines.join("\n");
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
-    }
-    out
 }
 
-/// Extract the bare key from a `key = value` line, ignoring comments and blanks.
-fn line_key(trimmed: &str) -> Option<&str> {
-    if trimmed.is_empty() || trimmed.starts_with('#') {
-        return None;
+/// A file's text, or an empty string when it doesn't exist. Any other read
+/// error is returned, so a file we can't read is never rewritten as if empty.
+fn read_or_empty(path: &Path) -> anyhow::Result<String> {
+    match fs::read_to_string(path) {
+        Ok(contents) => Ok(contents),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
     }
-    let (k, _) = trimmed.split_once('=')?;
-    Some(k.trim())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn multiplexer_setting_reads_the_top_level_key() {
+        assert_eq!(
+            multiplexer_from("multiplexer = \"auto\"\n").as_deref(),
+            Some("auto")
+        );
+        assert_eq!(multiplexer_from("debug = true\n"), None);
+    }
+
     fn merge_to_app(global: &str, project: &str) -> AppConfig {
-        let merged = parse_partial(global).merge(parse_partial(project));
-        materialize(merged, Path::new("."))
+        config_from_tables(
+            &toml_lite::parse(global),
+            &toml_lite::parse(project),
+            Path::new("."),
+        )
+    }
+
+    /// The config a lone project file gives.
+    fn project_config(project: &str) -> AppConfig {
+        merge_to_app("", project)
+    }
+
+    fn key(name: &str) -> &'static ConfigKey {
+        find_config_key(name).unwrap()
+    }
+
+    // --- key table ---
+
+    #[test]
+    fn every_spelling_names_one_key() {
+        let mut seen = HashSet::new();
+        for key in CONFIG_KEYS {
+            for spelling in key.spellings() {
+                assert!(seen.insert(spelling), "{spelling} is listed twice");
+                assert_eq!(find_config_key(spelling).unwrap().name, key.name);
+            }
+        }
+        assert!(find_config_key("bogus").is_none());
     }
 
     #[test]
-    fn parse_partial_with_done_session_ttl() {
-        let p = parse_partial(
+    fn every_settable_key_reads_back_what_set_writes() {
+        let samples = [
+            ("agent_kind", "Claude", "claude"),
+            ("agent_mode", "PLAN", "plan"),
+            ("agents", "codex, claude", r#"["codex", "claude"]"#),
+            ("default_prompt", "say \"hi\"\n", "say \"hi\"\n"),
+            ("review_prompt", "look", "look"),
+            ("stack_review_prompt", "stack", "stack"),
+            ("orchestrator_prompt", "plan it", "plan it"),
+            ("setup_script", "npm install", "npm install"),
+            (
+                "teardown_script",
+                "docker compose down",
+                "docker compose down",
+            ),
+            ("auto_import_reviews", "false", "false"),
+            ("auto_import_authored_prs", "false", "false"),
+            ("done_session_ttl", "600", "600"),
+            ("prune_threshold", "15", "15"),
+            ("auto_prune_check_interval", "3600", "3600"),
+            ("keep_deleted_days", "0", "0"),
+            ("debug", "true", "true"),
+            ("cloud_agents", "true", "true"),
+        ];
+        let sampled: Vec<&str> = samples.iter().map(|(name, _, _)| *name).collect();
+        let settable: Vec<&str> = CONFIG_KEYS
+            .iter()
+            .filter(|key| key.settable && key.scope == Scope::Layered)
+            .map(|key| key.name)
+            .collect();
+        assert_eq!(sampled, settable, "add a sample for every new key");
+
+        for (name, input, shown) in samples {
+            let key = key(name);
+            let line = format!("{name} = {}", key.literal(input).unwrap());
+            let config = project_config(&line);
+            assert_eq!(key.display(&config), shown, "{line}");
+            assert_ne!(
+                key.display(&merge_to_app("", "")),
+                shown,
+                "{name}: the sample must differ from the default"
+            );
+        }
+    }
+
+    #[test]
+    fn set_rejects_values_of_the_wrong_type() {
+        assert!(key("debug").literal("yes").is_err());
+        assert!(key("done_session_ttl").literal("-1").is_err());
+        assert!(key("agent_kind").literal("bogus").is_err());
+        assert!(key("agent_mode").literal("fast").is_err());
+        assert!(key("agents").literal("claude, bogus").is_err());
+        assert_eq!(key("agents").literal("").unwrap(), "[]");
+        assert_eq!(
+            key("agents").literal(r#"["claude", "codex"]"#).unwrap(),
+            r#"["claude", "codex"]"#
+        );
+    }
+
+    #[test]
+    fn multiplexer_takes_only_known_backends_and_is_global() {
+        let multiplexer = key("multiplexer");
+        for value in ["tmux", "rex", "auto"] {
+            assert_eq!(multiplexer.literal(value).unwrap(), format!("\"{value}\""));
+        }
+        assert!(multiplexer.literal("Rex").is_err());
+
+        let dir = temp_project();
+        let err = set_config_value(dir.path(), false, multiplexer, "rex").unwrap_err();
+        assert!(err.to_string().contains("--global"), "{err}");
+        assert!(!config_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn unset_values_display_as_empty_or_the_effective_default() {
+        let config = merge_to_app("", "");
+        assert_eq!(key("default_prompt").display(&config), "");
+        assert_eq!(key("agents").display(&config), "");
+        assert_eq!(key("agents").display(&project_config("agents = []")), "[]");
+        assert_eq!(key("project_name").display(&config), config.project_name);
+        // No default_mode: opencode has no yolo mode, so new issues get build.
+        let opencode_only = project_config("agents = [\"opencode\"]\nagent_kind = \"opencode\"");
+        assert_eq!(key("agent_mode").display(&opencode_only), "build");
+    }
+
+    #[test]
+    fn invalid_project_value_falls_back_to_the_global_value() {
+        let cfg = merge_to_app(
+            r#"
+done_session_ttl = 600
+debug = true
+default_agent = "claude"
+default_mode = "plan"
+agents = ["codex"]
+"#,
+            r#"
+done_session_ttl = "soon"
+debug = "maybe"
+agent_kind = "bogus"
+agent_mode = "fast"
+agents = "claude"
+"#,
+        );
+        assert_eq!(cfg.done_session_ttl, 600);
+        assert!(cfg.debug);
+        assert_eq!(cfg.agent_kind, AgentKind::Claude);
+        assert_eq!(cfg.agent_mode, Some(AgentMode::Plan));
+        assert_eq!(cfg.agents_allowlist, Some(vec![AgentKind::Codex]));
+    }
+
+    #[test]
+    fn invalid_value_without_a_global_one_keeps_the_default() {
+        let cfg = project_config("keep_deleted_days = -3\nauto_import_reviews = \"nope\"");
+        assert_eq!(cfg.keep_deleted_days, DEFAULT_KEEP_DELETED_DAYS);
+        assert!(cfg.auto_import_reviews);
+    }
+
+    #[test]
+    fn name_wins_over_its_alias_within_a_file_only() {
+        let both = project_config("default_agent = \"codex\"\nagent_kind = \"claude\"");
+        assert_eq!(both.agent_kind, AgentKind::Claude);
+
+        // The project file wins whichever spelling each file uses.
+        let cfg = merge_to_app(
+            "agent_kind = \"claude\"\nagent_mode = \"plan\"",
+            "default_agent = \"codex\"\ndefault_mode = \"build\"",
+        );
+        assert_eq!(cfg.agent_kind, AgentKind::Codex);
+        assert_eq!(cfg.agent_mode, Some(AgentMode::Build));
+    }
+
+    #[test]
+    fn empty_stack_review_prompt_inherits_but_other_empty_prompts_override() {
+        let cfg = merge_to_app(
+            "stack_review_prompt = \"global stack\"\ndefault_prompt = \"global default\"",
+            "stack_review_prompt = \"\"\ndefault_prompt = \"\"",
+        );
+        assert_eq!(cfg.stack_review_prompt.as_deref(), Some("global stack"));
+        assert_eq!(cfg.default_prompt.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn default_config_matches_an_empty_config_file() {
+        let defaults = AppConfig::defaults_for(Path::new("/tmp/myproject"));
+        assert_eq!(defaults.project_name, "myproject");
+        assert_eq!(defaults.project_root, Path::new("/tmp/myproject"));
+        let empty = config_from_tables(&Table::new(), &Table::new(), Path::new("/tmp/myproject"));
+        assert_eq!(
+            serde_json::to_string(&empty).unwrap(),
+            serde_json::to_string(&defaults).unwrap()
+        );
+    }
+
+    // --- bork config set ---
+
+    #[test]
+    fn set_config_value_writes_the_validated_literal_to_the_project_file() {
+        let dir = temp_project();
+        let path = config_path(dir.path());
+        fs::write(&path, "# mine\nproject_name = \"bork\"\n").unwrap();
+
+        let (written_to, literal) =
+            set_config_value(dir.path(), false, key("agent_kind"), "Claude").unwrap();
+        assert_eq!(written_to, path);
+        assert_eq!(literal, "\"claude\"");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# mine\nproject_name = \"bork\"\nagent_kind = \"claude\"\n"
+        );
+    }
+
+    #[test]
+    fn set_config_value_updates_the_spelling_the_file_already_uses() {
+        let dir = temp_project();
+        let path = config_path(dir.path());
+        fs::write(&path, "default_mode = \"plan\"\n").unwrap();
+
+        // Asked for by name or by alias, the one existing line is updated.
+        set_config_value(dir.path(), false, key("agent_mode"), "build").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "default_mode = \"build\"\n"
+        );
+        set_config_value(dir.path(), false, key("default_mode"), "yolo").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "default_mode = \"yolo\"\n"
+        );
+    }
+
+    #[test]
+    fn set_config_value_refuses_read_only_keys_and_bad_values() {
+        let dir = temp_project();
+        let err = set_config_value(dir.path(), false, key("project_name"), "x").unwrap_err();
+        assert!(err.to_string().contains("edit the config file"), "{err}");
+        assert!(set_config_value(dir.path(), false, key("debug"), "yes").is_err());
+        assert!(!config_path(dir.path()).exists());
+    }
+
+    // --- writing files ---
+
+    #[test]
+    fn upsert_toml_file_creates_a_missing_file_and_its_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".codex").join("config.toml");
+        upsert_toml_file(&path, Some("features"), "codex_hooks", "true").unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "[features]\ncodex_hooks = true\n"
+        );
+    }
+
+    #[test]
+    fn upsert_toml_file_writes_through_a_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles-config.toml");
+        let link = dir.path().join("config.toml");
+        fs::write(&real, "model = \"x\"\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        upsert_toml_file(&link, None, "debug", "true").unwrap();
+
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(
+            fs::read_to_string(&real).unwrap(),
+            "model = \"x\"\ndebug = true\n"
+        );
+    }
+
+    #[test]
+    fn upsert_toml_file_keeps_a_symlink_whose_target_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles-config.toml");
+        let link = dir.path().join("config.toml");
+        std::os::unix::fs::symlink("dotfiles-config.toml", &link).unwrap();
+
+        upsert_toml_file(&link, None, "debug", "true").unwrap();
+
+        assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+        assert_eq!(fs::read_to_string(&real).unwrap(), "debug = true\n");
+    }
+
+    #[test]
+    fn upsert_toml_file_refuses_a_read_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "debug = false\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+
+        assert!(upsert_toml_file(&path, None, "debug", "true").is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "debug = false\n");
+    }
+
+    #[test]
+    fn upsert_toml_file_leaves_an_unreadable_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        // Not UTF-8, so it can't be read as text.
+        fs::write(&path, [b'a', 0xff, b'\n']).unwrap();
+
+        assert!(upsert_toml_file(&path, None, "debug", "true").is_err());
+        assert_eq!(fs::read(&path).unwrap(), [b'a', 0xff, b'\n']);
+    }
+
+    #[test]
+    fn atomic_write_keeps_the_permissions_of_the_file_it_replaces() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        fs::write(&path, "old").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+
+        atomic_write(&path, b"new").unwrap();
+
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+        let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // --- reading config files ---
+
+    #[test]
+    fn project_config_with_done_session_ttl() {
+        let p = project_config(
             r#"
 project_name = "myproject"
 agent_kind = "opencode"
 done_session_ttl = "600"
 "#,
         );
-        assert_eq!(p.done_session_ttl, Some(600));
+        assert_eq!(p.done_session_ttl, 600);
     }
 
     #[test]
-    fn parse_partial_without_done_session_ttl() {
-        let p = parse_partial(
+    fn project_config_without_done_session_ttl() {
+        let p = project_config(
             r#"
 project_name = "myproject"
 agent_kind = "opencode"
 "#,
         );
-        assert_eq!(p.done_session_ttl, None);
+        assert_eq!(p.done_session_ttl, DEFAULT_DONE_SESSION_TTL);
     }
 
     #[test]
-    fn parse_partial_basic_fields() {
-        let p = parse_partial(
+    fn project_config_basic_fields() {
+        let p = project_config(
             r#"
 project_name = "bork"
 agent_kind = "claude"
@@ -876,8 +1264,8 @@ default_prompt = "Do the thing"
 review_prompt = "Review the thing"
 "#,
         );
-        assert_eq!(p.project_name.as_deref(), Some("bork"));
-        assert_eq!(p.agent_kind, Some(AgentKind::Claude));
+        assert_eq!(p.project_name, "bork");
+        assert_eq!(p.agent_kind, AgentKind::Claude);
         assert_eq!(p.default_prompt.as_deref(), Some("Do the thing"));
         assert_eq!(p.review_prompt.as_deref(), Some("Review the thing"));
     }
@@ -897,8 +1285,8 @@ stack_review_prompt = "global stack""#;
     }
 
     #[test]
-    fn parse_partial_review_prompt() {
-        let p = parse_partial(r#"review_prompt = "Look closely""#);
+    fn project_config_review_prompt() {
+        let p = project_config(r#"review_prompt = "Look closely""#);
         assert_eq!(p.review_prompt.as_deref(), Some("Look closely"));
     }
 
@@ -924,8 +1312,8 @@ stack_review_prompt = "global stack""#;
     }
 
     #[test]
-    fn parse_partial_orchestrator_prompt() {
-        let p = parse_partial(r#"orchestrator_prompt = "Coordinate the swarm""#);
+    fn project_config_orchestrator_prompt() {
+        let p = project_config(r#"orchestrator_prompt = "Coordinate the swarm""#);
         assert_eq!(
             p.orchestrator_prompt.as_deref(),
             Some("Coordinate the swarm")
@@ -954,8 +1342,8 @@ stack_review_prompt = "global stack""#;
     }
 
     #[test]
-    fn parse_partial_setup_and_teardown_scripts() {
-        let p = parse_partial(
+    fn project_config_setup_and_teardown_scripts() {
+        let p = project_config(
             r#"
 setup_script = "npm install && cp .env.example .env"
 teardown_script = "docker compose down"
@@ -991,20 +1379,20 @@ teardown_script = "docker compose down"
     }
 
     #[test]
-    fn parse_partial_default_agent_alias() {
-        let p = parse_partial(r#"default_agent = "claude""#);
-        assert_eq!(p.agent_kind, Some(AgentKind::Claude));
+    fn project_config_default_agent_alias() {
+        let p = project_config(r#"default_agent = "claude""#);
+        assert_eq!(p.agent_kind, AgentKind::Claude);
     }
 
     #[test]
-    fn parse_partial_agent_mode() {
-        let p = parse_partial(r#"agent_mode = "yolo""#);
+    fn project_config_agent_mode() {
+        let p = project_config(r#"agent_mode = "yolo""#);
         assert_eq!(p.agent_mode, Some(AgentMode::Yolo));
     }
 
     #[test]
-    fn parse_partial_default_mode_alias() {
-        let p = parse_partial(r#"default_mode = "build""#);
+    fn project_config_default_mode_alias() {
+        let p = project_config(r#"default_mode = "build""#);
         assert_eq!(p.agent_mode, Some(AgentMode::Build));
     }
 
@@ -1027,28 +1415,28 @@ teardown_script = "docker compose down"
     }
 
     #[test]
-    fn parse_partial_codex_agent_kind() {
-        let p = parse_partial(r#"agent_kind = "codex""#);
-        assert_eq!(p.agent_kind, Some(AgentKind::Codex));
+    fn project_config_codex_agent_kind() {
+        let p = project_config(r#"agent_kind = "codex""#);
+        assert_eq!(p.agent_kind, AgentKind::Codex);
     }
 
     #[test]
-    fn parse_partial_empty_yields_no_values() {
-        let p = parse_partial("");
-        assert!(p.project_name.is_none());
-        assert!(p.agent_kind.is_none());
+    fn project_config_empty_yields_the_defaults() {
+        let p = project_config("");
+        assert_eq!(p.project_name, default_project_name(Path::new(".")));
+        assert_eq!(p.agent_kind, AgentKind::OpenCode);
         assert!(p.default_prompt.is_none());
         assert!(p.review_prompt.is_none());
         assert!(p.setup_script.is_none());
         assert!(p.teardown_script.is_none());
-        assert!(p.done_session_ttl.is_none());
-        assert!(p.debug.is_none());
+        assert_eq!(p.done_session_ttl, DEFAULT_DONE_SESSION_TTL);
+        assert!(!p.debug);
         assert!(p.agents_allowlist.is_none());
     }
 
     #[test]
-    fn parse_partial_ignores_comments_and_blanks() {
-        let p = parse_partial(
+    fn project_config_ignores_comments_and_blanks() {
+        let p = project_config(
             r#"
 # This is a comment
 project_name = "test"
@@ -1057,37 +1445,37 @@ project_name = "test"
 agent_kind = "opencode"
 "#,
         );
-        assert_eq!(p.project_name.as_deref(), Some("test"));
+        assert_eq!(p.project_name, "test");
     }
 
     #[test]
-    fn parse_partial_invalid_ttl_is_none() {
-        let p = parse_partial(r#"done_session_ttl = "notanumber""#);
-        assert_eq!(p.done_session_ttl, None);
+    fn project_config_invalid_ttl_keeps_the_default() {
+        let p = project_config(r#"done_session_ttl = "notanumber""#);
+        assert_eq!(p.done_session_ttl, DEFAULT_DONE_SESSION_TTL);
     }
 
     #[test]
-    fn parse_partial_debug_true() {
-        let p = parse_partial("debug = true");
-        assert_eq!(p.debug, Some(true));
+    fn project_config_debug_true() {
+        let p = project_config("debug = true");
+        assert!(p.debug);
     }
 
     #[test]
-    fn parse_partial_debug_quoted_true() {
-        let p = parse_partial(r#"debug = "true""#);
-        assert_eq!(p.debug, Some(true));
+    fn project_config_debug_quoted_true() {
+        let p = project_config(r#"debug = "true""#);
+        assert!(p.debug);
     }
 
     #[test]
-    fn parse_partial_auto_import_flags() {
-        let p = parse_partial(
+    fn project_config_auto_import_flags() {
+        let p = project_config(
             r#"
 auto_import_reviews = false
 auto_import_authored_prs = true
 "#,
         );
-        assert_eq!(p.auto_import_reviews, Some(false));
-        assert_eq!(p.auto_import_authored_prs, Some(true));
+        assert!(!p.auto_import_reviews);
+        assert!(p.auto_import_authored_prs);
     }
 
     #[test]
@@ -1109,67 +1497,8 @@ auto_import_authored_prs = true
     }
 
     #[test]
-    fn upsert_replaces_existing_top_level_key() {
-        let out = upsert_toml_line(
-            "project_name = \"bork\"\nauto_import_reviews = true\n",
-            "auto_import_reviews",
-            "auto_import_reviews = false",
-        );
-        assert_eq!(
-            out,
-            "project_name = \"bork\"\nauto_import_reviews = false\n"
-        );
-    }
-
-    #[test]
-    fn upsert_inserts_before_first_section() {
-        let out = upsert_toml_line(
-            "project_name = \"bork\"\n\n[agent.claude]\nargs = [\"--foo\"]\n",
-            "auto_import_reviews",
-            "auto_import_reviews = false",
-        );
-        assert_eq!(
-            out,
-            "project_name = \"bork\"\n\nauto_import_reviews = false\n[agent.claude]\nargs = [\"--foo\"]\n"
-        );
-    }
-
-    #[test]
-    fn upsert_appends_when_key_absent_and_no_section() {
-        let out = upsert_toml_line("project_name = \"bork\"\n", "debug", "debug = true");
-        assert_eq!(out, "project_name = \"bork\"\ndebug = true\n");
-    }
-
-    #[test]
-    fn upsert_does_not_touch_same_key_inside_section() {
-        // A key named like ours but nested in a section must not be matched.
-        let out = upsert_toml_line(
-            "project_name = \"bork\"\n[agent.claude]\ndebug = false\n",
-            "debug",
-            "debug = true",
-        );
-        assert_eq!(
-            out,
-            "project_name = \"bork\"\ndebug = true\n[agent.claude]\ndebug = false\n"
-        );
-    }
-
-    #[test]
-    fn upsert_preserves_comments() {
-        let out = upsert_toml_line(
-            "# top comment\nproject_name = \"bork\"\n",
-            "auto_import_reviews",
-            "auto_import_reviews = false",
-        );
-        assert_eq!(
-            out,
-            "# top comment\nproject_name = \"bork\"\nauto_import_reviews = false\n"
-        );
-    }
-
-    #[test]
-    fn parse_partial_agents_allowlist_array() {
-        let p = parse_partial(r#"agents = ["claude", "opencode"]"#);
+    fn project_config_agents_allowlist_array() {
+        let p = project_config(r#"agents = ["claude", "opencode"]"#);
         assert_eq!(
             p.agents_allowlist,
             Some(vec![AgentKind::Claude, AgentKind::OpenCode])
@@ -1177,8 +1506,8 @@ auto_import_authored_prs = true
     }
 
     #[test]
-    fn parse_partial_agents_allowlist_skips_unknown() {
-        let p = parse_partial(r#"agents = ["claude", "bogus", "opencode"]"#);
+    fn project_config_agents_allowlist_skips_unknown() {
+        let p = project_config(r#"agents = ["claude", "bogus", "opencode"]"#);
         assert_eq!(
             p.agents_allowlist,
             Some(vec![AgentKind::Claude, AgentKind::OpenCode])
@@ -1242,15 +1571,15 @@ debug = true
     }
 
     #[test]
-    fn parse_partial_prune_keys() {
-        let p = parse_partial(
+    fn project_config_prune_keys() {
+        let p = project_config(
             r#"
 prune_threshold = 15
 auto_prune_check_interval = 3600
 "#,
         );
-        assert_eq!(p.prune_threshold, Some(15));
-        assert_eq!(p.auto_prune_check_interval, Some(3600));
+        assert_eq!(p.prune_threshold, 15);
+        assert_eq!(p.auto_prune_check_interval, 3600);
     }
 
     #[test]
@@ -1317,8 +1646,8 @@ auto_prune_check_interval = 3600
     // --- agent_launch parsing ---
 
     #[test]
-    fn parse_partial_agent_base_args_from_section() {
-        let p = parse_partial(
+    fn project_config_agent_base_args_from_section() {
+        let p = project_config(
             r#"
 [agent.claude]
 args = ["--dangerously-skip-permissions"]
@@ -1326,22 +1655,22 @@ args = ["--dangerously-skip-permissions"]
         );
         let claude = p.agent_launch.get(&AgentKind::Claude).unwrap();
         assert_eq!(
-            claude.args.as_deref(),
-            Some(&["--dangerously-skip-permissions".to_string()][..])
+            claude.args,
+            vec!["--dangerously-skip-permissions".to_string()]
         );
         assert!(claude.mode_args.is_empty());
     }
 
     #[test]
-    fn parse_partial_agent_mode_args_replace_builtins() {
-        let p = parse_partial(
+    fn project_config_agent_mode_args_replace_builtins() {
+        let p = project_config(
             r#"
 [agent.claude.mode.build]
 args = ["--dangerously-skip-permissions"]
 "#,
         );
         let claude = p.agent_launch.get(&AgentKind::Claude).unwrap();
-        assert!(claude.args.is_none());
+        assert!(claude.args.is_empty());
         assert_eq!(
             claude.mode_args.get(&AgentMode::Build).map(Vec::as_slice),
             Some(&["--dangerously-skip-permissions".to_string()][..])
@@ -1349,8 +1678,8 @@ args = ["--dangerously-skip-permissions"]
     }
 
     #[test]
-    fn parse_partial_supports_dotted_keys() {
-        let p = parse_partial(r#"agent.codex.mode.yolo.args = ["--bypass"]"#);
+    fn project_config_supports_dotted_keys() {
+        let p = project_config(r#"agent.codex.mode.yolo.args = ["--bypass"]"#);
         let codex = p.agent_launch.get(&AgentKind::Codex).unwrap();
         assert_eq!(
             codex.mode_args.get(&AgentMode::Yolo).map(Vec::as_slice),
@@ -1359,8 +1688,8 @@ args = ["--dangerously-skip-permissions"]
     }
 
     #[test]
-    fn parse_partial_ignores_unknown_agent_or_mode() {
-        let p = parse_partial(
+    fn project_config_ignores_unknown_agent_or_mode() {
+        let p = project_config(
             r#"
 [agent.bogus]
 args = ["--x"]

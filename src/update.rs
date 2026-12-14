@@ -1,13 +1,15 @@
-use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::OnceLock;
-use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 
-use crate::external::tmux::BORK_TUI_SESSION;
+use crate::clock::unix_now;
+use crate::external::run;
+use crate::external::tmux::{self, BORK_TUI_SESSION};
+use crate::external::{gh_command, git_command, git_stdout, process};
 use crate::global_config;
 
 pub const CHECK_INTERVAL_SECS: u64 = 6 * 60 * 60; // 6 hours
@@ -61,19 +63,10 @@ pub fn cached_update_available() -> bool {
     load_cache().update_available
 }
 
-fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
+/// A command's trimmed output, or `None` when it printed nothing.
 fn non_empty(s: String) -> Option<String> {
-    if s.is_empty() {
-        None
-    } else {
-        Some(s)
-    }
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_string())
 }
 
 fn resolve_source_repo() -> anyhow::Result<PathBuf> {
@@ -101,22 +94,14 @@ fn current_commit() -> Option<String> {
     static CACHED: OnceLock<Option<String>> = OnceLock::new();
     CACHED
         .get_or_init(|| {
-            if let Some(embedded) = non_empty(env!("BORK_GIT_COMMIT").trim().to_string()) {
+            if let Some(embedded) = non_empty(env!("BORK_GIT_COMMIT").to_string()) {
                 return Some(embedded);
             }
 
             let repo = resolve_source_repo().ok()?;
-            let output = crate::external::git_command()
-                .args(["rev-parse", "HEAD"])
-                .current_dir(&repo)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .output()
-                .ok()?;
-            if !output.status.success() {
-                return None;
-            }
-            non_empty(String::from_utf8_lossy(&output.stdout).trim().to_string())
+            git_stdout(&repo, &["rev-parse", "HEAD"])
+                .ok()
+                .and_then(non_empty)
         })
         .clone()
 }
@@ -128,62 +113,46 @@ fn github_repo() -> Option<&'static str> {
 
 /// Query GitHub for the current `main` HEAD sha.
 fn fetch_remote_head_sha(repo: &str) -> Option<String> {
-    let output = crate::external::gh_command()
-        .args(["api", &format!("repos/{repo}/commits/main"), "--jq", ".sha"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-    non_empty(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    let endpoint = format!("repos/{repo}/commits/main");
+    run::stdout(gh_command().args(["api", &endpoint, "--jq", ".sha"]))
+        .ok()
+        .and_then(non_empty)
 }
 
 /// Returns how many commits `main` on GitHub is ahead of `local_sha`.
 /// Returns `None` on any error (gh not available, network issue, sha unknown to GitHub).
 fn fetch_commits_behind(repo: &str, local_sha: &str) -> Option<u32> {
-    let output = crate::external::gh_command()
-        .args([
-            "api",
-            &format!("repos/{repo}/compare/{local_sha}...main"),
-            "--jq",
-            ".ahead_by",
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+    let endpoint = format!("repos/{repo}/compare/{local_sha}...main");
+    run::stdout(gh_command().args(["api", &endpoint, "--jq", ".ahead_by"]))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// Compare the running binary's commit against `origin/main` on GitHub.
-/// Returns the verdict plus the local sha and (for display) the remote sha.
-/// `Failed` on any error so callers can preserve the previous cache.
+/// Returns the verdict plus the local sha. `Failed` on any error so callers
+/// can preserve the previous cache.
 ///
 /// Uses a directional compare (`compare/{local}...main`) instead of simple SHA
 /// equality so that dev builds that are ahead of or diverged from main do not
 /// produce false-positive `UpdateAvailable` results.
-pub fn run_check() -> (CheckResult, Option<String>, Option<String>) {
+fn run_check() -> (CheckResult, Option<String>) {
     let local = current_commit();
+    let behind = local
+        .as_deref()
+        .and_then(|sha| fetch_commits_behind(github_repo()?, sha));
+    (check_result(behind), local)
+}
 
-    let result = match &local {
+/// The verdict for a count of commits `main` is ahead by. `None` means the
+/// count couldn't be fetched.
+fn check_result(commits_behind: Option<u32>) -> CheckResult {
+    match commits_behind {
+        Some(0) => CheckResult::UpToDate,
+        Some(_) => CheckResult::UpdateAvailable,
         None => CheckResult::Failed,
-        Some(sha) => match github_repo().and_then(|repo| fetch_commits_behind(repo, sha)) {
-            Some(0) => CheckResult::UpToDate,
-            Some(_) => CheckResult::UpdateAvailable,
-            None => CheckResult::Failed,
-        },
-    };
-
-    // Remote SHA is not needed for the check itself; run_check_command fetches
-    // it separately for display purposes.
-    (result, local, None)
+    }
 }
 
 /// Periodic check used by the background worker. Honours the cache TTL and
@@ -197,7 +166,7 @@ pub fn check_for_update() -> bool {
         return cache.update_available;
     }
 
-    let (result, _, _) = run_check();
+    let (result, _) = run_check();
     let available = match result {
         CheckResult::UpdateAvailable => true,
         CheckResult::UpToDate => false,
@@ -219,7 +188,7 @@ fn short_sha(sha: &str) -> &str {
 /// and writes the result back so a running TUI picks it up via the cache mtime
 /// poller.
 pub fn run_check_command() -> anyhow::Result<()> {
-    let (result, local, _) = run_check();
+    let (result, local) = run_check();
 
     if matches!(result, CheckResult::UpToDate | CheckResult::UpdateAvailable) {
         save_cache(&UpdateCache {
@@ -262,14 +231,6 @@ fn pid_file_path() -> PathBuf {
     global_config::global_config_dir().join("bork.pid")
 }
 
-/// Returns true if a process with this PID currently exists.
-fn process_alive(pid: i32) -> bool {
-    // kill(pid, 0) is the standard way to check existence without sending a signal.
-    // Returns 0 on success (process exists, we can signal it), -1 with errno=ESRCH
-    // when the process is gone.
-    unsafe { libc::kill(pid, 0) == 0 }
-}
-
 /// Kill the bork TUI process recorded in `~/.config/bork/bork.pid` (if any) and
 /// tear down the `bork-tui` tmux wrapper session, so the next `bork` launch
 /// starts fresh on the rebuilt binary.
@@ -280,7 +241,7 @@ fn stop_running_instance() {
     let Ok(contents) = std::fs::read_to_string(&pid_path) else {
         return;
     };
-    let Ok(pid) = contents.trim().parse::<i32>() else {
+    let Some(pid) = parse_pid(&contents) else {
         // Corrupt PID file - remove it so the next launch isn't blocked.
         let _ = std::fs::remove_file(&pid_path);
         return;
@@ -291,83 +252,51 @@ fn stop_running_instance() {
         return;
     }
 
-    if !process_alive(pid) {
-        // Stale PID file (process crashed without releasing the lock).
-        let _ = std::fs::remove_file(&pid_path);
-        let _ = kill_tui_tmux_session();
-        return;
+    if process::process_alive(pid) {
+        println!("Stopping running bork (PID {pid})...");
+
+        // SIGTERM triggers the handler in lock.rs which sets SIGNAL_RECEIVED;
+        // the main loop polls that flag and exits cleanly, dropping the flock
+        // and removing the PID file. A stuck process is killed after the grace.
+        process::terminate_pids(&[pid], process::TERM_GRACE);
     }
 
-    println!("Stopping running bork (PID {pid})...");
-
-    // SIGTERM triggers the handler in lock.rs which sets SIGNAL_RECEIVED; the
-    // main loop polls that flag and exits cleanly, dropping the flock and
-    // removing the PID file.
-    unsafe { libc::kill(pid, libc::SIGTERM) };
-
-    // Wait up to 2s for the process to exit (40 * 50ms).
-    for _ in 0..40 {
-        if !process_alive(pid) {
-            break;
-        }
-        thread::sleep(Duration::from_millis(50));
-    }
-
-    if process_alive(pid) {
-        // Stuck. Escalate to SIGKILL.
-        unsafe { libc::kill(pid, libc::SIGKILL) };
-        for _ in 0..20 {
-            if !process_alive(pid) {
-                break;
-            }
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
-
-    // Either path may have left the PID file behind (release_lock didn't run
-    // on SIGKILL, or the file was recreated). Make sure it's gone.
+    // The file is still there when the process crashed without releasing the
+    // lock, was killed (release_lock didn't run), or recreated it.
     let _ = std::fs::remove_file(&pid_path);
-    let _ = kill_tui_tmux_session();
+
+    // Tear down the tmux wrapper session that hosts the TUI. Errors are
+    // ignored: an already gone session is the desired state.
+    let _ = tmux::kill_session(BORK_TUI_SESSION);
 }
 
-/// Tear down the tmux wrapper session that hosts the bork TUI. Errors are
-/// ignored - if the session is already gone, that's the desired state.
-fn kill_tui_tmux_session() -> std::io::Result<()> {
-    Command::new("tmux")
-        .args(["kill-session", "-t", BORK_TUI_SESSION])
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|_| ())
+/// The PID in a PID file. Only a positive number is one: to `kill`, 0 means
+/// our own process group and a negative number a whole group (-1: every
+/// process we may signal), so a corrupt file must never reach it.
+fn parse_pid(contents: &str) -> Option<i32> {
+    contents.trim().parse().ok().filter(|pid| *pid > 0)
 }
 
 /// Count commits on `origin/main` not reachable from `from`. Returns `None` if
 /// the rev-list call fails (e.g. unknown SHA), so callers can fall back.
-fn count_commits_behind_origin(repo: &PathBuf, from: &str) -> Option<u32> {
-    let output = crate::external::git_command()
-        .args(["rev-list", &format!("{from}..origin/main"), "--count"])
-        .current_dir(repo)
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8_lossy(&output.stdout).trim().parse().ok()
+fn count_commits_behind_origin(repo: &Path, from: &str) -> Option<u32> {
+    let range = format!("{from}..origin/main");
+    git_stdout(repo, &["rev-list", &range, "--count"])
+        .ok()?
+        .parse()
+        .ok()
 }
 
 /// Read `origin/main`'s SHA via local git. `None` if the ref isn't resolvable.
-fn local_origin_main_sha(repo: &PathBuf) -> Option<String> {
-    let output = crate::external::git_command()
-        .args(["rev-parse", "origin/main"])
-        .current_dir(repo)
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    non_empty(String::from_utf8_lossy(&output.stdout).trim().to_string())
+fn local_origin_main_sha(repo: &Path) -> Option<String> {
+    git_stdout(repo, &["rev-parse", "origin/main"])
+        .ok()
+        .and_then(non_empty)
+}
+
+/// Run one step of the update with its output shown to the user.
+fn run_step(command: &mut Command, what: &str) -> anyhow::Result<()> {
+    run::status(command).map_err(|error| anyhow::anyhow!(error.describe(&format!("{what} failed"))))
 }
 
 pub fn run_update() -> anyhow::Result<()> {
@@ -384,15 +313,12 @@ pub fn run_update() -> anyhow::Result<()> {
     stop_running_instance();
 
     println!("Fetching latest...");
-    let fetch = crate::external::git_command()
-        .args(["fetch", "origin", "main", "--quiet"])
-        .current_dir(&repo)
-        .status()
-        .context("failed to run git fetch")?;
-
-    if !fetch.success() {
-        bail!("git fetch failed");
-    }
+    run_step(
+        git_command()
+            .args(["fetch", "origin", "main", "--quiet"])
+            .current_dir(&repo),
+        "git fetch",
+    )?;
 
     // Compare the *installed binary's* build commit against origin/main, not
     // the source worktree's HEAD. HEAD can equal or run ahead of origin/main
@@ -415,33 +341,23 @@ pub fn run_update() -> anyhow::Result<()> {
     println!("{behind} new commit(s) available. Pulling...");
     println!();
 
-    let pull = crate::external::git_command()
-        .args(["pull", "origin", "main"])
-        .current_dir(&repo)
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .context("failed to run git pull")?;
-
-    if !pull.success() {
-        bail!("git pull failed");
-    }
+    run_step(
+        git_command()
+            .args(["pull", "origin", "main"])
+            .current_dir(&repo),
+        "git pull",
+    )?;
 
     println!();
     println!("Building...");
     println!();
 
-    let build = Command::new("cargo")
-        .args(["build", "--release"])
-        .current_dir(&repo)
-        .stdout(Stdio::inherit())
-        .stderr(Stdio::inherit())
-        .status()
-        .context("failed to run cargo build")?;
-
-    if !build.success() {
-        bail!("cargo build failed");
-    }
+    run_step(
+        Command::new("cargo")
+            .args(["build", "--release"])
+            .current_dir(&repo),
+        "cargo build",
+    )?;
 
     // Mark the cache as checked now with no update pending. Using unix_now()
     // as last_check prevents the background worker in a running TUI session
@@ -457,4 +373,64 @@ pub fn run_update() -> anyhow::Result<()> {
     println!("Updated to latest. Restart bork to use the new version.");
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_positive_number_is_a_pid() {
+        assert_eq!(parse_pid("4242\n"), Some(4242));
+        for corrupt in ["0", "-1", "-4242", "", "abc", "12 34"] {
+            assert_eq!(parse_pid(corrupt), None, "{corrupt:?}");
+        }
+    }
+
+    #[test]
+    fn the_verdict_follows_the_commit_count() {
+        assert_eq!(check_result(Some(0)), CheckResult::UpToDate);
+        assert_eq!(check_result(Some(3)), CheckResult::UpdateAvailable);
+        assert_eq!(check_result(None), CheckResult::Failed);
+    }
+
+    #[test]
+    fn empty_command_output_is_no_answer() {
+        assert_eq!(non_empty(" abc123\n".into()), Some("abc123".into()));
+        assert_eq!(non_empty("\n".into()), None);
+    }
+
+    #[test]
+    fn stopping_ends_the_recorded_process_and_removes_its_pid_file() {
+        let dir = tempfile::tempdir().unwrap();
+        global_config::with_test_config_home(dir.path(), || {
+            let mut child = Command::new("sleep").arg("30").spawn().unwrap();
+            let pid = child.id() as i32;
+            let pid_path = pid_file_path();
+            std::fs::create_dir_all(pid_path.parent().unwrap()).unwrap();
+            std::fs::write(&pid_path, format!("{pid}\n")).unwrap();
+            // Reap the child as it exits: a zombie still counts as alive.
+            let reaper = std::thread::spawn(move || child.wait());
+
+            stop_running_instance();
+
+            assert!(reaper.join().unwrap().is_ok());
+            assert!(!process::process_alive(pid));
+            assert!(!pid_path.exists());
+        });
+    }
+
+    #[test]
+    fn a_stale_or_corrupt_pid_file_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        global_config::with_test_config_home(dir.path(), || {
+            let pid_path = pid_file_path();
+            std::fs::create_dir_all(pid_path.parent().unwrap()).unwrap();
+            for contents in [i32::MAX.to_string(), "0".into(), "not a pid".into()] {
+                std::fs::write(&pid_path, &contents).unwrap();
+                stop_running_instance();
+                assert!(!pid_path.exists(), "{contents:?}");
+            }
+        });
+    }
 }
