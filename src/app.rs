@@ -2627,15 +2627,13 @@ impl App {
         vec![self.focused_project.clone()]
     }
 
-    /// Moves keyboard focus to a visible swimlane, keeping the cursor in the
-    /// column it was in. Does nothing when there is no such lane.
     pub fn focus_swimlane(&mut self, lane: usize, query: &str) {
         let Some(target_id) = self.visible_swimlanes().get(lane).cloned() else {
             return;
         };
         let column = self.active_project().selected_column;
         self.focused_swimlane = lane;
-        if let Some(project) = self.projects.iter_mut().find(|p| p.id() == target_id) {
+        if let Some(project) = self.find_project_mut(&target_id) {
             project.selected_column = column;
             project.clamp_row(query);
         }
