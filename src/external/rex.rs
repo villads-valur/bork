@@ -17,12 +17,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 
-use crate::cloud::auth::base64;
 use crate::error::AppError;
+use crate::external::curl::base64;
+use crate::external::run::{self, RunError};
 use crate::external::{ports, process};
 use crate::types::{AgentStatus, AgentStatusInfo};
 
@@ -112,10 +112,11 @@ where
     serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
+const SNAPSHOT_ARGS: [&str; 4] = ["do", "--json", "-e", SNAPSHOT_SCRIPT];
+
 impl Snapshot {
     fn load() -> Result<Snapshot, AppError> {
-        let output = rex(&["do", "--json", "-e", SNAPSHOT_SCRIPT])?;
-        parse_snapshot(&output)
+        parse_snapshot(&rex(&SNAPSHOT_ARGS)?)
     }
 
     /// The live session with this label. Empty sessions don't count.
@@ -371,10 +372,10 @@ fn remove_stale_options(snapshot: &Snapshot) {
 /// The snapshot, or `None` without Rex or its server: then there are no
 /// sessions to act on, as with tmux when no server runs.
 fn reachable_snapshot() -> Result<Option<Snapshot>, AppError> {
-    match Snapshot::load() {
-        Ok(snapshot) => Ok(Some(snapshot)),
-        Err(e) if is_unreachable(&e) => Ok(None),
-        Err(e) => Err(e),
+    match rex_stdout(&SNAPSHOT_ARGS) {
+        Ok(output) => parse_snapshot(&output).map(Some),
+        Err(error) if is_unreachable(&error) => Ok(None),
+        Err(error) => Err(rex_error(&error, &SNAPSHOT_ARGS)),
     }
 }
 
@@ -912,10 +913,9 @@ pub fn watch_sessions(
     std::thread::spawn(move || {
         let mut backoff = std::time::Duration::from_secs(1);
         loop {
-            let mut command = Command::new("rex");
+            let mut command = rex_command();
             command
-                .args(["--autostart=false", "events", "--all", "--json"])
-                .stdin(Stdio::null())
+                .args(["events", "--all", "--json"])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null());
             without_inherited_fds(&mut command);
@@ -1159,17 +1159,11 @@ fn native_statuses() -> &'static Mutex<NativeStatuses> {
     STATUSES.get_or_init(Default::default)
 }
 
-fn now_millis() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as u64)
-}
-
 fn refresh_native_statuses() -> Result<(), AppError> {
     let output = rex(&["do", "--json", "-e", STATUS_SCRIPT])?;
     let snapshot: StatusSnapshot = serde_json::from_str(&output)
         .map_err(|e| AppError::Rex(format!("unexpected rex status output: {e}")))?;
-    let now = now_millis();
+    let now = crate::clock::unix_now_millis();
     let mut statuses = native_statuses().lock().unwrap_or_else(|e| e.into_inner());
     let previous = std::mem::take(&mut *statuses);
     for session in snapshot.sessions {
@@ -1313,30 +1307,38 @@ fn pick_client(list: &ClientList, board_session: Option<&str>) -> Option<String>
 }
 
 /// Whether `error` means no `rex` binary or no running Rex server.
-fn is_unreachable(error: &AppError) -> bool {
-    let message = error.to_string();
-    message.contains(REX_SPAWN_FAILED) || message.contains("no Rex server is running")
+fn is_unreachable(error: &RunError) -> bool {
+    matches!(error, RunError::Spawn { .. }) || error.stderr().contains("no Rex server is running")
 }
-
-const REX_SPAWN_FAILED: &str = "failed to run rex";
 
 /// Run `rex` and return its stdout, or its stderr as the error. Never
 /// starts a Rex server: one no app shows would hide the agents in it.
 fn rex<S: AsRef<str>>(args: &[S]) -> Result<String, AppError> {
-    let output = Command::new("rex")
-        .arg("--autostart=false")
-        .args(args.iter().map(AsRef::as_ref))
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| AppError::Rex(format!("{REX_SPAWN_FAILED}: {e}")))?;
-    if !output.status.success() {
-        return Err(AppError::Rex(format!(
-            "rex {} failed: {}",
-            args.first().map(AsRef::as_ref).unwrap_or(""),
-            String::from_utf8_lossy(&output.stderr).trim()
-        )));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    rex_stdout(args).map_err(|error| rex_error(&error, args))
+}
+
+/// [`rex`] with the raw error, for telling "no Rex" from a real failure.
+fn rex_stdout<S: AsRef<str>>(args: &[S]) -> Result<String, RunError> {
+    run::stdout(rex_command().args(args.iter().map(AsRef::as_ref)))
+}
+
+fn rex_error<S: AsRef<str>>(error: &RunError, args: &[S]) -> AppError {
+    let subcommand = args.first().map(AsRef::as_ref).unwrap_or("");
+    AppError::Rex(error.describe(&format!("rex {subcommand} failed")))
+}
+
+/// A `rex` command that never starts a Rex server and never reads the
+/// terminal.
+fn rex_command() -> Command {
+    let mut command = Command::new("rex");
+    command.arg("--autostart=false").stdin(Stdio::null());
+    command
+}
+
+/// Have a running Rex server re-read its config. Best effort: without a
+/// server, Rex reads the file when it starts.
+pub fn reload_config() {
+    let _ = rex(&["config", "reload"]);
 }
 
 #[cfg(test)]
