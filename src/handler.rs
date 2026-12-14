@@ -3,8 +3,8 @@ use std::sync::mpsc;
 use std::thread;
 
 use crate::app::{
-    ActionContext, App, ConfirmAction, ImportSource, InputMode, LinearPickerContext, MessageKind,
-    Project, ProjectId, ProjectRename,
+    ActionContext, App, ConfirmAction, ImportSource, InputMode, Launch, LaunchKey,
+    LinearPickerContext, MessageKind, Project, ProjectId, ProjectRename,
 };
 use crate::config::AppConfig;
 use crate::external::linear::LinearProject;
@@ -28,14 +28,36 @@ pub struct ActionChannels<'a> {
     pub reload_tx: &'a mpsc::Sender<ReloadResult>,
 }
 
-/// A detected agent session id for the issue named by `launched_issue_id`.
-/// Agent and kind are captured at launch time: the id is stored under the
-/// agent that minted it, and a kind change while detection was still polling
-/// means the session was invalidated and must not be recorded.
+/// A detected agent session id for a launched issue. Agent and kind are
+/// captured at launch time: the id is stored under the agent that minted it,
+/// and a kind change while detection was still polling means the session was
+/// invalidated and must not be recorded.
 pub struct LaunchedSession {
     pub agent: AgentKind,
     pub kind: IssueKind,
     pub session_id: String,
+}
+
+pub struct LaunchReport {
+    pub key: LaunchKey,
+    pub session: Option<LaunchedSession>,
+    /// Set when the launch replaced a lost session but captured no new id, so
+    /// the dead id is dropped instead of being retried on every launch.
+    pub forget_lost_session: Option<AgentKind>,
+    /// The one-time worktree setup ran, so the issue's `setup_ran` flag must
+    /// be saved even if session-id detection failed.
+    pub setup_ran: bool,
+}
+
+impl LaunchReport {
+    fn failed(key: LaunchKey) -> Self {
+        LaunchReport {
+            key,
+            session: None,
+            forget_lost_session: None,
+            setup_ran: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -44,17 +66,7 @@ pub struct ActionResult {
     pub message_kind: MessageKind,
     pub session_to_open: Option<String>,
     pub popup_title: Option<String>,
-    pub launched_session: Option<LaunchedSession>,
-    /// Set when a launch replaced a lost session but captured no new id, so
-    /// the dead id is dropped instead of being retried on every launch.
-    pub forget_lost_session: Option<AgentKind>,
-    /// True when this launch's command included the one-time worktree setup
-    /// prefix, so the issue's `setup_ran` flag must be persisted even if
-    /// session-id detection failed.
-    pub launched_setup_ran: bool,
-    /// Set (on success *and* failure) when this result completes a session
-    /// launch, so the main loop can clear the in-flight guard for the issue.
-    pub launched_issue_id: Option<String>,
+    pub launch: Option<LaunchReport>,
     /// If set, apply this prune outcome to the issues of `project_id`.
     pub prune_outcome: Option<(crate::app::ProjectId, crate::prune::PruneOutcome)>,
     /// Statuses for the prune dialog. Carries no message.
@@ -79,12 +91,6 @@ pub enum PostAction {
     OpenTmuxPopup {
         session_name: String,
         popup_title: String,
-    },
-    /// Background session launches, one `(issue_id, popup_title)` per issue.
-    /// `open_popup` is only set for a single-issue Open.
-    Launch {
-        launches: Vec<(String, String)>,
-        open_popup: bool,
     },
     OpenEditor {
         initial_content: String,
@@ -276,23 +282,20 @@ fn start_marked_sessions(
         .collect();
     let config = project.config.clone();
 
-    let launches = spawn_launches(app, ch, startable, config);
-    let skipped = marked.len() - launches.len();
+    let started = spawn_launches(app, ch, &ctx.project_id, startable, config, false);
+    let skipped = marked.len() - started;
     app.context_project_mut(ctx).clear_marks();
 
-    if launches.is_empty() {
+    if started == 0 {
         app.set_warning("No marked issues could be started");
         return PostAction::None;
     }
-    let mut message = format!("Starting {} marked sessions", launches.len());
+    let mut message = format!("Starting {}", count_of(started, "marked session"));
     if skipped > 0 {
         message.push_str(&format!(" ({} skipped)", skipped));
     }
     app.set_message(message);
-    PostAction::Launch {
-        launches,
-        open_popup: false,
-    }
+    PostAction::None
 }
 
 /// Append " (N marked issues had no X)" when some marked issues were skipped.
@@ -452,7 +455,7 @@ fn run_confirmed(
         return;
     }
     for issue in &issues {
-        app.invalidate_inflight_launch(&issue.id);
+        app.invalidate_launch(&project_id, &issue.id);
     }
     app.begin_busy();
     let tx = action_tx.clone();
@@ -473,53 +476,95 @@ fn run_confirmed(
 /// sending a result per issue. Running them in sequence matters: agents that
 /// detect their session id by diffing a global session list would otherwise
 /// pick up a sibling launch's id. Issues already launching are skipped.
-/// Returns `(issue_id, popup_title)` for each launch that was started.
+/// `open_popup` shows the session once it's up. Returns how many launches
+/// were started.
 fn spawn_launches(
     app: &mut App,
     ch: &ActionChannels<'_>,
+    project_id: &ProjectId,
     issues: Vec<Issue>,
     config: AppConfig,
-) -> Vec<(String, String)> {
+    open_popup: bool,
+) -> usize {
     // Guard against double-launch: mux::session_exists inside the
     // launch thread is check-then-act, so a second keypress before
     // the first launch completes would race it.
-    let issues: Vec<Issue> = issues
+    let launches: Vec<(LaunchKey, Issue)> = issues
         .into_iter()
-        .filter(|issue| app.launches_in_flight.insert(issue.id.clone()))
+        .map(|issue| (LaunchKey::new(project_id, &issue.id), issue))
+        .filter(|(key, issue)| app.begin_launch(key.clone(), issue.popup_title(), open_popup))
         .collect();
-    if issues.is_empty() {
-        return Vec::new();
+    let started = launches.len();
+    if started == 0 {
+        return 0;
     }
-
-    let launches = issues
-        .iter()
-        .map(|issue| {
-            app.begin_busy();
-            (issue.id.clone(), issue.popup_title())
-        })
-        .collect();
 
     let tx = ch.action_tx.clone();
     thread::spawn(move || {
-        for issue in issues {
-            let panic_issue_id = issue.id.clone();
+        for (key, issue) in launches {
+            let panic_key = key.clone();
             // A panic in the launch path must still deliver a result,
-            // otherwise the in-flight guard for this issue leaks and
-            // blocks every future launch attempt until restart.
+            // otherwise the launch never ends: the spinner stays up and
+            // every later launch of this issue is refused until restart.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                launch_and_report(issue, config.clone())
+                launch_and_report(key, issue, config.clone())
             }))
             .unwrap_or_else(|_| ActionResult {
                 message: "Launch failed unexpectedly (internal panic)".to_string(),
                 message_kind: MessageKind::Error,
-                launched_issue_id: Some(panic_issue_id),
+                launch: Some(LaunchReport::failed(panic_key)),
                 ..Default::default()
             });
             let _ = tx.send(result);
         }
     });
 
-    launches
+    started
+}
+
+/// A launch that was invalidated records nothing. Returns the popup title
+/// when the session should be shown now.
+pub fn finish_launch(app: &mut App, report: LaunchReport, started: bool) -> Option<String> {
+    let Some(Launch::Running {
+        popup_title,
+        open_popup,
+    }) = app.finish_launch(&report.key)
+    else {
+        return None;
+    };
+    let project = app.find_project_mut(&report.key.project_id)?;
+    let issue = project
+        .issues
+        .iter_mut()
+        .find(|issue| issue.id == report.key.issue_id)?;
+
+    let mut changed = false;
+    // Recorded independently of session detection: the setup script ran even
+    // when the id was never captured, and it must not run a second time.
+    if report.setup_ran && !issue.setup_ran {
+        issue.setup_ran = true;
+        changed = true;
+    }
+    if let Some(launched) = report.session {
+        if issue.accepts_launch_result(launched.kind, launched.agent) {
+            issue.sessions.insert(launched.agent, launched.session_id);
+            changed = true;
+        }
+    }
+    if let Some(agent) = report.forget_lost_session {
+        if issue.agent_kind == agent {
+            issue.forget_session(agent);
+            changed = true;
+        }
+    }
+    if started && issue.column == Column::Todo {
+        issue.column = Column::InProgress;
+        changed = true;
+    }
+    if changed {
+        project.mark_dirty();
+    }
+    (started && open_popup).then_some(popup_title)
 }
 
 fn handle_normal(
@@ -911,8 +956,8 @@ fn handle_normal(
             }
 
             let config = app.context_project(ctx).config.clone();
-            let launches = spawn_launches(app, ch, vec![issue], config);
-            if launches.is_empty() {
+            let started = spawn_launches(app, ch, &ctx.project_id, vec![issue], config, open_popup);
+            if started == 0 {
                 app.set_message("Session launch already in progress");
                 return PostAction::None;
             }
@@ -923,10 +968,7 @@ fn handle_normal(
                 "Starting session..."
             });
 
-            PostAction::Launch {
-                launches,
-                open_popup,
-            }
+            PostAction::None
         }
 
         Action::OpenReview | Action::OpenReviewPR => {
@@ -1411,7 +1453,7 @@ fn submit_dialog(app: &mut App, ctx: &ActionContext) {
                 .iter()
                 .any(|agent| issue.forgetting_kills_session(*agent));
             if (switches_agent || crosses_boundary || forgets_live_session)
-                && app.launches_in_flight.contains(&issue.id)
+                && app.is_launching(&proj_id, &issue.id)
             {
                 app.set_warning(
                     "Launch in progress; wait for it before switching agent or kind, or starting a new session",
@@ -2871,19 +2913,19 @@ pub fn delete_issue_from_app(
     Some(entry)
 }
 
-fn launch_and_report(issue: Issue, config: AppConfig) -> ActionResult {
+fn launch_and_report(key: LaunchKey, issue: Issue, config: AppConfig) -> ActionResult {
     match agent::launch_session(&issue, &config) {
-        Ok(outcome) => launch_result(issue, outcome),
+        Ok(outcome) => launch_result(key, issue, outcome),
         Err(e) => ActionResult {
             message: format!("Failed to launch: {e}"),
             message_kind: MessageKind::Error,
-            launched_issue_id: Some(issue.id),
+            launch: Some(LaunchReport::failed(key)),
             ..Default::default()
         },
     }
 }
 
-fn launch_result(issue: Issue, outcome: agent::LaunchOutcome) -> ActionResult {
+fn launch_result(key: LaunchKey, issue: Issue, outcome: agent::LaunchOutcome) -> ActionResult {
     let lost = outcome.replaced_lost_session;
     let (message, message_kind) = if lost {
         (
@@ -2910,18 +2952,20 @@ fn launch_result(issue: Issue, outcome: agent::LaunchOutcome) -> ActionResult {
     let forget_lost_session =
         (lost && outcome.agent_session_id.is_none()).then_some(issue.agent_kind);
     ActionResult {
-        launched_setup_ran: outcome.setup_ran,
         message,
         message_kind,
         popup_title,
-        forget_lost_session,
         session_to_open: Some(outcome.session_name),
-        launched_session: outcome.agent_session_id.map(|sid| LaunchedSession {
-            agent: issue.agent_kind,
-            kind: issue.kind,
-            session_id: sid,
+        launch: Some(LaunchReport {
+            key,
+            session: outcome.agent_session_id.map(|sid| LaunchedSession {
+                agent: issue.agent_kind,
+                kind: issue.kind,
+                session_id: sid,
+            }),
+            forget_lost_session,
+            setup_ran: outcome.setup_ran,
         }),
-        launched_issue_id: Some(issue.id),
         ..Default::default()
     }
 }
@@ -4016,7 +4060,7 @@ mod tests {
     }
 
     #[test]
-    fn start_session_on_agentic_returns_launch_without_popup() {
+    fn start_session_on_agentic_starts_a_launch_without_popup() {
         let mut app = test_app();
         app.project_mut().issues.push(crate::types::Issue {
             worktree: Some("main".to_string()),
@@ -4026,14 +4070,172 @@ mod tests {
         let ctx = app.action_context();
         let post = handle_action(&mut app, Action::StartSession, &ctx, &test_channels());
 
+        assert!(matches!(post, PostAction::None));
         assert!(matches!(
-            post,
-            PostAction::Launch {
+            app.launches.get(&launch_key(&app, "bork-1")),
+            Some(Launch::Running {
                 open_popup: false,
                 ..
-            }
+            })
         ));
-        assert_eq!(app.busy_count, 1);
+        assert!(app.is_busy_visible());
+    }
+
+    fn launch_key(app: &App, issue_id: &str) -> LaunchKey {
+        LaunchKey::new(&app.focused_project, issue_id)
+    }
+
+    fn begin_open_launch(app: &mut App, issue_id: &str) -> LaunchKey {
+        let key = launch_key(app, issue_id);
+        assert!(app.begin_launch(key.clone(), "Title".to_string(), true));
+        key
+    }
+
+    fn launch_report(key: &LaunchKey, session_id: &str) -> LaunchReport {
+        LaunchReport {
+            key: key.clone(),
+            session: Some(LaunchedSession {
+                agent: AgentKind::OpenCode,
+                kind: IssueKind::Agentic,
+                session_id: session_id.to_string(),
+            }),
+            forget_lost_session: None,
+            setup_ran: true,
+        }
+    }
+
+    #[test]
+    fn finished_launch_records_the_session_and_shows_it() {
+        let mut app = test_app();
+        app.project_mut()
+            .issues
+            .push(test_issue("bork-1", Column::Todo));
+        let key = begin_open_launch(&mut app, "bork-1");
+
+        let shown = finish_launch(&mut app, launch_report(&key, "ses_new"), true);
+
+        assert_eq!(shown.as_deref(), Some("Title"));
+        let issue = &app.project().issues[0];
+        assert_eq!(issue.current_session_id(), Some("ses_new"));
+        assert!(issue.setup_ran);
+        assert_eq!(issue.column, Column::InProgress);
+        assert!(app.project().state_dirty);
+        assert!(app.launches.is_empty());
+    }
+
+    #[test]
+    fn failed_launch_ends_without_moving_or_showing_the_issue() {
+        let mut app = test_app();
+        app.project_mut()
+            .issues
+            .push(test_issue("bork-1", Column::Todo));
+        let key = begin_open_launch(&mut app, "bork-1");
+
+        let shown = finish_launch(&mut app, LaunchReport::failed(key), false);
+
+        assert_eq!(shown, None);
+        assert_eq!(app.project().issues[0].column, Column::Todo);
+        assert!(app.launches.is_empty());
+    }
+
+    #[test]
+    fn launch_killed_midway_discards_its_result() {
+        let mut app = test_app();
+        app.project_mut()
+            .issues
+            .push(test_issue("bork-1", Column::Todo));
+        let key = begin_open_launch(&mut app, "bork-1");
+        let project_id = app.focused_project.clone();
+        app.invalidate_launch(&project_id, "bork-1");
+
+        let shown = finish_launch(&mut app, launch_report(&key, "ses_dead"), true);
+
+        assert_eq!(shown, None);
+        let issue = &app.project().issues[0];
+        assert_eq!(issue.current_session_id(), None);
+        assert!(!issue.setup_ran);
+        assert_eq!(issue.column, Column::Todo);
+        assert!(app.launches.is_empty());
+    }
+
+    #[test]
+    fn killing_an_idle_issue_does_not_poison_its_next_launch() {
+        let mut app = test_app();
+        app.project_mut()
+            .issues
+            .push(test_issue("bork-1", Column::Todo));
+        let project_id = app.focused_project.clone();
+        app.invalidate_launch(&project_id, "bork-1");
+        let key = begin_open_launch(&mut app, "bork-1");
+
+        finish_launch(&mut app, launch_report(&key, "ses_new"), true);
+
+        assert_eq!(
+            app.project().issues[0].current_session_id(),
+            Some("ses_new")
+        );
+    }
+
+    #[test]
+    fn an_issue_launches_once_at_a_time() {
+        let mut app = test_app();
+        let key = begin_open_launch(&mut app, "bork-1");
+
+        assert!(!app.begin_launch(key.clone(), "Again".to_string(), false));
+
+        app.finish_launch(&key);
+        assert!(app.begin_launch(key, "Again".to_string(), false));
+    }
+
+    #[test]
+    fn launches_of_the_same_issue_id_in_two_projects_stay_apart() {
+        let mut app = test_app();
+        app.project_mut()
+            .issues
+            .push(test_issue("bork-1", Column::Todo));
+        // A second checkout of the same project: same name, same issue ids.
+        app.add_background_project(
+            AppConfig {
+                project_root: std::path::PathBuf::from("/tmp/test-bork-copy"),
+                ..test_config()
+            },
+            crate::config::AppState {
+                issues: vec![test_issue("bork-1", Column::Todo)],
+                ..Default::default()
+            },
+        );
+        let other_id = app.projects[1].id();
+        let other_key = LaunchKey::new(&other_id, "bork-1");
+
+        begin_open_launch(&mut app, "bork-1");
+        assert!(app.begin_launch(other_key.clone(), "Other".to_string(), false));
+        finish_launch(&mut app, launch_report(&other_key, "ses_other"), true);
+
+        assert_eq!(app.projects[0].issues[0].current_session_id(), None);
+        assert_eq!(
+            app.projects[1].issues[0].current_session_id(),
+            Some("ses_other")
+        );
+        assert!(app.is_launching(&app.focused_project, "bork-1"));
+        assert!(!app.is_launching(&other_id, "bork-1"));
+    }
+
+    #[test]
+    fn spinner_shows_while_a_launch_is_running() {
+        let mut app = test_app();
+        assert!(!app.is_busy_visible());
+
+        let key = begin_open_launch(&mut app, "bork-1");
+        assert!(app.is_busy_visible());
+
+        app.busy_visible_since =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        assert!(!app.tick_busy_visibility());
+        assert!(app.is_busy_visible());
+
+        app.finish_launch(&key);
+        assert!(app.tick_busy_visibility());
+        assert!(!app.is_busy_visible());
     }
 
     #[test]
@@ -4539,7 +4741,7 @@ mod tests {
     fn forgetting_live_session_waits_for_in_flight_launch() {
         let mut app = test_app();
         app.project_mut().issues.push(issue_with_two_sessions());
-        app.launches_in_flight.insert("bork-1".to_string());
+        begin_open_launch(&mut app, "bork-1");
         let ctx = open_dialog_on_agent_field(&mut app);
 
         handle_action(&mut app, Action::DialogBackspace, &ctx, &test_channels());
@@ -4553,7 +4755,7 @@ mod tests {
     fn forgetting_agent_without_session_saves_during_launch() {
         let mut app = test_app();
         app.project_mut().issues.push(issue_with_two_sessions());
-        app.launches_in_flight.insert("bork-1".to_string());
+        begin_open_launch(&mut app, "bork-1");
         let ctx = open_dialog_on_agent_field(&mut app);
 
         focus_agent(&mut app, AgentKind::Pi);
@@ -4565,19 +4767,21 @@ mod tests {
         assert_eq!(app.project().issues[0].sessions.len(), 2);
     }
 
-    fn launch_outcome(agent_session_id: Option<&str>, lost: bool) -> agent::LaunchOutcome {
-        agent::LaunchOutcome {
+    fn launch_result_for(agent_session_id: Option<&str>, lost: bool) -> ActionResult {
+        let issue = test_issue("bork-1", Column::InProgress);
+        let key = LaunchKey::new(&test_config().project_root, "bork-1");
+        let outcome = agent::LaunchOutcome {
             session_name: "bork-bork-1".to_string(),
             agent_session_id: agent_session_id.map(str::to_string),
             setup_ran: false,
             replaced_lost_session: lost,
-        }
+        };
+        launch_result(key, issue, outcome)
     }
 
     #[test]
     fn launch_result_reports_replaced_lost_session() {
-        let issue = test_issue("bork-1", Column::InProgress);
-        let result = launch_result(issue, launch_outcome(Some("new-id"), true));
+        let result = launch_result_for(Some("new-id"), true);
 
         assert_eq!(result.message_kind, MessageKind::Warning);
         assert!(result.message.contains("was gone"));
@@ -4585,26 +4789,25 @@ mod tests {
             .popup_title
             .as_deref()
             .is_some_and(|title| title.contains("previous one was gone")));
-        assert_eq!(result.forget_lost_session, None);
-        assert_eq!(result.launched_session.unwrap().session_id, "new-id");
+        let report = result.launch.unwrap();
+        assert_eq!(report.forget_lost_session, None);
+        assert_eq!(report.session.unwrap().session_id, "new-id");
     }
 
     #[test]
     fn launch_result_forgets_lost_session_without_new_id() {
-        let issue = test_issue("bork-1", Column::InProgress);
-        let result = launch_result(issue, launch_outcome(None, true));
+        let report = launch_result_for(None, true).launch.unwrap();
 
-        assert_eq!(result.forget_lost_session, Some(AgentKind::OpenCode));
+        assert_eq!(report.forget_lost_session, Some(AgentKind::OpenCode));
     }
 
     #[test]
     fn launch_result_normal_launch_is_quiet() {
-        let issue = test_issue("bork-1", Column::InProgress);
-        let result = launch_result(issue, launch_outcome(Some("id"), false));
+        let result = launch_result_for(Some("id"), false);
 
         assert_eq!(result.message_kind, MessageKind::Info);
         assert_eq!(result.popup_title, None);
-        assert_eq!(result.forget_lost_session, None);
+        assert_eq!(result.launch.unwrap().forget_lost_session, None);
     }
 
     #[test]
@@ -6771,7 +6974,7 @@ mod tests {
             app.project_mut().issues.push(cloud_issue("bork-1", None));
             let post = act(&mut app, action);
             assert!(matches!(post, PostAction::None));
-            assert!(app.launches_in_flight.is_empty());
+            assert!(app.launches.is_empty());
             assert!(app.dialog.is_none());
             let (msg, kind) = app.message.as_ref().unwrap();
             assert_eq!(msg, "cloud agent is still being created");
@@ -6797,7 +7000,7 @@ mod tests {
         app.project_mut().marked_issues.insert("bork-1".to_string());
         let post = act(&mut app, Action::StartSession);
         assert!(matches!(post, PostAction::None));
-        assert!(app.launches_in_flight.is_empty());
+        assert!(app.launches.is_empty());
         let (msg, _) = app.message.as_ref().unwrap();
         assert_eq!(msg, "No marked issues could be started");
     }

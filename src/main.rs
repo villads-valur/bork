@@ -2488,11 +2488,8 @@ struct DrainOutcome {
     /// Status message produced by `sync_prs_as_issues`, surfaced by the caller
     /// (the helper owns only the `Project`, not the `App`).
     message: Option<String>,
-    /// Error messages for Done-TTL sessions that hit the kill-attempt cap.
-    give_up_messages: Vec<String>,
-    /// Issue ids whose in-flight launch must be invalidated (their session was
-    /// auto-killed mid-detection). The caller owns the `App` launch state.
-    invalidate_issue_ids: Vec<String>,
+    /// Applied by the caller, which owns the `App` launch state and busy count.
+    cleanup: app::SessionCleanupPlan,
 }
 
 /// Drains the per-project agent-status, git, and PR worker channels for one
@@ -2505,7 +2502,6 @@ struct DrainOutcome {
 fn drain_project_workers(
     project: &mut app::Project,
     workers: &ProjectWorkers,
-    action_tx: &mpsc::Sender<ActionResult>,
     now: u64,
     picker: bool,
     protected_imports: &HashSet<String>,
@@ -2529,19 +2525,6 @@ fn drain_project_workers(
     // capped in ephemeral LiveState so an undying session can't retry forever.
     let cleanup = project.drive_session_cleanup(now);
     needs_redraw |= cleanup.needs_redraw;
-    let project_root = project.config.project_root.clone();
-    for session_name in cleanup.kill_sessions {
-        let tx = action_tx.clone();
-        let root = project_root.clone();
-        thread::spawn(move || {
-            let _ = tx.send(handler::terminate_to_result(
-                &root,
-                &session_name,
-                format!("Auto-killed session '{}' (done TTL)", session_name),
-                format!("Session '{}' was already stopped", session_name),
-            ));
-        });
-    }
 
     // --- Agent status ---
     while let Ok(statuses) = workers.session_rx.try_recv() {
@@ -2657,20 +2640,41 @@ fn drain_project_workers(
     DrainOutcome {
         needs_redraw,
         message,
-        give_up_messages: cleanup.give_up_messages,
-        invalidate_issue_ids: cleanup.invalidate_issue_ids,
+        cleanup,
     }
 }
 
-/// Apply a `DrainOutcome` to the `App`: invalidate any auto-killed in-flight
-/// launches and surface messages. Returns whether the UI needs a redraw. Kept
-/// at the App level because the drain helper owns only a single `Project`.
-fn apply_drain_outcome(app: &mut app::App, outcome: DrainOutcome) -> bool {
-    for issue_id in &outcome.invalidate_issue_ids {
-        app.invalidate_inflight_launch(issue_id);
+/// Returns whether the UI needs a redraw.
+fn apply_drain_outcome(
+    app: &mut app::App,
+    project_id: &ProjectId,
+    outcome: DrainOutcome,
+    action_tx: &mpsc::Sender<ActionResult>,
+) -> bool {
+    let cleanup = outcome.cleanup;
+    for issue_id in &cleanup.invalidate_issue_ids {
+        app.invalidate_launch(project_id, issue_id);
+    }
+    for session_name in cleanup.kill_sessions {
+        let Some(project) = app.find_project(project_id) else {
+            break;
+        };
+        let root = project.config.project_root.clone();
+        // Its result ends one busy action like any other, so it has to
+        // start one.
+        app.begin_busy();
+        let tx = action_tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(handler::terminate_to_result(
+                &root,
+                &session_name,
+                format!("Auto-killed session '{}' (done TTL)", session_name),
+                format!("Session '{}' was already stopped", session_name),
+            ));
+        });
     }
     // A give-up error takes precedence over the routine sync message.
-    if let Some(err) = outcome.give_up_messages.into_iter().next() {
+    if let Some(err) = cleanup.give_up_messages.into_iter().next() {
         app.set_error(err);
     } else if let Some(msg) = outcome.message {
         app.set_message(msg);
@@ -2726,7 +2730,7 @@ fn finish_backup_before_quit(terminal: &mut Terminal<CrosstermBackend<io::Stdout
     wait_for_backup_before_quit(|| {
         if !shown {
             shown = true;
-            app.busy_count += 1;
+            app.begin_busy();
             app.set_message(backup::schedule::FINISHING_BACKUP);
         }
         app.spinner_tick = app.spinner_tick.wrapping_add(1);
@@ -3015,9 +3019,6 @@ fn run_tui() -> anyhow::Result<()> {
     let mut last_update_cache_mtime = update::cache_mtime_secs();
 
     let mut pending_popup_session: Option<(String, String)> = None;
-    // Launches in flight, keyed by issue ID so concurrent launches can't get
-    // their results crossed: (project_id, popup_title, open_popup).
-    let mut pending_popup_for_launch: HashMap<String, (ProjectId, String, bool)> = HashMap::new();
     let mut needs_redraw = true;
     // Last Linear failure surfaced. The poll runs every 45 seconds, so a key
     // that stays wrong would otherwise re-raise the same warning forever.
@@ -3113,17 +3114,6 @@ fn run_tui() -> anyhow::Result<()> {
                                 )
                                 .err();
                             }
-                            PostAction::Launch {
-                                launches,
-                                open_popup,
-                            } => {
-                                for (issue_id, popup_title) in launches {
-                                    pending_popup_for_launch.insert(
-                                        issue_id,
-                                        (app.active_project_id(), popup_title, open_popup),
-                                    );
-                                }
-                            }
                             PostAction::OpenEditor { initial_content } => {
                                 match open_external_editor(
                                     &mut terminal,
@@ -3217,7 +3207,10 @@ fn run_tui() -> anyhow::Result<()> {
         while let Ok(result) = action_rx.try_recv() {
             needs_redraw = true;
             action_results_arrived = true;
-            app.busy_count = app.busy_count.saturating_sub(1);
+            // A launch keeps the spinner up through `app.launches` instead.
+            if result.launch.is_none() {
+                app.end_busy();
+            }
 
             if let Some((project_id, statuses)) = result.prune_statuses {
                 let dialog = app.prune_dialog.as_mut();
@@ -3245,62 +3238,13 @@ fn run_tui() -> anyhow::Result<()> {
             }
             handler::queue_force_archive(&mut app, result.force_archive_offers);
 
-            if let Some(launch_id) = result.launched_issue_id {
-                // A kill during the detection window (x kill, done-TTL)
-                // invalidated whatever this launch produced: the setup may
-                // have been interrupted and any detected id belongs to a
-                // dead pane.
-                let invalidated = app.launches_invalidated.remove(&launch_id);
-                for project in &mut app.projects {
-                    let Some(issue) = project.issues.iter_mut().find(|i| i.id == launch_id) else {
-                        continue;
-                    };
-                    let mut dirty = false;
-                    // setup_ran is recorded independently of session
-                    // detection: the setup script ran even when the id was
-                    // never captured, and it must not run a second time.
-                    if result.launched_setup_ran && !invalidated && !issue.setup_ran {
-                        issue.setup_ran = true;
-                        dirty = true;
-                    }
-                    if let Some(launched) = result.launched_session.filter(|_| !invalidated) {
-                        if issue.accepts_launch_result(launched.kind, launched.agent) {
-                            issue.sessions.insert(launched.agent, launched.session_id);
-                            dirty = true;
-                        }
-                    }
-                    if let Some(agent) = result.forget_lost_session.filter(|_| !invalidated) {
-                        if issue.agent_kind == agent {
-                            issue.forget_session(agent);
-                            dirty = true;
-                        }
-                    }
-                    if dirty {
-                        project.mark_dirty();
-                    }
-                    break;
-                }
-                app.launches_in_flight.remove(&launch_id);
-                let pending = pending_popup_for_launch.remove(&launch_id);
-                // Only act on a successful launch; failures already surfaced
-                // their error message above.
-                if let Some(session_name) = result.session_to_open {
-                    if let Some((proj_id, popup_title, open_popup)) = pending {
-                        if let Some(project) = app.find_project_mut(&proj_id) {
-                            if let Some(issue) =
-                                project.issues.iter_mut().find(|i| i.id == launch_id)
-                            {
-                                if issue.column == types::Column::Todo {
-                                    issue.column = types::Column::InProgress;
-                                    project.mark_dirty();
-                                }
-                            }
-                        }
-                        if open_popup {
-                            let popup_title = result.popup_title.unwrap_or(popup_title);
-                            pending_popup_session = Some((session_name, popup_title));
-                        }
-                    }
+            if let Some(report) = result.launch {
+                // A failed launch already showed its error above.
+                let started = result.session_to_open.is_some();
+                let shown_title = handler::finish_launch(&mut app, report, started);
+                if let (Some(session_name), Some(title)) = (result.session_to_open, shown_title) {
+                    let popup_title = result.popup_title.unwrap_or(title);
+                    pending_popup_session = Some((session_name, popup_title));
                 }
             } else if let Some(session_name) = result.session_to_open {
                 if let Some(popup_title) = result.popup_title {
@@ -3435,7 +3379,13 @@ fn run_tui() -> anyhow::Result<()> {
             && app.picker_tab == app::ImportSource::GitHub)
             .then(|| app.active_project_id());
         let picker = picker_project.as_ref() == Some(&app.focused_project);
-        let mut protected_imports = app.launches_in_flight.clone();
+        // Issue ids, not launch keys: the same set serves every project's
+        // drain, and protecting a namesake in another project is harmless.
+        let mut protected_imports: HashSet<String> = app
+            .launches
+            .keys()
+            .map(|key| key.issue_id.clone())
+            .collect();
         if let Some(id) = app
             .dialog
             .as_ref()
@@ -3445,16 +3395,10 @@ fn run_tui() -> anyhow::Result<()> {
         }
         let query = app.search_query.clone();
         let outcome = app.project_mut().keep_selection(&query, |project| {
-            drain_project_workers(
-                project,
-                &workers,
-                &action_tx,
-                now,
-                picker,
-                &protected_imports,
-            )
+            drain_project_workers(project, &workers, now, picker, &protected_imports)
         });
-        needs_redraw |= apply_drain_outcome(&mut app, outcome);
+        let focused = app.focused_project.clone();
+        needs_redraw |= apply_drain_outcome(&mut app, &focused, outcome, &action_tx);
 
         // --- Update check (periodic worker results) ---
         // The `bork update --check` cache-mtime poll lives in the 2s state
@@ -3581,13 +3525,12 @@ fn run_tui() -> anyhow::Result<()> {
                 drain_project_workers(
                     project,
                     sw,
-                    &action_tx,
                     now,
                     picker_project.as_ref() == Some(proj_id),
                     &protected_imports,
                 )
             });
-            needs_redraw |= apply_drain_outcome(&mut app, outcome);
+            needs_redraw |= apply_drain_outcome(&mut app, proj_id, outcome, &action_tx);
         }
 
         // Rebuild shared port sessions, but only when session data actually
@@ -4096,6 +4039,27 @@ mod tests {
             HashMap::from([("bork-1-clone".to_string(), "bork-1/clone".to_string())])
         );
         assert!(project.live.pr_poll_done);
+    }
+
+    #[test]
+    fn done_ttl_kill_is_a_busy_action_until_its_result_arrives() {
+        let mut app = App::new(test_support::test_config(), config::AppState::default());
+        let project_id = app.focused_project.clone();
+        let (action_tx, action_rx) = mpsc::channel();
+        let outcome = DrainOutcome {
+            needs_redraw: false,
+            message: None,
+            cleanup: app::SessionCleanupPlan {
+                kill_sessions: vec!["bork-bork-1".to_string()],
+                ..Default::default()
+            },
+        };
+
+        apply_drain_outcome(&mut app, &project_id, outcome, &action_tx);
+
+        assert_eq!(app.busy_count, 1);
+        let result = action_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(result.launch.is_none());
     }
 
     #[test]

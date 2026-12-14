@@ -34,6 +34,35 @@ use crate::worktree::ForceRequired;
 
 pub type ProjectId = PathBuf;
 
+/// Names one session launch. Issue ids are only unique within a project.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LaunchKey {
+    pub project_id: ProjectId,
+    pub issue_id: String,
+}
+
+impl LaunchKey {
+    pub fn new(project_id: &ProjectId, issue_id: &str) -> Self {
+        LaunchKey {
+            project_id: project_id.clone(),
+            issue_id: issue_id.to_string(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Launch {
+    Running {
+        popup_title: String,
+        /// Show the session once it's up (Open, not Start).
+        open_popup: bool,
+    },
+    /// The session was killed while launching (kill, delete, archive, done
+    /// TTL). The result is discarded when it lands: the setup may have been
+    /// cut short and a detected session id belongs to a dead pane.
+    Invalidated,
+}
+
 pub(crate) use crate::clock::unix_now;
 
 /// Order-independent fingerprint of a collection: hash each item on its own and
@@ -2368,13 +2397,9 @@ pub struct App {
     /// quick actions don't blink in and out.
     pub busy_visible_since: Option<Instant>,
     pub spinner_tick: usize,
-    /// Issue IDs with a session launch currently in flight. Guards against
-    /// double-launch races from repeated keypresses.
-    pub launches_in_flight: HashSet<String>,
-    /// Issue IDs whose in-flight launch was invalidated (session killed
-    /// mid-detection). The landing result's session id and setup flag are
-    /// discarded — the pane the detectors were watching is gone.
-    pub launches_invalidated: HashSet<String>,
+    /// Change it through `begin_launch`, `invalidate_launch` and
+    /// `finish_launch`.
+    pub launches: HashMap<LaunchKey, Launch>,
     pub linear_picker: Option<LinearPickerState>,
     pub stack_details: Option<StackDetailsState>,
     pub linear_picker_context: LinearPickerContext,
@@ -2425,8 +2450,7 @@ impl App {
             busy_count: 0,
             busy_visible_since: None,
             spinner_tick: 0,
-            launches_in_flight: HashSet::new(),
-            launches_invalidated: HashSet::new(),
+            launches: HashMap::new(),
             linear_picker: None,
             stack_details: None,
             linear_picker_context: LinearPickerContext::Import,
@@ -2782,7 +2806,7 @@ impl App {
     fn finish_manual_backup(&mut self) {
         if self.backup_manual_pending {
             self.backup_manual_pending = false;
-            self.busy_count = self.busy_count.saturating_sub(1);
+            self.end_busy();
         }
     }
 
@@ -2821,21 +2845,54 @@ impl App {
     /// directly so quick actions still show the spinner long enough to
     /// register visually.
     pub fn begin_busy(&mut self) {
-        if self.busy_count == 0 && self.busy_visible_since.is_none() {
-            self.busy_visible_since = Some(Instant::now());
-        }
+        self.show_spinner();
         self.busy_count += 1;
     }
 
-    /// Mark an issue's in-flight launch as invalidated (its session was
-    /// killed mid-detection), so the landing handler drops the result's
-    /// session id and setup flag. Guarded on the launch actually being in
-    /// flight — an unconditional insert would leave a stale entry that
-    /// poisons the issue's next launch.
-    pub fn invalidate_inflight_launch(&mut self, issue_id: &str) {
-        if self.launches_in_flight.contains(issue_id) {
-            self.launches_invalidated.insert(issue_id.to_string());
+    pub fn end_busy(&mut self) {
+        self.busy_count = self.busy_count.saturating_sub(1);
+    }
+
+    fn show_spinner(&mut self) {
+        if !self.is_busy() && self.busy_visible_since.is_none() {
+            self.busy_visible_since = Some(Instant::now());
         }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.busy_count > 0 || !self.launches.is_empty()
+    }
+
+    /// Record a launch about to start. False when the issue is already
+    /// launching, and the caller must not start a second one.
+    pub fn begin_launch(&mut self, key: LaunchKey, popup_title: String, open_popup: bool) -> bool {
+        if self.launches.contains_key(&key) {
+            return false;
+        }
+        self.show_spinner();
+        self.launches.insert(
+            key,
+            Launch::Running {
+                popup_title,
+                open_popup,
+            },
+        );
+        true
+    }
+
+    pub fn invalidate_launch(&mut self, project_id: &ProjectId, issue_id: &str) {
+        if let Some(launch) = self.launches.get_mut(&LaunchKey::new(project_id, issue_id)) {
+            *launch = Launch::Invalidated;
+        }
+    }
+
+    pub fn finish_launch(&mut self, key: &LaunchKey) -> Option<Launch> {
+        self.launches.remove(key)
+    }
+
+    pub fn is_launching(&self, project_id: &ProjectId, issue_id: &str) -> bool {
+        self.launches
+            .contains_key(&LaunchKey::new(project_id, issue_id))
     }
 
     pub fn github_loading_visible(&self) -> bool {
@@ -2849,7 +2906,7 @@ impl App {
     /// background action is in flight, and for at least `BUSY_MIN_VISIBLE`
     /// after the last one finishes.
     pub fn is_busy_visible(&self) -> bool {
-        if self.busy_count > 0 {
+        if self.is_busy() {
             return true;
         }
         match self.busy_visible_since {
@@ -2862,7 +2919,7 @@ impl App {
     /// new work is in flight. Returns `true` if state changed (and the UI
     /// should redraw to hide the spinner).
     pub fn tick_busy_visibility(&mut self) -> bool {
-        if self.busy_count == 0 {
+        if !self.is_busy() {
             if let Some(started) = self.busy_visible_since {
                 if started.elapsed() >= BUSY_MIN_VISIBLE {
                     self.busy_visible_since = None;
