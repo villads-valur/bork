@@ -3073,12 +3073,7 @@ fn run_tui() -> anyhow::Result<()> {
                     if key.kind == KeyEventKind::Press {
                         needs_redraw = true;
                         let dialog_field = app.dialog.as_ref().map(|d| d.current_field());
-                        let action = map_key_to_action(
-                            key,
-                            app.input_mode,
-                            dialog_field,
-                            app.visible_swimlane_count(),
-                        );
+                        let action = map_key_to_action(key, app.input_mode, dialog_field);
                         let ctx = app.action_context();
                         // Route wakes to the active swimlane's workers, not the
                         // focused project's: refresh actions in a swimlane must

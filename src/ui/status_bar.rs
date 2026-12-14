@@ -286,7 +286,7 @@ fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
         bindings.insert(0, ("s", "view stack"));
     }
     if swimlane_count > 1 {
-        bindings.insert(0, ("Tab", "lane"));
+        bindings.insert(0, ("Ctrl+j/k", "lane"));
     }
 
     let mut spans = vec![Span::raw(" ")];
