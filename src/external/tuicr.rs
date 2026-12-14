@@ -55,9 +55,16 @@ fn resume_tuicr(target: &str, cwd: &Path, pr: Option<u32>) -> Result<(), AppErro
 /// command, a profile helper), so another program only counts as one when it
 /// is still there after `PANE_SETTLE`.
 fn settled_pane_command(target: &str) -> Option<String> {
-    let deadline = Instant::now() + PANE_SETTLE;
+    settled_command(PANE_SETTLE, || mux::pane_current_command(target))
+}
+
+fn settled_command(
+    settle: Duration,
+    mut current_command: impl FnMut() -> Option<String>,
+) -> Option<String> {
+    let deadline = Instant::now() + settle;
     loop {
-        let command = mux::pane_current_command(target)?;
+        let command = current_command()?;
         let settled = command == "tuicr" || process::is_shell(&command);
         if settled || Instant::now() >= deadline {
             return Some(command);
@@ -320,6 +327,63 @@ mod tests {
     fn stack_review_can_stop_and_does_not_skip_failed_reviews() {
         assert_eq!(run_stack("q\n", false), "pr 18\n");
         assert_eq!(run_stack("\n\n", true), "pr 18\n");
+    }
+
+    /// A pane that reports `commands` one probe at a time, then keeps
+    /// reporting the last one.
+    fn pane_reporting(commands: &[&str]) -> impl FnMut() -> Option<String> {
+        let mut commands: Vec<String> = commands.iter().rev().map(|c| c.to_string()).collect();
+        move || {
+            if commands.len() > 1 {
+                commands.pop()
+            } else {
+                commands.last().cloned()
+            }
+        }
+    }
+
+    #[test]
+    fn a_pane_whose_shell_is_still_starting_settles_on_the_shell() {
+        let pane = pane_reporting(&["tmux", "PATH='/tmp/bin:/usr/bin'", "zsh"]);
+
+        assert_eq!(
+            settled_command(Duration::from_secs(60), pane).as_deref(),
+            Some("zsh")
+        );
+    }
+
+    #[test]
+    fn a_pane_running_tuicr_or_a_shell_settles_at_once() {
+        let mut probes = 0;
+        let command = settled_command(Duration::from_secs(60), || {
+            probes += 1;
+            Some("tuicr".to_string())
+        });
+
+        assert_eq!(command.as_deref(), Some("tuicr"));
+        assert_eq!(probes, 1);
+    }
+
+    #[test]
+    fn another_program_is_reported_once_the_settle_time_is_up() {
+        let pane = pane_reporting(&["cat"]);
+
+        assert_eq!(
+            settled_command(Duration::from_millis(150), pane).as_deref(),
+            Some("cat")
+        );
+    }
+
+    #[test]
+    fn a_pane_that_is_gone_is_not_waited_for() {
+        let mut probes = 0;
+        let command = settled_command(Duration::from_secs(60), || {
+            probes += 1;
+            None
+        });
+
+        assert_eq!(command, None);
+        assert_eq!(probes, 1);
     }
 
     fn tuicr_windows(session: &str) -> usize {
