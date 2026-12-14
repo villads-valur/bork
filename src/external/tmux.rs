@@ -474,10 +474,10 @@ fn tmux() -> Command {
 // developer's real sessions. An explicit -S also overrides $TMUX.
 #[cfg(test)]
 fn tmux() -> Command {
-    let server = test_server::get();
+    let dir = test_scratch_dir();
     let mut command = Command::new("tmux");
-    command.arg("-S").arg(&server.socket);
-    command.arg("-f").arg(&server.config);
+    command.arg("-S").arg(dir.join(test_server::SOCKET));
+    command.arg("-f").arg(dir.join(test_server::CONFIG_FILE));
     command
 }
 
@@ -487,46 +487,38 @@ pub(super) fn tmux_available() -> bool {
     *AVAILABLE.get_or_init(|| tmux_stdout(&["-V"]).is_ok())
 }
 
-/// A directory that is removed when the test process ends, for files a
-/// tmux-backed test wants to build once and share.
+/// Removed when the test process ends.
 #[cfg(test)]
 pub(super) fn test_scratch_dir() -> &'static Path {
     &test_server::get().dir
 }
 
-/// The tmux server of one test process.
-///
-/// A fixed server shared by every run was never cleaned up: a session a test
-/// left behind kept its shell, and whatever ran in it, alive for days. Each
-/// test process now has its own socket, and a watchdog kills that server when
-/// the process ends, however it ends.
+/// One tmux server per test process. A watchdog kills it when the process
+/// ends, a failed or killed run included.
 #[cfg(test)]
 mod test_server {
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
     use std::sync::OnceLock;
 
+    pub(super) const SOCKET: &str = "socket";
+    pub(super) const CONFIG_FILE: &str = "tmux.conf";
+
     pub(super) struct TestServer {
         pub dir: PathBuf,
-        pub socket: PathBuf,
-        pub config: PathBuf,
-        // Holds the write end of the watchdog's stdin for the life of the
-        // process. Statics are never dropped, so it closes only at exit.
+        // Keeps the watchdog's stdin open until the process exits.
         _watchdog: Child,
     }
 
-    // Panes run a plain `/bin/sh` rather than the developer's login shell,
-    // whose startup files (prompt theme, plugins, version managers) cost far
-    // more than the test. The short PATH keeps real tools such as an
-    // installed `tuicr` from starting when a test types their name.
+    // The developer's login shell is slow to start, and their PATH has real
+    // tools (an installed `tuicr`) that a test typing the name would start.
     const CONFIG: &str = "set -g default-shell /bin/sh\n\
         set -g default-command 'PATH=/usr/bin:/bin exec /bin/sh'\n";
 
-    // `read` returns once every write end of stdin is closed, which the
-    // kernel does when the test process dies, a SIGKILL included.
+    // `read` returns when the test process dies and its end of stdin closes.
     const WATCHDOG: &str = "trap '' INT TERM HUP\n\
         read -r _\n\
-        tmux -S \"$1/socket\" kill-server 2>/dev/null\n\
+        tmux -S \"$1/$2\" kill-server 2>/dev/null\n\
         rm -rf -- \"$1\"\n";
 
     pub(super) fn get() -> &'static TestServer {
@@ -539,24 +531,21 @@ mod test_server {
 
         let dir = std::env::temp_dir().join(format!("bork-test-tmux-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let config = dir.join("tmux.conf");
-        std::fs::write(&config, CONFIG).unwrap();
+        std::fs::write(dir.join(CONFIG_FILE), CONFIG).unwrap();
 
-        // Its own process group, so a Ctrl+C that ends the test run doesn't
-        // end the watchdog before it has cleaned up.
         let watchdog = Command::new("/bin/sh")
             .args(["-c", WATCHDOG, "sh"])
             .arg(&dir)
+            .arg(SOCKET)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
+            // Out of reach of a Ctrl+C on the test run.
             .process_group(0)
             .spawn()
             .unwrap();
 
         TestServer {
-            socket: dir.join("socket"),
-            config,
             dir,
             _watchdog: watchdog,
         }

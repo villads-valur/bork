@@ -465,13 +465,13 @@ fn main() {
             std::fs::create_dir_all(&bin).unwrap();
             let source = bin.join("fake_tuicr.rs");
             std::fs::write(&source, FAKE_TUICR).unwrap();
-            let compiled = Command::new("rustc")
-                .arg("-o")
-                .arg(bin.join("tuicr"))
-                .arg(&source)
-                .status()
-                .unwrap();
-            assert!(compiled.success());
+            run::status(
+                Command::new("rustc")
+                    .arg("-o")
+                    .arg(bin.join("tuicr"))
+                    .arg(&source),
+            )
+            .unwrap();
             std::fs::copy(bin.join("tuicr"), bin.join("slow-shell")).unwrap();
             bin
         })
