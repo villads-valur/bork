@@ -2647,11 +2647,24 @@ fn spawn_activity_poller(
 /// would outlive bork and leave both behind (the backup folder is often a
 /// synced one, like iCloud Drive).
 fn finish_backup_before_quit(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) {
-    use backup::schedule::{quit_step, QuitStep, FINISHING_BACKUP};
+    let mut shown = false;
+    wait_for_backup_before_quit(|| {
+        if !shown {
+            shown = true;
+            app.busy_count += 1;
+            app.set_message(backup::schedule::FINISHING_BACKUP);
+        }
+        app.spinner_tick = app.spinner_tick.wrapping_add(1);
+        // The terminal may already be gone (SIGHUP); keep waiting anyway.
+        let _ = terminal.draw(|frame| ui::render(frame, app));
+    });
+}
+
+fn wait_for_backup_before_quit(mut on_wait: impl FnMut()) {
+    use backup::schedule::{quit_step, QuitStep};
 
     backup::stop_new_runs();
     let started = std::time::Instant::now();
-    let mut shown = false;
     loop {
         match quit_step(backup::in_flight(), started.elapsed()) {
             QuitStep::Exit => return,
@@ -2661,19 +2674,20 @@ fn finish_backup_before_quit(terminal: &mut Terminal<CrosstermBackend<io::Stdout
             }
             QuitStep::Wait => {}
         }
-        if !shown {
-            shown = true;
-            app.busy_count += 1;
-            app.set_message(FINISHING_BACKUP);
-        }
-        app.spinner_tick = app.spinner_tick.wrapping_add(1);
-        // The terminal may already be gone (SIGHUP); keep waiting anyway.
-        let _ = terminal.draw(|frame| ui::render(frame, app));
+        on_wait();
         // A plain sleep, not `event::poll`: after a hangup (SIGHUP) crossterm
-        // can block in its tty read and never get back to the deadline.
+        // spins in its tty read and never gets back to the deadline.
         // Input is ignored while finishing anyway.
         thread::sleep(TICK_RATE);
     }
+}
+
+/// For `lock::spawn_signal_watchdog`. Skips the state flush: the event loop
+/// owns the app and already flushes every tick.
+fn exit_stuck_tui(lock_root: &Path) -> ! {
+    wait_for_backup_before_quit(|| {});
+    external::rex::forget_board_session(lock_root);
+    std::process::exit(1);
 }
 
 fn run_tui() -> anyhow::Result<()> {
@@ -2785,6 +2799,10 @@ fn run_tui() -> anyhow::Result<()> {
     let (action_tx, action_rx) = mpsc::channel::<ActionResult>();
     let (reload_tx, reload_rx) = mpsc::channel::<ReloadResult>();
     let mut shared = spawn_shared_workers();
+    let watchdog_lock_root = lock_root.clone();
+    lock::spawn_signal_watchdog(shared.shutdown.clone(), move || {
+        exit_stuck_tui(&watchdog_lock_root)
+    });
     // Global bound on concurrent `git status` subprocesses, shared across the
     // focused project and every swimlane worker.
     let git_pool = GitStatusPool::new(GIT_STATUS_CONCURRENCY);
