@@ -59,6 +59,7 @@ src/
 ├── app.rs            # App/Project/LiveState/SidebarState structs, navigation, worktree detection
 ├── agent_config.rs   # Agent preferences from layered config + PATH detection
 ├── toml_lite.rs      # Shared minimal TOML reader and writer (`upsert`, `quote`) for config files
+├── overlay.rs        # Overlay: what is open over the board (help, sidebar, prompt, dialog, pickers, search) and its data
 ├── handler.rs        # Action dispatch, state mutations, dialog submit/confirm
 ├── undo.rs           # Single-slot undo (UndoEntry + Change variants: column moves, deletes; 10s window)
 ├── rex_sync.rs       # Rex only: keeps the Rex sidebar, agent tab names and needs-you records in step with the board
@@ -141,9 +142,9 @@ App
 ├── focused_project: ProjectId      # Primary project (has main workers); a ProjectId is the canonical project root
 ├── focused_swimlane: usize         # Which swimlane receives keyboard input (index into the visible swimlanes)
 ├── sidebar: Option<SidebarState>   # None if single project
-│   ├── visible: bool                 # Open; opening it moves keyboard input to it
 │   └── swimlanes: Vec<ProjectId>     # Source of truth for visible swimlanes
-└── (global UI state: input_mode, dialog, picker, message, etc.)
+├── overlay: Overlay                # What is open over the board, and so where keys go (overlay.rs)
+└── (global UI state: search_query, message, etc.)
 
 Project
 ├── issues: Vec<Issue>              # Persistent (saved to state.json)
@@ -158,6 +159,8 @@ Project
 Key accessors:
 - `app.project()` → primary focused project (has workers)
 - `app.active_project()` → project in the focused swimlane (receives user actions)
+
+`App::overlay` is the only record of what is open: help, the sidebar, a y/n prompt, the issue dialog, a picker, search. Each `Overlay` variant owns the data that exists while it is open (the dialog's fields, a picker's selection and what it is for, the prompt's message and action), so don't add an `App` field for it. Read it through the accessors (`app.dialog()`, `app.import_picker()`, `app.confirm()`, `app.sidebar_open()`), and close with `app.close_overlay()`, which goes back to what was underneath (the dialog under an attach picker, the sidebar under a help or prompt opened from it). `app.close_overlays()` drops everything. `InputMode` is derived from the overlay (`app.input_mode()`) and only picks the key map.
 
 ## Project Layout
 

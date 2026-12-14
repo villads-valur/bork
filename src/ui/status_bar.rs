@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::app::{App, InputMode, MessageKind};
+use crate::app::{App, MessageKind, Overlay};
 use crate::ui::styles;
 
 /// Dot-matrix Pillar Sweep spinner. Filled dots use ACCENT, empty dots use DIM.
@@ -141,11 +141,10 @@ fn render_text_input(frame: &mut Frame, area: Rect, text: &str) {
 }
 
 fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
-    // Confirm mode
-    if app.input_mode == InputMode::Confirm {
-        if let Some(ref msg) = app.confirm_message {
+    match &app.overlay {
+        Overlay::Confirm(confirm) => {
             let line = Line::from(Span::styled(
-                format!(" {msg}"),
+                format!(" {}", confirm.message),
                 Style::default()
                     .fg(ratatui::style::Color::Yellow)
                     .add_modifier(Modifier::BOLD),
@@ -153,54 +152,39 @@ fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
             frame.render_widget(Paragraph::new(line), area);
             return;
         }
-    }
-
-    // Search mode: show /query with cursor
-    if app.input_mode == InputMode::Search {
-        render_text_input(frame, area, &format!(" /{}", app.search_query));
-        return;
-    }
-
-    if app.input_mode == InputMode::SidebarRename {
-        let buffer = app
-            .sidebar
-            .as_ref()
-            .and_then(|sidebar| sidebar.rename.as_ref())
-            .map_or("", |rename| rename.buffer.as_str());
-        render_text_input(frame, area, &format!(" Rename: {buffer}"));
-        return;
-    }
-
-    // Sidebar mode
-    if app.input_mode == InputMode::Sidebar {
-        render_hints(
-            frame,
-            area,
-            None,
-            &[
-                ("j/k", "nav"),
-                ("Enter", "switch"),
-                ("Space", "swimlane"),
-                ("Shift+J/K", "move"),
-                ("Shift+R", "rename"),
-                ("Shift+D", "remove"),
-                ("Esc", "close"),
-            ],
-        );
-        return;
-    }
-
-    // Overlay modes: footer is handled by the overlay itself
-    if matches!(
-        app.input_mode,
-        InputMode::Dialog
-            | InputMode::StackDetails
-            | InputMode::LinearPicker
-            | InputMode::LinkPicker
-            | InputMode::Help
-            | InputMode::DebugInspector
-    ) {
-        return;
+        Overlay::Search => {
+            render_text_input(frame, area, &format!(" /{}", app.search_query));
+            return;
+        }
+        Overlay::SidebarRename(rename) => {
+            render_text_input(frame, area, &format!(" Rename: {}", rename.buffer));
+            return;
+        }
+        Overlay::Sidebar => {
+            render_hints(
+                frame,
+                area,
+                None,
+                &[
+                    ("j/k", "nav"),
+                    ("Enter", "switch"),
+                    ("Space", "swimlane"),
+                    ("Shift+J/K", "move"),
+                    ("Shift+R", "rename"),
+                    ("Shift+D", "remove"),
+                    ("Esc", "close"),
+                ],
+            );
+            return;
+        }
+        // These draw their own footer.
+        Overlay::Dialog(_)
+        | Overlay::StackDetails(_)
+        | Overlay::ImportPicker(_)
+        | Overlay::LinkPicker(_)
+        | Overlay::Help { .. }
+        | Overlay::DebugInspector(_) => return,
+        Overlay::None | Overlay::PruneDialog(_) => {}
     }
 
     // Temporary message

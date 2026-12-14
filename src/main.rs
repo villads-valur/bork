@@ -16,6 +16,7 @@ mod input;
 mod issue_plan;
 mod lock;
 mod ops;
+mod overlay;
 mod paths;
 mod prune;
 mod review_import;
@@ -61,7 +62,7 @@ use crossterm::{
 };
 use ratatui::{backend::CrosstermBackend, Terminal};
 
-use app::{App, InputMode, Project, ProjectId};
+use app::{App, Project, ProjectId};
 use global_config::ReloadResult;
 use handler::{ActionResult, PostAction};
 use input::map_key_to_action;
@@ -2913,8 +2914,8 @@ fn run_tui() -> anyhow::Result<()> {
                 if let Event::Key(key) = event {
                     if key.kind == KeyEventKind::Press {
                         needs_redraw = true;
-                        let dialog_field = app.dialog.as_ref().map(|d| d.current_field());
-                        let action = map_key_to_action(key, app.input_mode, dialog_field);
+                        let dialog_field = app.dialog().map(|d| d.current_field());
+                        let action = map_key_to_action(key, app.input_mode(), dialog_field);
                         let ctx = app.action_context();
                         // Route wakes to the active swimlane's workers, not the
                         // focused project's: refresh actions in a swimlane must
@@ -2967,20 +2968,14 @@ fn run_tui() -> anyhow::Result<()> {
                                     app.project().display_name(),
                                     &shared.poll_suspended,
                                 )? {
-                                    if let Some(dialog) = app.dialog.as_mut() {
+                                    if let Some(dialog) = app.dialog_mut() {
                                         dialog.set_prompt_text(&edited);
                                     }
                                 }
                             }
                             PostAction::SwitchProject { id } => {
                                 if app.find_project(&id).is_some() && id != app.focused_project {
-                                    app.dialog = None;
-                                    app.linear_picker = None;
-                                    app.stack_details = None;
-                                    app.confirm_message = None;
-                                    app.pending_confirm = None;
-                                    app.debug_inspector_json = None;
-                                    app.input_mode = InputMode::Normal;
+                                    app.close_overlays();
                                     if app.project().state_dirty {
                                         flush_project_state(app.project_mut());
                                     }
@@ -3050,7 +3045,7 @@ fn run_tui() -> anyhow::Result<()> {
             app.busy_count = app.busy_count.saturating_sub(1);
 
             if let Some((project_id, statuses)) = result.prune_statuses {
-                let dialog = app.prune_dialog.as_mut();
+                let dialog = app.prune_dialog_mut();
                 if let Some(dialog) = dialog.filter(|dialog| dialog.project_id == project_id) {
                     dialog.apply_statuses(statuses);
                 }
@@ -3258,14 +3253,13 @@ fn run_tui() -> anyhow::Result<()> {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs();
-        let picker_project = (app.input_mode == InputMode::LinearPicker
+        let picker_project = (app.import_picker().is_some()
             && app.picker_tab == app::ImportSource::GitHub)
             .then(|| app.active_project_id());
         let picker = picker_project.as_ref() == Some(&app.focused_project);
         let mut protected_imports = app.launches_in_flight.clone();
         if let Some(id) = app
-            .dialog
-            .as_ref()
+            .dialog()
             .and_then(|dialog| dialog.editing_issue_id.as_ref())
         {
             protected_imports.insert(id.clone());

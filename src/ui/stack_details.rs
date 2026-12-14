@@ -10,7 +10,7 @@ use crate::types::{GithubStackPullRequest, PrState};
 use crate::ui::{card, picker, status_bar, styles};
 
 pub fn render(frame: &mut Frame, app: &App) {
-    let Some(details) = &app.stack_details else {
+    let Some(details) = app.stack_details() else {
         return;
     };
     let Some(project) = app.find_project(&details.project_id) else {
