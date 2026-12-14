@@ -16,16 +16,10 @@ pub fn render_sidebar(frame: &mut Frame, app: &App, area: Rect) {
         None => return,
     };
 
-    let border_color = if sidebar.focused {
-        styles::ACCENT
-    } else {
-        Color::DarkGray
-    };
-
     let block = Block::default()
         .title(" Projects ")
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(border_color));
+        .border_style(Style::default().fg(styles::ACCENT));
 
     let items: Vec<ListItem> = app
         .projects
@@ -77,7 +71,7 @@ pub fn render_sidebar(frame: &mut Frame, app: &App, area: Rect) {
             };
 
             let mut style = Style::default();
-            if sidebar.focused && i == sidebar.selected {
+            if i == sidebar.selected {
                 style = style.add_modifier(Modifier::REVERSED);
             }
 
