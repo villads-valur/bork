@@ -29,6 +29,8 @@ use super::manifest::{
 use super::select::{is_plain_component, ISSUES_DIR};
 use super::PLAN_NAME;
 use crate::config::AppState;
+use crate::external::git_stdout;
+use crate::external::run::RunError;
 
 mod report;
 
@@ -879,14 +881,7 @@ fn restore_repo(
             error: format!("{err:#}"),
         };
     }
-    let git_ok = |args: &[&str]| {
-        crate::external::git_command()
-            .arg("-C")
-            .arg(&main)
-            .args(args)
-            .output()
-            .is_ok_and(|o| o.status.success())
-    };
+    let git_ok = |args: &[&str]| git_stdout(&main, args).is_ok();
     // `git clone` names the remote `origin`; give it back its recorded name.
     // Same choice as `RepoFacts::repo_manifest`: origin, else the first remote.
     let cloned_from = project
@@ -936,27 +931,18 @@ fn checkout(repo: &Path, branch: &str) -> anyhow::Result<()> {
     if branch.starts_with('-') {
         bail!("{branch:?} is not a valid branch name");
     }
-    let git = || {
-        let mut cmd = crate::external::git_command();
-        cmd.arg("-C").arg(repo);
-        cmd
-    };
-    let current = git()
-        .args(["symbolic-ref", "--short", "HEAD"])
-        .output()
-        .context("running git")?;
-    if current.status.success() && String::from_utf8_lossy(&current.stdout).trim() == branch {
-        return Ok(());
+    match git_stdout(repo, &["symbolic-ref", "--short", "HEAD"]) {
+        Ok(current) if current == branch => return Ok(()),
+        // A detached HEAD: go on and check the branch out.
+        Ok(_) | Err(RunError::Failed { .. }) => {}
+        Err(error) => return Err(error).context("running git"),
     }
-    let output = git()
-        // `--` keeps a file named like the branch from making it ambiguous.
-        .args(["checkout", "-q", branch, "--"])
-        .output()
-        .context("running git checkout")?;
-    if !output.status.success() {
-        bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
+    // `--` keeps a file named like the branch from making it ambiguous.
+    match git_stdout(repo, &["checkout", "-q", branch, "--"]) {
+        Ok(_) => Ok(()),
+        Err(error @ RunError::Failed { .. }) => bail!("{}", error.stderr()),
+        Err(error) => Err(error).context("running git checkout"),
     }
-    Ok(())
 }
 
 /// Prepare a backed-up board for a machine without its worktrees. An issue
@@ -1170,13 +1156,7 @@ mod tests {
     }
 
     fn git_out(dir: &Path, args: &[&str]) -> String {
-        let out = crate::external::git_command()
-            .arg("-C")
-            .arg(dir)
-            .args(args)
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
+        git_stdout(dir, args).unwrap_or_default()
     }
 
     fn opts(root: &Path) -> Options {

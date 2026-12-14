@@ -1,19 +1,20 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use serde_json::Value;
 
 use crate::error::AppError;
-use crate::external::{mux, process};
+use crate::external::{mux, process, run};
 
 pub fn check_available() -> bool {
-    Command::new("tuicr")
-        .arg("--help")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    run::stdout(tuicr_command().arg("--help")).is_ok()
+}
+
+fn tuicr_command() -> Command {
+    let mut command = Command::new("tuicr");
+    crate::external::harden_command(&mut command);
+    command
 }
 
 const TUICR_WINDOW: &str = "tuicr";
@@ -105,17 +106,8 @@ pub struct DraftComments {
 /// Counts drafts across every persisted tuicr session. Only sessions tuicr
 /// reports as having comments are read.
 pub fn poll_drafts() -> Option<DraftComments> {
-    let mut command = Command::new("tuicr");
-    crate::external::harden_command(&mut command);
-    let output = command
-        .args(["review", "list", "--all"])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let sessions: Vec<Value> = serde_json::from_slice(&output.stdout).ok()?;
+    let stdout = run::stdout(tuicr_command().args(["review", "list", "--all"])).ok()?;
+    let sessions: Vec<Value> = serde_json::from_str(&stdout).ok()?;
 
     let mut drafts = DraftComments::default();
     for session in &sessions {
@@ -214,6 +206,7 @@ mod tests {
     use crate::external::tmux;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
 
     fn run_stack(input: &str, fail: bool) -> String {
         let dir = tempfile::tempdir().unwrap();
@@ -371,15 +364,12 @@ fn main() {
             let name = format!("bork-tuicr-{label}-{}", std::process::id());
             tmux::create_session(&name, dir.path()).unwrap();
             // A login shell would rebuild PATH from the system profile.
-            tmux::set_session_option(
-                &name,
-                "default-command",
-                &format!(
-                    "PATH='{}:/usr/bin:/bin' FAKE_TUICR_LOG='{}' exec /bin/sh",
-                    bin.display(),
-                    log.display()
-                ),
+            let default_command = format!(
+                "PATH='{}:/usr/bin:/bin' FAKE_TUICR_LOG='{}' exec /bin/sh",
+                bin.display(),
+                log.display()
             );
+            tmux::set_options(&name, &[("default-command", &default_command)]);
             Self {
                 name,
                 log,

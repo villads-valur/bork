@@ -2,7 +2,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Minimum on-screen time for the busy spinner. Holds the spinner visible
 /// for this long after the last in-flight action finishes so very fast
@@ -34,12 +34,7 @@ use crate::worktree::ForceRequired;
 
 pub type ProjectId = PathBuf;
 
-pub(crate) fn unix_now() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
+pub(crate) use crate::clock::unix_now;
 
 /// Order-independent fingerprint of a collection: hash each item on its own and
 /// XOR the results, so iteration order (e.g. `HashMap` traversal) doesn't affect
@@ -1585,6 +1580,26 @@ impl Project {
     pub fn unfreeze_worktree_status(&mut self, worktree: &str) {
         self.live.frozen_worktree_statuses.remove(worktree);
         self.live.frozen_worktree_branches.remove(worktree);
+    }
+
+    /// Record a finished prune: the removed worktrees leave their issues
+    /// and the git poll cache.
+    pub fn apply_prune_outcome(&mut self, outcome: &crate::prune::PruneOutcome, now: u64) {
+        crate::prune::apply_outcome_to_issues(&mut self.issues, outcome, now);
+        for worktree in outcome.removed_worktrees() {
+            self.forget_worktree(worktree);
+        }
+        self.last_prune_at = Some(now);
+        self.mark_dirty();
+    }
+
+    /// Drop a removed worktree from the git poll cache. Until the next poll
+    /// the cache still lists it, and `auto_assign_worktrees` would hand it
+    /// straight back to its issue.
+    pub fn forget_worktree(&mut self, worktree: &str) {
+        self.live.worktree_statuses.remove(worktree);
+        self.live.worktree_branches.remove(worktree);
+        self.unfreeze_worktree_status(worktree);
     }
 
     pub fn issues_needing_session_cleanup(&self, now: u64) -> Vec<usize> {
@@ -4936,6 +4951,35 @@ mod tests {
     }
 
     #[test]
+    fn a_pruned_worktree_is_not_reassigned_from_the_stale_poll_cache() {
+        use crate::prune::{PruneOutcome, PruneResult, RemoveOutcome};
+
+        let mut issue = test_issue("bork-8", Column::InProgress);
+        issue.worktree = Some("bork-8-init-cli".into());
+        let mut app = test_app(vec![issue]);
+        let project = app.project_mut();
+        project
+            .live
+            .worktree_branches
+            .insert("bork-8-init-cli".into(), "bork-8/init-cli".into());
+        project.move_issue_to_column(0, Column::Done);
+
+        let outcome = PruneOutcome {
+            results: vec![PruneResult {
+                worktree: "bork-8-init-cli".into(),
+                outcome: RemoveOutcome::Removed,
+            }],
+        };
+        project.apply_prune_outcome(&outcome, 1_700_000_000);
+        project.auto_assign_worktrees();
+
+        let issue = &app.project().issues[0];
+        assert_eq!(issue.worktree, None);
+        assert_eq!(issue.pruned_at, Some(1_700_000_000));
+        assert_eq!(app.project().last_prune_at, Some(1_700_000_000));
+    }
+
+    #[test]
     fn test_auto_assign_clears_pruned_at() {
         let mut issue = test_issue("bork-8", Column::InProgress);
         issue.pruned_at = Some(1_700_000_000);
@@ -7839,7 +7883,6 @@ mod tests {
             identifier: identifier.to_string(),
             title: title.to_string(),
             url: format!("https://linear.app/test/issue/{}", identifier),
-            branch_name: format!("{}-slug", identifier.to_lowercase()),
             priority: 2,
             state_name: "In Progress".to_string(),
             team_key: "TEST".to_string(),

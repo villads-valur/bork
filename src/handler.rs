@@ -2754,7 +2754,11 @@ pub fn archive_issue_in_app(app: &mut App, project_id: &ProjectId, issue_id: &st
     let Ok(issue) = crate::ops::find_issue_mut(&mut project.issues, issue_id) else {
         return false;
     };
+    let removed_worktree = issue.worktree.clone();
     issue.mark_archived(crate::app::unix_now());
+    if let Some(worktree) = removed_worktree {
+        project.forget_worktree(&worktree);
+    }
     project.clamp_all_rows(&query);
     project.mark_dirty();
     true
@@ -4132,7 +4136,6 @@ mod tests {
             identifier: identifier.to_string(),
             title: title.to_string(),
             url: format!("https://linear.app/test/issue/{}", identifier),
-            branch_name: format!("{}-slug", identifier.to_lowercase()),
             priority: 2,
             state_name: "In Progress".to_string(),
             team_key: "TEST".to_string(),
@@ -5166,6 +5169,22 @@ mod tests {
         assert!(issue.done_at.is_some());
         assert!(issue.worktree.is_none());
         assert!(app.project().state_dirty);
+    }
+
+    #[test]
+    fn an_archived_worktree_is_not_reassigned_from_the_stale_poll_cache() {
+        let mut app = app_with_issues();
+        let project_id = app.project().id();
+        app.project_mut().issues[0].worktree = Some("bork-1-slug".to_string());
+        app.project_mut()
+            .live
+            .worktree_branches
+            .insert("bork-1-slug".into(), "bork-1/slug".into());
+
+        assert!(archive_issue_in_app(&mut app, &project_id, "bork-1"));
+        app.project_mut().auto_assign_worktrees();
+
+        assert!(app.project().issues[0].worktree.is_none());
     }
 
     /// A project root with a real `main/` checkout and one worktree,

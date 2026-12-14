@@ -59,7 +59,7 @@ pub struct BackupSettings {
 impl BackupSettings {
     pub fn from_layer(global: &BackupLayer) -> Self {
         Self {
-            path: global.path.as_deref().map(expand_tilde),
+            path: global.path.as_deref().map(crate::paths::expand_tilde),
         }
     }
 }
@@ -74,24 +74,6 @@ pub fn load_settings() -> BackupSettings {
 pub fn project_enabled(project_root: &Path) -> anyhow::Result<bool> {
     let layer = BackupLayer::try_from_file(&crate::config::config_path(project_root))?;
     Ok(layer.enabled.unwrap_or(false))
-}
-
-pub fn expand_tilde(path: &str) -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
-    expand_tilde_with(path, home.as_deref())
-}
-
-fn expand_tilde_with(path: &str, home: Option<&Path>) -> PathBuf {
-    let Some(home) = home else {
-        return PathBuf::from(path);
-    };
-    if path == "~" {
-        return home.to_path_buf();
-    }
-    match path.strip_prefix("~/") {
-        Some(rest) => home.join(rest),
-        None => PathBuf::from(path),
-    }
 }
 
 #[cfg(test)]
@@ -156,24 +138,5 @@ path = "~/Backups"
         if !readable {
             assert!(result.is_err());
         }
-    }
-
-    #[test]
-    fn expands_tilde() {
-        let home = Path::new("/home/me");
-        assert_eq!(
-            expand_tilde_with("~", Some(home)),
-            PathBuf::from("/home/me")
-        );
-        assert_eq!(
-            expand_tilde_with("~/Backups", Some(home)),
-            PathBuf::from("/home/me/Backups")
-        );
-        assert_eq!(expand_tilde_with("/abs", Some(home)), PathBuf::from("/abs"));
-        assert_eq!(
-            expand_tilde_with("~other/x", Some(home)),
-            PathBuf::from("~other/x")
-        );
-        assert_eq!(expand_tilde_with("~/x", None), PathBuf::from("~/x"));
     }
 }

@@ -15,9 +15,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::agent_config;
+use crate::clock::unix_now;
 use crate::config::{self, AppConfig, AppState};
 use crate::external::agent;
 use crate::types::{
@@ -155,13 +155,6 @@ fn find_deleted_index(
         .ok_or_else(|| anyhow::anyhow!("No deleted issue '{}'", id))
 }
 
-fn now_epoch() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 pub struct ListOptions {
     pub column: Option<Column>,
     pub json: bool,
@@ -237,7 +230,7 @@ pub fn list_deleted(project_root: &Path, json: bool) -> anyhow::Result<String> {
         return Ok("No deleted issues.".to_string());
     }
 
-    let now = now_epoch();
+    let now = unix_now();
     let headers = ["ID", "TITLE", "KIND", "DELETED", "LINKS"];
     let rows: Vec<[String; 5]> = entries
         .iter()
@@ -370,7 +363,7 @@ pub fn create_issue(project_root: &Path, opts: CreateOptions) -> anyhow::Result<
                 prompt: opts.prompt,
                 model: opts.model,
             },
-            now_epoch(),
+            unix_now(),
         );
 
         state.issues.push(issue.clone());
@@ -438,7 +431,7 @@ pub fn update_issue(
             issue.title = title;
         }
         if let Some(column) = opts.column {
-            issue.move_to_column(column, now_epoch());
+            issue.move_to_column(column, unix_now());
         }
         let mut session_stale = false;
         if let Some(agent_kind) = opts.agent_kind {
@@ -590,7 +583,7 @@ pub fn delete_issue(project_root: &Path, issue_id: &str) -> anyhow::Result<Issue
             &mut state.issues,
             &mut state.deleted_issues,
             idx,
-            now_epoch(),
+            unix_now(),
         );
         Ok(removed.issue)
     })
@@ -700,7 +693,7 @@ pub fn purge_deleted(
             PurgeTarget::All => std::mem::take(&mut state.deleted_issues),
             PurgeTarget::Expired => {
                 let keep_days = config::load_config_from(project_root).keep_deleted_days;
-                take_expired(&mut state.deleted_issues, now_epoch(), keep_days)
+                take_expired(&mut state.deleted_issues, unix_now(), keep_days)
             }
         };
         // The board is only needed to check the purged ids against.
@@ -1002,7 +995,7 @@ pub fn move_issues(
                 skipped.push(id);
                 continue;
             };
-            issue.move_to_column(column, now_epoch());
+            issue.move_to_column(column, unix_now());
             moved.push(issue.clone());
         }
 
@@ -1077,7 +1070,7 @@ pub fn archive_issue(
     // and git removal don't block other writers or clobber their updates.
     with_state(project_root, |state| {
         if let Ok(saved) = find_issue_mut(&mut state.issues, &issue.id) {
-            saved.mark_archived(now_epoch());
+            saved.mark_archived(unix_now());
         }
         Ok(())
     })?;
