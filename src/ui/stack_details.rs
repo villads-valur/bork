@@ -7,7 +7,7 @@ use ratatui::Frame;
 use crate::app::{App, Project};
 use crate::text::count_of;
 use crate::types::{GithubStackPullRequest, PrState};
-use crate::ui::{card, status_bar, styles};
+use crate::ui::{card, picker, status_bar, styles};
 
 pub fn render(frame: &mut Frame, app: &App) {
     let Some(details) = &app.stack_details else {
@@ -67,9 +67,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     }
     let Some(stack) = project.attached_stack(issue) else {
         let loading = project.live.github_loading();
-        let hints: &[(&str, &str)] = if loading {
-            &[("Esc", "close")]
-        } else {
+        if !loading {
             frame.render_widget(
                 Paragraph::new(format!(
                     "Stack {} · {}",
@@ -78,6 +76,10 @@ pub fn render(frame: &mut Frame, app: &App) {
                 )),
                 inner,
             );
+        }
+        let hints: &[(&str, &str)] = if loading {
+            &[("Esc", "close")]
+        } else {
             &[("P", "refresh"), ("Esc", "close")]
         };
         let fetching = loading && project.live.github_fetching();
@@ -128,11 +130,15 @@ fn render_members(
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
 
-    let visible = inner.height.saturating_sub(3) as usize;
-    let offset = selected
-        .min(members.len().saturating_sub(1))
-        .saturating_sub(visible.saturating_sub(1));
-    for (row, member) in members.iter().skip(offset).take(visible).enumerate() {
+    let list_area = Rect::new(
+        inner.x,
+        inner.y + 2,
+        inner.width,
+        inner.height.saturating_sub(3),
+    );
+    let row_width = picker::list_row_width(list_area);
+    let mut rows = Vec::with_capacity(members.len());
+    for (index, member) in members.iter().enumerate() {
         let pr = project.pr_by_number(member.number);
         let mut status_spans = if member.state != PrState::Open {
             vec![Span::styled(
@@ -155,47 +161,40 @@ fn render_members(
                 Style::default().fg(styles::ACCENT),
             ));
         }
-        let pointer = if offset + row == selected { "▸" } else { " " };
-        let prefix = format!("{pointer}{:>2} #{} ", offset + row + 1, member.number);
+        let prefix = Span::styled(
+            format!("{:>2} #{} ", index + 1, member.number),
+            styles::dim_style(),
+        );
         let title = pr
             .map(|pr| pr.title.as_str())
             .unwrap_or(&member.head_branch);
-        let budget = (inner.width as usize).saturating_sub(
-            prefix.chars().count() + status_spans.iter().map(Span::width).sum::<usize>() + 2,
-        );
-        let mut spans = vec![
-            Span::styled(prefix, styles::dim_style()),
-            Span::raw(styles::truncate(title, budget)),
-        ];
+        let mut fixed = vec![&prefix];
+        fixed.extend(&status_spans);
+        let budget = picker::remaining_width(row_width, &fixed).saturating_sub(1);
+        let mut spans = vec![prefix, Span::raw(styles::truncate(title, budget))];
         spans.extend(status_spans);
-        let line = Line::from(spans);
-        frame.render_widget(
-            Paragraph::new(line),
-            Rect::new(inner.x, inner.y + row as u16 + 2, inner.width, 1),
-        );
+        rows.push(Line::from(spans));
     }
+    let selected = selected.min(members.len().saturating_sub(1));
+    picker::render_list(frame, list_area, rows, selected);
+    let footer_area = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+    let content_area = status_bar::footer_with_spinner(frame, app, footer_area, loading);
     let footer = if let Some((message, _)) = &app.message {
         Line::styled(message.clone(), styles::dim_style())
     } else {
-        let mut hints = styles::key_hints(&[
-            ("j/k", "move"),
-            ("o", "open"),
-            ("O", "open all"),
-            ("R", "review all"),
-            ("P", "refresh"),
-            ("Esc", "close"),
-        ]);
-        hints.push_span(Span::styled(
-            format!(
-                "  {}/{}",
-                (offset + visible).min(members.len()),
-                members.len()
-            ),
-            styles::dim_style(),
-        ));
-        hints
+        picker::footer_line(
+            &[
+                ("j/k", "move"),
+                ("o", "open"),
+                ("O", "open all"),
+                ("R", "review all"),
+                ("P", "refresh"),
+                ("Esc", "close"),
+            ],
+            selected,
+            members.len(),
+            content_area.width as usize,
+        )
     };
-    let footer_area = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
-    let content_area = status_bar::footer_with_spinner(frame, app, footer_area, loading);
     frame.render_widget(Paragraph::new(footer), content_area);
 }

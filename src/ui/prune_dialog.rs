@@ -8,7 +8,7 @@ use crate::app::{App, PruneDialogState};
 use crate::prune::{PruneAction, PruneCandidate};
 use crate::text::count_of;
 use crate::types::Column;
-use crate::ui::{status_bar, styles};
+use crate::ui::{picker, status_bar, styles};
 
 const DIALOG_WIDTH: u16 = 88;
 const MIN_HEIGHT: u16 = 10;
@@ -44,40 +44,22 @@ pub fn render_prune_dialog(frame: &mut Frame, app: &App) {
 }
 
 fn render_list(frame: &mut Frame, dialog: &PruneDialogState, area: Rect) {
-    let mut rows: Vec<Line> = Vec::with_capacity(dialog.candidates.len());
-    let visible = area.height as usize;
-    let selected = dialog.selected;
-
-    // Simple scroll: keep selected row visible within viewport
-    let scroll = if dialog.candidates.len() <= visible || selected < visible / 2 {
-        0
-    } else if selected + visible / 2 >= dialog.candidates.len() {
-        dialog.candidates.len() - visible
-    } else {
-        selected - visible / 2
-    };
-
-    for (i, candidate) in dialog
+    let width = picker::list_row_width(area);
+    let rows = dialog
         .candidates
         .iter()
         .enumerate()
-        .skip(scroll)
-        .take(visible)
-    {
-        rows.push(format_row(
-            candidate,
-            i == selected,
-            area.width,
-            dialog.loading,
-        ));
-    }
-    frame.render_widget(Paragraph::new(rows), area);
+        .map(|(index, candidate)| {
+            format_row(candidate, index == dialog.selected, width, dialog.loading)
+        })
+        .collect();
+    picker::render_list(frame, area, rows, dialog.selected);
 }
 
 fn format_row(
     candidate: &PruneCandidate,
     selected: bool,
-    width: u16,
+    width: usize,
     loading: bool,
 ) -> Line<'static> {
     let (checkbox, checkbox_color) = match candidate.action {
@@ -91,15 +73,13 @@ fn format_row(
     } else {
         Style::default()
     };
-    let prefix = if selected { "▸ " } else { "  " };
 
-    // Reserve ~36 columns for the prefix, checkbox, issue label, and state.
-    let wt_width = (width as usize).saturating_sub(36).max(8);
+    // Reserve ~34 columns for the checkbox, issue label, and state.
+    let wt_width = width.saturating_sub(34).max(8);
     let wt = styles::truncate(&candidate.worktree, wt_width);
     let wt_pad = format!("{:<wt_width$}", wt);
 
     Line::from(vec![
-        Span::styled(prefix, row_style),
         Span::styled(checkbox, Style::default().fg(checkbox_color)),
         Span::styled(wt_pad, row_style),
         Span::styled(
@@ -184,5 +164,33 @@ fn summarize(dialog: &PruneDialogState) -> String {
         format!("{worktrees} | remove: {remove} ({dirty_remove} dirty!) | keep: {keep}")
     } else {
         format!("{worktrees} | remove: {remove} | keep: {keep}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppState;
+    use crate::test_support::test_config;
+
+    #[test]
+    fn list_scrolls_to_the_selected_worktree_and_points_at_it() {
+        let mut app = App::new(test_config(), AppState::default());
+        let candidates = (1..=30)
+            .map(|n| PruneCandidate::new(format!("worktree-{n:02}"), None, None, false))
+            .collect();
+        let mut dialog = PruneDialogState::new(app.active_project().id(), candidates);
+        dialog.selected = 24;
+        app.prune_dialog = Some(dialog);
+
+        let screen =
+            crate::ui::test_screen(100, 30, |frame| render_prune_dialog(frame, &app)).join("\n");
+
+        // Sixteen rows are visible and the selected one is the last of them.
+        assert!(screen.contains("\u{25b8} [ ] worktree-25"), "{screen}");
+        assert!(screen.contains("  [ ] worktree-10"), "{screen}");
+        assert!(!screen.contains("worktree-09") && !screen.contains("worktree-26"));
+        assert!(screen.contains("Space:toggle  a:all  n:none  j/k:move"));
+        assert!(screen.contains("Enter:prune  Esc/q:cancel"));
     }
 }

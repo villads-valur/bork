@@ -1747,8 +1747,10 @@ impl Project {
         );
         numbers.sort_unstable();
         numbers.dedup();
-        let mut prs: Vec<_> = numbers
+        // Newest first.
+        numbers
             .into_iter()
+            .rev()
             .map(|number| GithubPickerEntry {
                 number,
                 status: self.pr_by_number(number),
@@ -1762,9 +1764,7 @@ impl Project {
                             || pr.head_branch.to_lowercase().contains(&query)
                     })
             })
-            .collect();
-        prs.sort_by_key(|pr| std::cmp::Reverse(pr.number));
-        prs
+            .collect()
     }
 
     pub fn next_issue_id(&self) -> String {
@@ -3072,9 +3072,8 @@ impl App {
                 {
                     attached.extend(stack.pull_requests.iter().map(|pr| pr.number));
                 }
-                prs.sort_by_key(|pr| {
-                    (!attached.contains(&pr.number), std::cmp::Reverse(pr.number))
-                });
+                // Stable, so each group keeps the newest-first order.
+                prs.sort_by_key(|pr| !attached.contains(&pr.number));
             }
         }
         prs

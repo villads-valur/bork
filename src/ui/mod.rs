@@ -5,6 +5,7 @@ pub mod dialog;
 pub mod help;
 pub mod linear_picker;
 pub mod link_picker;
+pub mod picker;
 pub mod prune_dialog;
 pub mod sidebar;
 pub mod stack_details;
