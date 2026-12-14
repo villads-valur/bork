@@ -118,7 +118,16 @@ fn render_columns(
     }
 }
 
-/// A folded column: just its name and how many issues it holds.
+fn column_block(title: String, is_selected_col: bool) -> Block<'static> {
+    Block::default()
+        .borders(Borders::ALL)
+        .border_style(styles::card_border_style(is_selected_col, false))
+        .title(Span::styled(
+            title,
+            styles::column_header_style(is_selected_col),
+        ))
+}
+
 fn render_collapsed_column(
     frame: &mut Frame,
     project: &Project,
@@ -127,13 +136,7 @@ fn render_collapsed_column(
     search_query: &str,
 ) {
     let count = project.issues_in_column(column, search_query).len();
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(styles::card_border_style(false, false))
-        .title(Span::styled(
-            format!(" {} ", column),
-            styles::column_header_style(false),
-        ));
+    let block = column_block(format!(" {} ", column), false);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let count_line = Line::from(Span::styled(count.to_string(), styles::dim_style())).centered();
@@ -154,14 +157,7 @@ fn render_column(
     let selected_row = project.selected_row[column.index()];
     let card_h = effective_card_height(card_size);
 
-    let border_style = styles::card_border_style(is_selected_col, false);
-    let title_style = styles::column_header_style(is_selected_col);
-    let title = format!(" {} ({}) ", column, count);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(border_style)
-        .title(Span::styled(title, title_style));
+    let block = column_block(format!(" {} ({}) ", column, count), is_selected_col);
 
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -253,8 +249,7 @@ mod tests {
     use ratatui::Terminal;
 
     use super::*;
-    use crate::config::AppState;
-    use crate::test_support::{test_config, test_issue_titled};
+    use crate::test_support::{test_app, test_issue_titled};
 
     fn board_text(app: &App) -> String {
         let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
@@ -280,12 +275,11 @@ mod tests {
     }
 
     fn app_with_done_issue() -> App {
-        let state = AppState {
-            issues: vec![test_issue_titled("bork-1", "Shipped thing", Column::Done)],
-            last_prune_at: None,
-            deleted_issues: Vec::new(),
-        };
-        App::new(test_config(), state)
+        test_app(vec![test_issue_titled(
+            "bork-1",
+            "Shipped thing",
+            Column::Done,
+        )])
     }
 
     #[test]

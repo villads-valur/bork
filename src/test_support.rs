@@ -4,7 +4,8 @@
 
 use std::path::PathBuf;
 
-use crate::config::AppConfig;
+use crate::app::App;
+use crate::config::{AppConfig, AppState};
 use crate::types::{AgentKind, Column, Issue};
 
 /// Config for a project called `bork` rooted at `/tmp/test-bork`.
@@ -66,4 +67,13 @@ mod tests {
         let titled = test_issue_titled("bork-2", "Fix login", Column::Todo);
         assert_eq!(titled.title, "Fix login");
     }
+}
+
+/// App with one project (`test_config`) holding `issues`.
+pub fn test_app(issues: Vec<Issue>) -> App {
+    let state = AppState {
+        issues,
+        ..AppState::default()
+    };
+    App::new(test_config(), state)
 }
