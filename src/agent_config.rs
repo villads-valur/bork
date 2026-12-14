@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use crate::config;
 use crate::types::AgentKind;
 
@@ -43,14 +41,7 @@ pub(crate) fn command_exists(command: &str) -> bool {
     let Some(paths) = std::env::var_os("PATH") else {
         return false;
     };
-    std::env::split_paths(&paths).any(|dir| is_executable(&dir.join(command)))
-}
-
-fn is_executable(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        .unwrap_or(false)
+    std::env::split_paths(&paths).any(|dir| crate::paths::is_executable(&dir.join(command)))
 }
 
 fn resolve_with_installed(prefs: AgentPreferences, installed: &[AgentKind]) -> AgentSelection {

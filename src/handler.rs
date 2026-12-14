@@ -11,6 +11,7 @@ use crate::external::linear::LinearProject;
 use crate::external::{agent, browser, github, mux, tuicr};
 use crate::global_config::ReloadResult;
 use crate::input::Action;
+use crate::text::count_of;
 use crate::types::{
     AgentKind, Column, DeletedIssue, Issue, IssueDraft, IssueKind, LinkedGithubPr, LinkedLinear,
     PrImportSource,
@@ -56,6 +57,11 @@ pub struct ActionResult {
     pub launched_issue_id: Option<String>,
     /// If set, apply this prune outcome to the issues of `project_id`.
     pub prune_outcome: Option<(crate::app::ProjectId, crate::prune::PruneOutcome)>,
+    /// Statuses for the prune dialog. Carries no message.
+    pub prune_statuses: Option<(
+        crate::app::ProjectId,
+        std::collections::HashMap<String, crate::types::WorktreeStatus>,
+    )>,
     /// Remove these issues only after their asynchronous session teardown
     /// succeeds.
     pub issues_to_delete: Vec<(ProjectId, String)>,
@@ -96,7 +102,7 @@ pub fn handle_action(
 ) -> PostAction {
     match app.input_mode {
         InputMode::Confirm => {
-            handle_confirm(app, action, ctx, ch.action_tx);
+            handle_confirm(app, action, ch.action_tx);
             PostAction::None
         }
         InputMode::Dialog => handle_dialog(app, action, ctx),
@@ -128,7 +134,7 @@ pub fn handle_action(
             PostAction::None
         }
         InputMode::PruneDialog => {
-            handle_prune_dialog(app, action, ctx, ch.action_tx);
+            handle_prune_dialog(app, action, ch.action_tx);
             PostAction::None
         }
     }
@@ -297,15 +303,6 @@ fn skipped_note(skipped: usize, missing: &str) -> String {
     format!(" ({} had no {missing})", count_of(skipped, "marked issue"))
 }
 
-/// "1 session", "3 sessions".
-fn count_of(count: usize, noun: &str) -> String {
-    if count == 1 {
-        format!("1 {noun}")
-    } else {
-        format!("{count} {noun}s")
-    }
-}
-
 /// Open `pr_numbers` in the browser off the main thread. `note` is appended
 /// to the summary message.
 fn spawn_open_prs(
@@ -466,6 +463,9 @@ fn run_confirmed(
             .collect();
         let summary = format!("{done} {}", count_of(issues.len(), noun));
         let _ = tx.send(combine_results(results, summary));
+        // Archives only move their worktree into the trash. A no-op for the
+        // other confirmed actions.
+        crate::worktree::empty_trash(&config.project_root);
     });
 }
 
@@ -577,14 +577,6 @@ fn handle_normal(
         }
         Action::MoveDown => {
             app.context_project_mut(ctx).move_selection_down(&q);
-            PostAction::None
-        }
-        Action::FocusLeft => {
-            app.context_project_mut(ctx).focus_left(&q);
-            PostAction::None
-        }
-        Action::FocusRight => {
-            app.context_project_mut(ctx).focus_right(&q);
             PostAction::None
         }
         Action::JumpColumnLeft => {
@@ -776,6 +768,7 @@ fn handle_normal(
 
         Action::OpenPruneDialog => {
             app.open_prune_dialog(ctx);
+            load_prune_statuses(app, ch.action_tx);
             PostAction::None
         }
         Action::ToggleLinkFilter => {
@@ -783,7 +776,7 @@ fn handle_normal(
             PostAction::None
         }
         Action::ToggleAttentionFilter => {
-            app.toggle_attention_filter(ctx);
+            app.toggle_attention_filter();
             PostAction::None
         }
         Action::OpenLinkPicker => {
@@ -799,7 +792,6 @@ fn handle_normal(
         Action::ToggleSidebar => {
             if let Some(ref mut sidebar) = app.sidebar {
                 sidebar.visible = true;
-                sidebar.focused = true;
                 sidebar.selected = app
                     .projects
                     .iter()
@@ -1167,7 +1159,7 @@ fn handle_search(app: &mut App, action: Action, ctx: &ActionContext) {
         Action::SearchChar(c) => app.search_push_char(c, ctx),
         Action::SearchBackspace => app.search_delete_char(ctx),
         Action::SearchConfirm => app.confirm_search(),
-        Action::SearchCancel => app.cancel_search(ctx),
+        Action::SearchCancel => app.cancel_search(),
         _ => {}
     }
 }
@@ -1224,7 +1216,7 @@ fn handle_dialog(app: &mut App, action: Action, ctx: &ActionContext) -> PostActi
         match action {
             Action::DialogChar(' ') => {
                 app.picker_tab = ImportSource::Linear;
-                app.open_linear_picker_with_context(LinearPickerContext::Attach, ctx);
+                app.open_import_picker_with_context(LinearPickerContext::Attach, ctx);
                 return PostAction::None;
             }
             Action::DialogBackspace | Action::DialogDelete => {
@@ -1513,7 +1505,6 @@ fn submit_dialog(app: &mut App, ctx: &ActionContext) {
     };
     let id = p.next_issue_id();
     let column = dialog.target_column.unwrap_or(Column::Todo);
-    let column_index = column.index();
     // Share the CLI's create invariant so a Done-column creation stamps
     // `done_at` here too, instead of relying on the `Project::new` backfill.
     let mut issue = Issue::build(
@@ -1538,13 +1529,7 @@ fn submit_dialog(app: &mut App, ctx: &ActionContext) {
         app.set_warning("Project no longer available");
         return;
     };
-    p.issues.push(issue);
-    p.selected_column = column_index;
-    let count = p.issues_in_column(column, "").len();
-    if count > 0 {
-        p.selected_row[column_index] = count - 1;
-    }
-    p.mark_dirty();
+    p.add_issue(issue);
 
     app.set_message(format!("Created {}", id));
 }
@@ -1650,15 +1635,11 @@ fn handle_linear_picker(
         }
         Action::AttachStack => attach_selected_stack(app, ctx),
         Action::LinearPickerSelect => match (app.linear_picker_context, app.picker_tab) {
-            (LinearPickerContext::Attach, ImportSource::Linear) => {
-                attach_linear_to_dialog(app, ctx)
-            }
+            (LinearPickerContext::Attach, ImportSource::Linear) => attach_linear_to_dialog(app),
             (LinearPickerContext::Attach, ImportSource::LinearProject) => {
                 attach_linear_project_to_dialog(app)
             }
-            (LinearPickerContext::Attach, ImportSource::GitHub) => {
-                attach_github_to_dialog(app, ctx)
-            }
+            (LinearPickerContext::Attach, ImportSource::GitHub) => attach_github_to_dialog(app),
             (_, ImportSource::Linear) => import_linear_issue(app, ctx),
             (_, ImportSource::LinearProject) => import_linear_project(app, ctx),
             (_, ImportSource::GitHub) => import_github_pr(app, ctx),
@@ -1703,31 +1684,16 @@ fn toggle_selected_link(app: &mut App, ctx: &ActionContext) {
     let candidate_id = candidate_id.clone();
 
     let project = app.context_project_mut(ctx);
-    let already_linked = project
-        .issues
-        .iter()
-        .find(|i| i.id.eq_ignore_ascii_case(&anchor_id))
-        .is_some_and(|a| a.is_linked_to(&candidate_id));
-
-    for issue in &mut project.issues {
-        let other = if issue.id.eq_ignore_ascii_case(&anchor_id) {
-            &candidate_id
-        } else if issue.id.eq_ignore_ascii_case(&candidate_id) {
-            &anchor_id
-        } else {
-            continue;
-        };
-        issue
-            .linked_issues
-            .retain(|l| !l.eq_ignore_ascii_case(other));
-        if !already_linked {
-            issue.linked_issues.push(other.clone());
-        }
+    let Ok(anchor) = crate::ops::find_issue(&project.issues, &anchor_id) else {
+        return;
+    };
+    let link = !anchor.is_linked_to(&candidate_id);
+    if crate::ops::set_linked(&mut project.issues, &anchor_id, &candidate_id, link).is_ok() {
+        project.mark_dirty();
     }
-    project.mark_dirty();
 }
 
-fn attach_linear_to_dialog(app: &mut App, _ctx: &ActionContext) {
+fn attach_linear_to_dialog(app: &mut App) {
     let filtered = app.filtered_linear_issues();
     let selected_idx = app.linear_picker.as_ref().map(|p| p.selected).unwrap_or(0);
 
@@ -1800,13 +1766,7 @@ fn push_imported_todo(app: &mut App, proj_id: &ProjectId, issue: Issue, message:
     let Some(p) = app.find_project_mut(proj_id) else {
         return;
     };
-    p.issues.push(issue);
-    let count = p.issues_in_column(Column::Todo, "").len();
-    if count > 0 {
-        p.selected_column = 0;
-        p.selected_row[0] = count - 1;
-    }
-    p.mark_dirty();
+    p.add_issue(issue);
 
     app.set_message(message);
     app.close_linear_picker();
@@ -1923,13 +1883,7 @@ fn import_github_pr(app: &mut App, ctx: &ActionContext) {
     let Some(p) = app.find_project_mut(&proj_id) else {
         return;
     };
-    p.issues.push(issue);
-    let count = p.issues_in_column(Column::CodeReview, "").len();
-    if count > 0 {
-        p.selected_column = Column::CodeReview.index();
-        p.selected_row[Column::CodeReview.index()] = count - 1;
-    }
-    p.mark_dirty();
+    p.add_issue(issue);
 
     app.set_message(format!("Imported PR #{}", pr.number));
     app.close_linear_picker();
@@ -2106,18 +2060,12 @@ fn attach_selected_stack(app: &mut App, ctx: &ActionContext) {
         )
     };
     let project = app.context_project_mut(ctx);
-    project.issues.push(issue);
-    project.selected_column = Column::CodeReview.index();
-    project.selected_row[Column::CodeReview.index()] = project
-        .issues_in_column(Column::CodeReview, "")
-        .len()
-        .saturating_sub(1);
-    project.mark_dirty();
+    project.add_issue(issue);
     app.close_linear_picker();
     app.set_message(format!("Imported stack #{number}"));
 }
 
-fn attach_github_to_dialog(app: &mut App, _ctx: &ActionContext) {
+fn attach_github_to_dialog(app: &mut App) {
     let filtered = app.filtered_github_prs();
     let selected_idx = app.linear_picker.as_ref().map(|p| p.selected).unwrap_or(0);
 
@@ -2141,12 +2089,7 @@ fn attach_github_to_dialog(app: &mut App, _ctx: &ActionContext) {
     app.focus_github_picker_pr(number);
 }
 
-fn handle_prune_dialog(
-    app: &mut App,
-    action: Action,
-    _ctx: &ActionContext,
-    action_tx: &mpsc::Sender<ActionResult>,
-) {
+fn handle_prune_dialog(app: &mut App, action: Action, action_tx: &mpsc::Sender<ActionResult>) {
     match action {
         Action::PruneCancel => app.close_prune_dialog(),
         Action::PruneConfirm => submit_prune_dialog(app, action_tx),
@@ -2191,6 +2134,36 @@ fn submit_prune_dialog(app: &mut App, action_tx: &mpsc::Sender<ActionResult>) {
     spawn_prune(app, action_tx, project_id, to_remove, dirty, false);
 }
 
+/// The git poll skips Done issues' worktrees, the usual prune candidates,
+/// so ask git about the ones the open dialog has no status for.
+fn load_prune_statuses(app: &mut App, action_tx: &mpsc::Sender<ActionResult>) {
+    let Some(dialog) = app.prune_dialog.as_ref() else {
+        return;
+    };
+    let names = dialog.unknown_status_names();
+    let project_id = dialog.project_id.clone();
+    let Some(project) = app.find_project(&project_id) else {
+        return;
+    };
+    if names.is_empty() {
+        return;
+    }
+    let project_root = project.config.project_root.clone();
+    if let Some(dialog) = app.prune_dialog.as_mut() {
+        dialog.loading = true;
+    }
+    app.begin_busy();
+
+    let tx = action_tx.clone();
+    thread::spawn(move || {
+        let statuses = crate::prune::worktree_statuses(&project_root, &names);
+        let _ = tx.send(ActionResult {
+            prune_statuses: Some((project_id, statuses)),
+            ..Default::default()
+        });
+    });
+}
+
 /// Run a prune off the main thread and send its outcome back.
 fn spawn_prune(
     app: &mut App,
@@ -2220,6 +2193,7 @@ fn spawn_prune(
             prune_outcome: Some((project_id, outcome)),
             ..Default::default()
         });
+        crate::worktree::empty_trash(&project_root);
     });
 }
 
@@ -2312,7 +2286,6 @@ fn handle_sidebar(app: &mut App, action: Action) -> PostAction {
     match action {
         Action::ToggleSidebar => {
             if let Some(ref mut sidebar) = app.sidebar {
-                sidebar.focused = false;
                 sidebar.visible = false;
                 app.input_mode = InputMode::Normal;
             }
@@ -2322,7 +2295,6 @@ fn handle_sidebar(app: &mut App, action: Action) -> PostAction {
             if let Some(ref mut sidebar) = app.sidebar {
                 let proj_id = app.projects[sidebar.selected].id();
                 sidebar.swimlanes = vec![proj_id.clone()];
-                sidebar.focused = false;
                 sidebar.visible = false;
                 app.input_mode = InputMode::Normal;
                 app.focused_swimlane = 0;
@@ -2483,12 +2455,7 @@ fn unregister_sidebar_project(app: &mut App, project_id: ProjectId) {
     }
 }
 
-fn handle_confirm(
-    app: &mut App,
-    action: Action,
-    _ctx: &ActionContext,
-    action_tx: &mpsc::Sender<ActionResult>,
-) {
+fn handle_confirm(app: &mut App, action: Action, action_tx: &mpsc::Sender<ActionResult>) {
     let action = match action {
         Action::ConfirmDefault => {
             let confirms = app
@@ -2602,83 +2569,49 @@ fn archive_removal(force: bool, teardown_due: &[String], issue_id: &str) -> Remo
     }
 }
 
-/// Run the off-thread half of a TUI archive: kill the agent session, save the
-/// plan, run the teardown script, and remove the worktree. A safe `removal`
-/// stops at an unsaved plan, a failing teardown or a dirty worktree and
-/// comes back as a force offer for the main loop to confirm; a forced one
-/// goes past them and discards uncommitted changes. On success it sets `issues_to_archive`
-/// so the main thread applies the move-to-Done and worktree drop against the
-/// live in-memory board, instead of writing state.json directly and racing
-/// concurrent merges.
+/// Run the off-thread half of a TUI archive (`ops::archive_teardown`). A
+/// safe `removal` that stops short comes back as a force offer for the main
+/// loop to confirm. On success it sets `issues_to_archive` so the main thread
+/// applies the move-to-Done and worktree drop against the live in-memory
+/// board, instead of writing state.json directly and racing concurrent merges.
 fn archive_issue_off_thread(
     config: &AppConfig,
     project_id: &ProjectId,
     issue: &Issue,
     removal: Removal,
 ) -> ActionResult {
-    archive_to_result(
-        config,
-        project_id.clone(),
-        issue.id.clone(),
-        &issue.session_name(&config.project_name),
-        issue.worktree.as_deref(),
-        removal,
-    )
-}
-
-fn archive_to_result(
-    config: &AppConfig,
-    project_id: ProjectId,
-    issue_id: String,
-    session_name: &str,
-    worktree: Option<&str>,
-    removal: Removal,
-) -> ActionResult {
-    let session_killed = match agent::terminate_session(&config.project_root, session_name) {
-        Ok(killed) => killed,
+    let issue_id = &issue.id;
+    let teardown = match crate::ops::archive_teardown(config, issue, removal) {
+        Ok(teardown) => teardown,
         Err(e) => {
+            let force_archive_offers = e
+                .downcast_ref::<ForceRequired>()
+                .map(|reason| vec![(project_id.clone(), issue_id.clone(), reason.clone())])
+                .unwrap_or_default();
             return ActionResult {
                 message: format!("Failed to archive {issue_id}: {e}"),
                 message_kind: MessageKind::Error,
+                force_archive_offers,
                 ..Default::default()
             };
         }
     };
 
-    let mut teardown_failed = None;
-    if let Some(dir) = worktree {
-        match crate::worktree::remove_worktree_in(config, &issue_id, dir, removal) {
-            Ok(removed) => teardown_failed = removed.teardown_failed,
-            Err(e) => {
-                let force_archive_offers = e
-                    .downcast_ref::<ForceRequired>()
-                    .map(|reason| vec![(project_id, issue_id.clone(), reason.clone())])
-                    .unwrap_or_default();
-                return ActionResult {
-                    message: format!("Failed to archive {issue_id}: {e}"),
-                    message_kind: MessageKind::Error,
-                    force_archive_offers,
-                    ..Default::default()
-                };
-            }
-        }
-    }
-
-    let mut message = match (worktree.is_some(), session_killed) {
+    let mut message = match (issue.worktree.is_some(), teardown.session_killed) {
         (true, true) => format!("Archived {issue_id} (session killed, worktree removed)"),
         (true, false) => format!("Archived {issue_id} (worktree removed)"),
         (false, true) => format!("Archived {issue_id} (session killed)"),
         (false, false) => format!("Archived {issue_id}"),
     };
     let mut message_kind = MessageKind::Info;
-    if let Some(code) = teardown_failed {
+    if let Some(code) = teardown.teardown_failed {
         message.push_str(&format!(", but its teardown script failed (exit {code})"));
         message_kind = MessageKind::Warning;
     }
     ActionResult {
         message,
         message_kind,
-        issues_to_archive: vec![(project_id, issue_id)],
+        issues_to_archive: vec![(project_id.clone(), issue_id.clone())],
         ..Default::default()
     }
 }
@@ -2810,15 +2743,10 @@ pub fn archive_issue_in_app(app: &mut App, project_id: &ProjectId, issue_id: &st
     let Some(project) = app.find_project_mut(project_id) else {
         return false;
     };
-    let Some(issue) = project
-        .issues
-        .iter_mut()
-        .find(|i| i.id.eq_ignore_ascii_case(issue_id))
-    else {
+    let Ok(issue) = crate::ops::find_issue_mut(&mut project.issues, issue_id) else {
         return false;
     };
-    issue.worktree = None;
-    issue.move_to_column(Column::Done, crate::app::unix_now());
+    issue.mark_archived(crate::app::unix_now());
     project.clamp_all_rows(&query);
     project.mark_dirty();
     true
@@ -3017,53 +2945,21 @@ mod tests {
 
     use super::*;
     use crate::app::App;
-    use crate::config::DEFAULT_DONE_SESSION_TTL;
     use crate::input::Action;
+    use crate::test_support::{test_config, test_config_named, test_issue, test_issue_titled};
     use crate::types::Column;
-
-    fn test_config() -> AppConfig {
-        AppConfig {
-            project_name: "bork".to_string(),
-            project_root: PathBuf::from("/tmp/test-bork"),
-            agent_kind: crate::types::AgentKind::OpenCode,
-            agent_mode: None,
-            default_prompt: Some("Check AGENTS.md for context.".to_string()),
-            review_prompt: None,
-            stack_review_prompt: None,
-            orchestrator_prompt: None,
-            setup_script: None,
-            teardown_script: None,
-            done_session_ttl: DEFAULT_DONE_SESSION_TTL,
-            debug: false,
-            auto_import_reviews: true,
-            auto_import_authored_prs: true,
-            agents_allowlist: None,
-            prune_threshold: crate::config::DEFAULT_PRUNE_THRESHOLD,
-            auto_prune_check_interval: crate::config::DEFAULT_AUTO_PRUNE_CHECK_INTERVAL,
-            keep_deleted_days: crate::config::DEFAULT_KEEP_DELETED_DAYS,
-            cloud_agents: false,
-            agent_launch: std::collections::HashMap::new(),
-        }
-    }
 
     fn test_app() -> App {
         let state = crate::config::AppState::default();
-        let mut app = App::new(test_config(), state);
+        // A project default prompt is set so the dialog tests catch it
+        // leaking into an issue's own prompt.
+        let config = AppConfig {
+            default_prompt: Some("Check AGENTS.md for context.".to_string()),
+            ..test_config()
+        };
+        let mut app = App::new(config, state);
         app.project_mut().available_agents = AgentKind::ALL.to_vec();
         app
-    }
-
-    fn test_issue(id: &str, column: Column) -> crate::types::Issue {
-        crate::types::Issue::new(
-            id,
-            format!("Test issue {}", id),
-            column,
-            crate::types::AgentKind::OpenCode,
-        )
-    }
-
-    fn test_issue_titled(id: &str, title: &str, column: Column) -> crate::types::Issue {
-        crate::types::Issue::new(id, title, column, crate::types::AgentKind::OpenCode)
     }
 
     fn stack_test_app(count: u32) -> App {
@@ -4228,7 +4124,6 @@ mod tests {
             identifier: identifier.to_string(),
             title: title.to_string(),
             url: format!("https://linear.app/test/issue/{}", identifier),
-            branch_name: format!("{}-slug", identifier.to_lowercase()),
             priority: 2,
             state_name: "In Progress".to_string(),
             team_key: "TEST".to_string(),
@@ -4243,7 +4138,7 @@ mod tests {
             vec![test_linear_issue("uuid-1", "TEST-1", "First issue")];
 
         let ctx = app.action_context();
-        app.open_linear_picker(&ctx);
+        app.open_import_picker(&ctx);
         assert_eq!(app.input_mode, crate::app::InputMode::LinearPicker);
 
         handle_action(&mut app, Action::LinearPickerSelect, &ctx, &test_channels());
@@ -4268,12 +4163,12 @@ mod tests {
         let ctx = app.action_context();
 
         // Import once
-        app.open_linear_picker(&ctx);
+        app.open_import_picker(&ctx);
         handle_action(&mut app, Action::LinearPickerSelect, &ctx, &test_channels());
         assert_eq!(app.project().issues.len(), 1);
 
         // Try to import again (should show issue but reject the import)
-        app.open_linear_picker(&ctx);
+        app.open_import_picker(&ctx);
 
         // The picker should still show the issue (visible but marked as imported)
         let filtered = app.filtered_linear_issues();
@@ -4294,7 +4189,7 @@ mod tests {
         ];
 
         let ctx = app.action_context();
-        app.open_linear_picker(&ctx);
+        app.open_import_picker(&ctx);
 
         // Type search
         handle_action(
@@ -4332,7 +4227,7 @@ mod tests {
         ];
 
         let ctx = app.action_context();
-        app.open_linear_picker(&ctx);
+        app.open_import_picker(&ctx);
         assert_eq!(app.linear_picker.as_ref().unwrap().selected, 0);
 
         handle_action(&mut app, Action::LinearPickerDown, &ctx, &test_channels());
@@ -4356,7 +4251,7 @@ mod tests {
         app.project_mut().live.linear_issues = vec![test_linear_issue("uuid-1", "TEST-1", "First")];
 
         let ctx = app.action_context();
-        app.open_linear_picker(&ctx);
+        app.open_import_picker(&ctx);
         handle_action(&mut app, Action::LinearPickerClose, &ctx, &test_channels());
 
         assert_eq!(app.input_mode, crate::app::InputMode::Normal);
@@ -4856,29 +4751,6 @@ mod tests {
     }
 
     #[test]
-    fn focus_right_moves_down_then_next_column() {
-        let mut app = app_with_issues();
-        assert_eq!(app.project().selected_column, 0);
-        assert_eq!(app.project().selected_row[0], 0);
-        // 2 issues in Todo: first FocusRight moves to row 1
-        act(&mut app, Action::FocusRight);
-        assert_eq!(app.project().selected_column, 0);
-        assert_eq!(app.project().selected_row[0], 1);
-        // At bottom of Todo: next FocusRight jumps to InProgress
-        act(&mut app, Action::FocusRight);
-        assert_eq!(app.project().selected_column, 1);
-    }
-
-    #[test]
-    fn focus_left_moves_up_then_prev_column() {
-        let mut app = app_with_issues();
-        app.project_mut().selected_column = 1;
-        // InProgress has 1 issue at row 0, so FocusLeft jumps to Todo
-        act(&mut app, Action::FocusLeft);
-        assert_eq!(app.project().selected_column, 0);
-    }
-
-    #[test]
     fn jump_column_right() {
         let mut app = app_with_issues();
         assert_eq!(app.project().selected_column, 0);
@@ -5288,8 +5160,10 @@ mod tests {
     }
 
     /// A project root with a real `main/` checkout and one worktree,
-    /// `bork-1-slug`, holding an uncommitted file.
-    fn project_with_dirty_worktree() -> (tempfile::TempDir, AppConfig) {
+    /// `bork-1-slug`, holding an uncommitted file, plus the issue that owns
+    /// it. The project name is unique, so the archive's session kill can't
+    /// hit a real session.
+    fn project_with_dirty_worktree() -> (tempfile::TempDir, AppConfig, Issue) {
         let root = tempfile::tempdir().unwrap();
         let main = root.path().join("main");
         std::fs::create_dir_all(&main).unwrap();
@@ -5316,26 +5190,18 @@ mod tests {
 
         let mut config = test_config();
         config.project_root = root.path().to_path_buf();
-        (root, config)
-    }
-
-    fn unique_session() -> String {
-        format!("bork-force-archive-test-{}", std::process::id())
+        config.project_name = format!("bork-force-archive-test-{}", std::process::id());
+        let mut issue = test_issue("bork-1", Column::InProgress);
+        issue.worktree = Some("bork-1-slug".into());
+        (root, config, issue)
     }
 
     #[test]
     fn archiving_a_dirty_worktree_offers_to_force_it() {
-        let (root, config) = project_with_dirty_worktree();
+        let (root, config, issue) = project_with_dirty_worktree();
         let project_id = root.path().to_path_buf();
 
-        let result = archive_to_result(
-            &config,
-            project_id.clone(),
-            "bork-1".into(),
-            &unique_session(),
-            Some("bork-1-slug"),
-            Removal::Safe,
-        );
+        let result = archive_issue_off_thread(&config, &project_id, &issue, Removal::Safe);
 
         assert!(result.issues_to_archive.is_empty());
         assert_eq!(result.force_archive_offers.len(), 1);
@@ -5348,17 +5214,11 @@ mod tests {
 
     #[test]
     fn a_forced_archive_discards_the_uncommitted_changes() {
-        let (root, config) = project_with_dirty_worktree();
+        let (root, config, issue) = project_with_dirty_worktree();
         let project_id = root.path().to_path_buf();
 
-        let result = archive_to_result(
-            &config,
-            project_id.clone(),
-            "bork-1".into(),
-            &unique_session(),
-            Some("bork-1-slug"),
-            Removal::ForceSkipTeardown,
-        );
+        let result =
+            archive_issue_off_thread(&config, &project_id, &issue, Removal::ForceSkipTeardown);
 
         assert_eq!(
             result.issues_to_archive,
@@ -5370,18 +5230,11 @@ mod tests {
 
     #[test]
     fn a_forced_archive_warns_about_a_teardown_it_went_past() {
-        let (root, mut config) = project_with_dirty_worktree();
+        let (root, mut config, issue) = project_with_dirty_worktree();
         config.teardown_script = Some("exit 3".into());
         let project_id = root.path().to_path_buf();
 
-        let result = archive_to_result(
-            &config,
-            project_id.clone(),
-            "bork-1".into(),
-            &unique_session(),
-            Some("bork-1-slug"),
-            Removal::Force,
-        );
+        let result = archive_issue_off_thread(&config, &project_id, &issue, Removal::Force);
 
         assert_eq!(result.message_kind, MessageKind::Warning);
         assert!(
@@ -6083,31 +5936,6 @@ mod tests {
 
     // --- Multi-project / sidebar tests ---
 
-    fn test_config_named(name: &str) -> AppConfig {
-        AppConfig {
-            project_name: name.to_string(),
-            project_root: PathBuf::from(format!("/tmp/test-{}", name)),
-            agent_kind: crate::types::AgentKind::OpenCode,
-            agent_mode: None,
-            default_prompt: None,
-            review_prompt: None,
-            stack_review_prompt: None,
-            orchestrator_prompt: None,
-            setup_script: None,
-            teardown_script: None,
-            done_session_ttl: DEFAULT_DONE_SESSION_TTL,
-            debug: false,
-            auto_import_reviews: true,
-            auto_import_authored_prs: true,
-            agents_allowlist: None,
-            prune_threshold: crate::config::DEFAULT_PRUNE_THRESHOLD,
-            auto_prune_check_interval: crate::config::DEFAULT_AUTO_PRUNE_CHECK_INTERVAL,
-            keep_deleted_days: crate::config::DEFAULT_KEEP_DELETED_DAYS,
-            cloud_agents: false,
-            agent_launch: std::collections::HashMap::new(),
-        }
-    }
-
     fn test_multi_app() -> App {
         let mut app = App::new(
             test_config_named("alpha"),
@@ -6167,7 +5995,6 @@ mod tests {
 
             assert_eq!(app.input_mode, InputMode::Sidebar);
             assert!(app.sidebar.as_ref().unwrap().visible);
-            assert!(app.sidebar.as_ref().unwrap().focused);
 
             // Background thread should send a ReloadResult
             let result = reload_rx.recv_timeout(std::time::Duration::from_secs(5));
@@ -6178,8 +6005,7 @@ mod tests {
     #[test]
     fn sidebar_navigation_wraps_around() {
         let mut app = test_multi_app();
-        app.sidebar.as_mut().unwrap().focused = true;
-        app.input_mode = InputMode::Sidebar;
+        open_sidebar(&mut app, 0);
 
         handle_sidebar(&mut app, Action::SidebarUp);
         assert_eq!(app.sidebar.as_ref().unwrap().selected, 2);
@@ -6235,7 +6061,6 @@ mod tests {
     fn open_sidebar(app: &mut App, selected: usize) {
         let sidebar = app.sidebar.as_mut().unwrap();
         sidebar.visible = true;
-        sidebar.focused = true;
         sidebar.selected = selected;
         app.input_mode = InputMode::Sidebar;
     }
@@ -6391,11 +6216,10 @@ mod tests {
             open_sidebar(&mut app, 1);
             let beta_id = app.projects[1].id();
             let (tx, _rx) = mpsc::channel();
-            let ctx = app.action_context();
 
             handle_sidebar(&mut app, Action::SidebarRemove);
             assert_eq!(app.input_mode, InputMode::Confirm);
-            handle_confirm(&mut app, Action::ConfirmYes, &ctx, &tx);
+            handle_confirm(&mut app, Action::ConfirmYes, &tx);
 
             assert_eq!(app.input_mode, InputMode::Sidebar);
             assert!(app.find_project(&beta_id).is_none());
@@ -6416,10 +6240,9 @@ mod tests {
             app.focused_swimlane = 2;
             open_sidebar(&mut app, 1);
             let (tx, _rx) = mpsc::channel();
-            let ctx = app.action_context();
 
             handle_sidebar(&mut app, Action::SidebarRemove);
-            handle_confirm(&mut app, Action::ConfirmYes, &ctx, &tx);
+            handle_confirm(&mut app, Action::ConfirmYes, &tx);
 
             assert_eq!(
                 app.sidebar.as_ref().unwrap().swimlanes,
@@ -6436,10 +6259,9 @@ mod tests {
         let mut app = test_multi_app();
         open_sidebar(&mut app, 1);
         let (tx, _rx) = mpsc::channel();
-        let ctx = app.action_context();
 
         handle_sidebar(&mut app, Action::SidebarRemove);
-        handle_confirm(&mut app, Action::ConfirmNo, &ctx, &tx);
+        handle_confirm(&mut app, Action::ConfirmNo, &tx);
 
         assert_eq!(app.input_mode, InputMode::Sidebar);
         assert_eq!(app.projects.len(), 3);
@@ -6625,9 +6447,7 @@ mod tests {
         assert_eq!(app.visible_swimlane_count(), 3);
 
         // Select beta in sidebar and press Enter
-        app.sidebar.as_mut().unwrap().selected = 1;
-        app.sidebar.as_mut().unwrap().focused = true;
-        app.input_mode = InputMode::Sidebar;
+        open_sidebar(&mut app, 1);
 
         let post = handle_sidebar(&mut app, Action::SidebarSelect);
         match post {
@@ -6789,6 +6609,44 @@ mod tests {
             assert!(c.status.is_none());
             assert_eq!(c.action, crate::prune::PruneAction::Keep);
         }
+        assert!(dialog.loading, "the missing statuses are being fetched");
+    }
+
+    #[test]
+    fn late_statuses_set_the_default_unless_the_row_was_touched() {
+        use crate::prune::PruneAction;
+        use crate::types::WorktreeStatus;
+
+        let (_dir, mut app) = test_app_with_worktrees(&["wt-1", "wt-2", "wt-3"]);
+        act(&mut app, Action::OpenPruneDialog);
+        act(&mut app, Action::PruneToggle);
+        act(&mut app, Action::PruneToggle);
+
+        let clean = WorktreeStatus {
+            staged: 0,
+            unstaged: 0,
+        };
+        let dirty = WorktreeStatus {
+            staged: 0,
+            unstaged: 2,
+        };
+        let dialog = app.prune_dialog.as_mut().unwrap();
+        dialog.apply_statuses(
+            [
+                ("wt-1".to_string(), clean),
+                ("wt-2".to_string(), clean),
+                ("wt-3".to_string(), dirty),
+            ]
+            .into_iter()
+            .collect(),
+        );
+
+        assert!(!dialog.loading);
+        let actions: Vec<PruneAction> = dialog.candidates.iter().map(|c| c.action).collect();
+        assert_eq!(
+            actions,
+            vec![PruneAction::Keep, PruneAction::Remove, PruneAction::Keep]
+        );
     }
 
     #[test]

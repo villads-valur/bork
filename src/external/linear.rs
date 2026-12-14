@@ -1,13 +1,15 @@
-use std::io::Write;
 use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 
 use crate::error::AppError;
+use crate::external::curl::{self, CurlConfig};
+use crate::external::run;
 use crate::types::{LinkedLinear, LinkedLinearProject};
 
 const API_ENDPOINT: &str = "https://api.linear.app/graphql";
 const API_KEY_ENV: &str = "LINEAR_API_KEY";
+const MAX_TIME_SECS: u32 = 30;
 
 #[derive(Debug, Clone)]
 pub struct LinearIssue {
@@ -15,8 +17,6 @@ pub struct LinearIssue {
     pub identifier: String,
     pub title: String,
     pub url: String,
-    #[allow(dead_code)] // Intended for prefilling worktree branch names on import
-    pub branch_name: String,
     pub priority: u8,
     pub state_name: String,
     pub team_key: String,
@@ -65,13 +65,7 @@ enum Transport {
 }
 
 fn cli_available() -> bool {
-    Command::new("linear")
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    run::stdout(linear_command().arg("--version")).is_ok()
 }
 
 fn api_key() -> Option<String> {
@@ -105,7 +99,7 @@ const POLL_QUERY: &str = concat!(
     "filter: { state: { type: { nin: [\"completed\", \"canceled\"] } } }, ",
     "first: 50, ",
     "orderBy: updatedAt",
-    ") { nodes { id identifier title url branchName priority ",
+    ") { nodes { id identifier title url priority ",
     "state { name } team { key } } } } ",
     "projects(",
     "filter: { status: { type: { nin: [\"completed\", \"canceled\"] } } }, ",
@@ -191,106 +185,39 @@ fn run_query(query: &str) -> Result<String, AppError> {
 }
 
 fn run_via_cli(query: &str) -> Result<String, AppError> {
-    let output = Command::new("linear")
-        .arg("api")
-        .arg(query)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| AppError::Linear(format!("failed to run linear cli: {e}")))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(AppError::Linear(format!(
-            "linear api failed: {}",
-            stderr.trim()
-        )));
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    run::stdout(linear_command().arg("api").arg(query))
+        .map_err(|error| AppError::Linear(error.describe("linear api failed")))
 }
 
-/// POST the query with `curl`, matching how bork reaches every other external
-/// service rather than pulling in an HTTP stack for one endpoint.
+/// A `linear` command that never reads the terminal.
+fn linear_command() -> Command {
+    let mut command = Command::new("linear");
+    command.stdin(Stdio::null());
+    command
+}
+
+/// POST the query through the shared curl client (`external::curl`), which
+/// keeps the API key out of the process table.
 ///
-/// The request is fed to curl as a config file on stdin: an `-H` argument would
-/// put the API key in the process table for anything running `ps` to read.
-///
-/// Deliberately no `--fail`: Linear returns auth and scope failures as a 4xx
-/// whose body still carries the GraphQL `errors` array, and `--fail` would
-/// discard that body, turning a precise message into an exit code.
-///
-/// The timeouts are load-bearing. One poll worker serves Linear for the whole
-/// session, so an unbounded request that never returns stops every later poll
-/// with the thread still alive and nothing on screen to say so.
+/// The HTTP status is deliberately ignored: Linear returns auth and scope
+/// failures as a 4xx whose body still carries the GraphQL `errors` array,
+/// and [`checked_response`] turns that into the precise message.
 fn run_via_api(key: &str, query: &str) -> Result<String, AppError> {
     let body = serde_json::json!({ "query": query }).to_string();
-
-    let mut child = Command::new("curl")
-        .args([
-            "--silent",
-            "--show-error",
-            "--connect-timeout",
-            "10",
-            "--max-time",
-            "30",
-            "--config",
-            "-",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| AppError::Linear(format!("failed to run curl: {e}")))?;
-
-    let config = curl_config(key, &body);
-    child
-        .stdin
-        .take()
-        .ok_or_else(|| AppError::Linear("curl stdin unavailable".to_string()))?
-        .write_all(config.as_bytes())
-        .map_err(|e| AppError::Linear(format!("failed to send request to curl: {e}")))?;
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| AppError::Linear(format!("curl failed: {e}")))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(AppError::Linear(format!(
-            "linear api request failed: {}",
-            stderr.trim()
-        )));
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    let response = curl::send(&curl_config(key, &body))
+        .map_err(|error| AppError::Linear(format!("linear api request failed: {error}")))?;
+    Ok(response.body)
 }
 
-/// A curl config file for one POST. Values are double-quoted, so backslashes
-/// and quotes inside the JSON body have to be escaped or curl truncates it.
+/// One POST as a curl config.
 ///
 /// The key goes in `Authorization` raw, with no `Bearer` prefix: that is the
 /// format Linear personal API keys use. OAuth tokens need `Bearer`, so this
 /// looks like an omission and is not.
-fn curl_config(key: &str, body: &str) -> String {
-    format!(
-        concat!(
-            "url = \"{}\"\n",
-            "request = \"POST\"\n",
-            "header = \"Authorization: {}\"\n",
-            "header = \"Content-Type: application/json\"\n",
-            "data = \"{}\"\n",
-        ),
-        API_ENDPOINT,
-        escape_for_config(key),
-        escape_for_config(body),
-    )
-}
-
-/// Escapes for curl's double-quoted config values. Assumes single-line input:
-/// a literal newline would end the value early. Safe here because the body is
-/// built by `serde_json`, which escapes newlines as `\n`.
-fn escape_for_config(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+fn curl_config(key: &str, body: &str) -> CurlConfig {
+    CurlConfig::new("POST", API_ENDPOINT, MAX_TIME_SECS)
+        .header(&format!("Authorization: {key}"))
+        .json_body(body)
 }
 
 /// Read issues out of a response body.
@@ -309,7 +236,6 @@ fn parse_issues(body: &str) -> Result<Vec<LinearIssue>, AppError> {
             identifier: node.identifier,
             title: node.title,
             url: node.url,
-            branch_name: node.branch_name.unwrap_or_default(),
             priority: node.priority,
             state_name: node.state.name,
             team_key: node.team.key,
@@ -403,8 +329,6 @@ struct IssueNode {
     identifier: String,
     title: String,
     url: String,
-    #[serde(rename = "branchName")]
-    branch_name: Option<String>,
     priority: u8,
     state: IssueState,
     team: IssueTeam,
@@ -514,19 +438,24 @@ mod tests {
     }
 
     #[test]
-    fn config_escapes_the_json_body() {
-        // curl reads double-quoted values, so an unescaped quote from the JSON
-        // body would truncate the request mid-query.
-        let config = curl_config("lin_api_key", r#"{"query":"{ viewer { id } }"}"#);
+    fn the_request_posts_the_query_with_the_raw_key() {
+        use crate::external::curl::tests::{config_text, parse_config};
+        let body = r#"{"query":"{ viewer { id } }"}"#;
+        let config = curl_config("lin_api_key", body);
 
-        assert!(config.contains(r#"data = "{\"query\":\"{ viewer { id } }\"}""#));
-        assert!(config.contains("header = \"Authorization: lin_api_key\""));
-        assert!(config.contains("request = \"POST\""));
-    }
-
-    #[test]
-    fn config_escapes_backslashes_before_quotes() {
-        assert_eq!(escape_for_config(r#"a\b"c"#), r#"a\\b\"c"#);
+        assert_eq!(
+            parse_config(&config_text(&config)),
+            [
+                ("url", "https://api.linear.app/graphql"),
+                ("request", "POST"),
+                ("max-time", "30"),
+                // No `Bearer`: personal API keys are sent as they are.
+                ("header", "Authorization: lin_api_key"),
+                ("header", "Content-Type: application/json"),
+                ("data-raw", body),
+            ]
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+        );
     }
 
     #[test]
@@ -543,14 +472,13 @@ mod tests {
     fn parse_reads_issues() {
         let body = r#"{"data":{"viewer":{"assignedIssues":{"nodes":[
             {"id":"abc","identifier":"ENG-1","title":"Fix it","url":"https://linear.app/x",
-             "branchName":"eng-1-fix-it","priority":2,"state":{"name":"In Progress"},
+             "priority":2,"state":{"name":"In Progress"},
              "team":{"key":"ENG"}}]}}}}"#;
 
         let issues = parse_issues(body).expect("should parse");
 
         assert_eq!(issues.len(), 1);
         assert_eq!(issues[0].identifier, "ENG-1");
-        assert_eq!(issues[0].branch_name, "eng-1-fix-it");
         assert_eq!(issues[0].state_name, "In Progress");
         assert_eq!(issues[0].team_key, "ENG");
     }
@@ -582,15 +510,6 @@ mod tests {
         for bad in ["ENG", "ENG-", "-1", "ENG-1\") { id } }", "eng 1-2"] {
             assert!(fetch_issue_link(bad).is_err(), "{bad}");
         }
-    }
-
-    #[test]
-    fn parse_defaults_a_missing_branch_name() {
-        let body = r#"{"data":{"viewer":{"assignedIssues":{"nodes":[
-            {"id":"abc","identifier":"ENG-1","title":"t","url":"u","branchName":null,
-             "priority":0,"state":{"name":"Todo"},"team":{"key":"ENG"}}]}}}}"#;
-
-        assert_eq!(parse_issues(body).unwrap()[0].branch_name, "");
     }
 
     #[test]

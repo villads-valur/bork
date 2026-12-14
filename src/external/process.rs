@@ -26,8 +26,8 @@ pub fn is_shell(command: &str) -> bool {
     SHELLS.contains(&command.trim_start_matches('-'))
 }
 
-#[cfg(not(test))]
-const TERM_GRACE: Duration = Duration::from_secs(2);
+/// How long a process gets to exit after SIGTERM before it is killed.
+pub(crate) const TERM_GRACE: Duration = Duration::from_secs(2);
 const KILL_GRACE: Duration = Duration::from_secs(1);
 
 /// Resolve the POSIX session IDs that own a tmux session's pane processes.
@@ -72,8 +72,10 @@ pub fn kill_session_survivors(_session_name: &str, process_sessions: &[i32]) {
 #[cfg(test)]
 pub fn kill_session_survivors(_session_name: &str, _process_sessions: &[i32]) {}
 
-/// SIGTERM each PID, wait up to `grace`, then SIGKILL survivors.
-fn terminate_pids(pids: &[i32], grace: Duration) {
+/// SIGTERM each PID, wait up to `grace` (normally [`TERM_GRACE`]), then
+/// SIGKILL survivors and give them a second to go. PIDs that are already
+/// gone are skipped. The one way bork stops a process it didn't spawn.
+pub(crate) fn terminate_pids(pids: &[i32], grace: Duration) {
     let mut alive: Vec<i32> = pids
         .iter()
         .copied()
@@ -105,7 +107,12 @@ fn wait_for_exit(alive: &mut Vec<i32>, budget: Duration) {
     }
 }
 
-/// Returns true if a process with this PID currently exists.
+/// Whether a process with this PID exists and we may signal it.
+///
+/// `kill(pid, 0)` checks without sending a signal. A process owned by
+/// another user reads as gone (EPERM), which is right for "can I stop it".
+/// `backup::archive` has its own stricter check for the opposite question
+/// ("is it safe to delete this pid's files").
 pub(crate) fn process_alive(pid: i32) -> bool {
     unsafe { libc::kill(pid, 0) == 0 }
 }
@@ -117,13 +124,9 @@ fn process_session_id(pid: i32) -> Option<i32> {
 
 #[cfg(not(test))]
 fn current_user_pids() -> Vec<i32> {
-    Command::new("ps")
-        .args(["-x", "-o", "pid="])
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| {
-            String::from_utf8_lossy(&output.stdout)
+    crate::external::run::stdout(Command::new("ps").args(["-x", "-o", "pid="]))
+        .map(|stdout| {
+            stdout
                 .lines()
                 .filter_map(|line| line.trim().parse().ok())
                 .collect()

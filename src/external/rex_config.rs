@@ -8,7 +8,9 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+
+use crate::external::rex;
+use crate::paths;
 
 const BEGIN: &str = "-- >>> bork (managed by `bork install`, edits are overwritten) >>>";
 const END: &str = "-- <<< bork <<<";
@@ -38,12 +40,7 @@ fn config_path() -> PathBuf {
     if let Some(path) = std::env::var_os("REX_CONFIG") {
         return PathBuf::from(path);
     }
-    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| ".".into())).join(".config")
-        });
-    config_dir.join("rex").join("init.lua")
+    paths::xdg_config_home().join("rex").join("init.lua")
 }
 
 /// Write the binding block when the `multiplexer` setting picks Rex and
@@ -83,7 +80,7 @@ pub fn install_board_binding() -> anyhow::Result<()> {
         fs::create_dir_all(parent)?;
     }
     crate::config::atomic_write(&path, updated.as_bytes())?;
-    reload();
+    rex::reload_config();
     println!(
         "  Rex Ctrl+q binding installed in {} (runs {})",
         path.display(),
@@ -97,13 +94,10 @@ pub fn install_board_binding() -> anyhow::Result<()> {
 /// Relative entries are skipped: Rex would resolve them against its own
 /// working directory.
 fn bork_on_path(paths: Option<std::ffi::OsString>) -> Option<PathBuf> {
-    use std::os::unix::fs::PermissionsExt;
     std::env::split_paths(&paths?)
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join("bork"))
-        .find(|path| {
-            fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
-        })
+        .find(|path| paths::is_executable(path))
 }
 
 /// Remove the binding block, if bork wrote one.
@@ -115,21 +109,10 @@ pub fn uninstall_board_binding() -> anyhow::Result<()> {
     let updated = without_block(&existing);
     if updated != existing {
         crate::config::atomic_write(&path, updated.as_bytes())?;
-        reload();
+        rex::reload_config();
         println!("  Rex Ctrl+q binding removed from {}", path.display());
     }
     Ok(())
-}
-
-/// Have a running Rex server pick up the change. Best effort: without a
-/// server, Rex reads the file when it starts.
-fn reload() {
-    let _ = Command::new("rex")
-        .args(["--autostart=false", "config", "reload"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
 }
 
 /// `config` with bork's block in it (replacing an older one), or `None`
