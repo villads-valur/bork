@@ -1582,6 +1582,26 @@ impl Project {
         self.live.frozen_worktree_branches.remove(worktree);
     }
 
+    /// Record a finished prune: the removed worktrees leave their issues
+    /// and the git poll cache.
+    pub fn apply_prune_outcome(&mut self, outcome: &crate::prune::PruneOutcome, now: u64) {
+        crate::prune::apply_outcome_to_issues(&mut self.issues, outcome, now);
+        for worktree in outcome.removed_worktrees() {
+            self.forget_worktree(worktree);
+        }
+        self.last_prune_at = Some(now);
+        self.mark_dirty();
+    }
+
+    /// Drop a removed worktree from the git poll cache. Until the next poll
+    /// the cache still lists it, and `auto_assign_worktrees` would hand it
+    /// straight back to its issue.
+    pub fn forget_worktree(&mut self, worktree: &str) {
+        self.live.worktree_statuses.remove(worktree);
+        self.live.worktree_branches.remove(worktree);
+        self.unfreeze_worktree_status(worktree);
+    }
+
     pub fn issues_needing_session_cleanup(&self, now: u64) -> Vec<usize> {
         self.issues
             .iter()
@@ -4940,6 +4960,35 @@ mod tests {
         let changed = app.project_mut().auto_assign_worktrees();
         assert!(!changed);
         assert!(app.project().issues[0].worktree.is_none());
+    }
+
+    #[test]
+    fn a_pruned_worktree_is_not_reassigned_from_the_stale_poll_cache() {
+        use crate::prune::{PruneOutcome, PruneResult, RemoveOutcome};
+
+        let mut issue = test_issue("bork-8", Column::InProgress);
+        issue.worktree = Some("bork-8-init-cli".into());
+        let mut app = test_app(vec![issue]);
+        let project = app.project_mut();
+        project
+            .live
+            .worktree_branches
+            .insert("bork-8-init-cli".into(), "bork-8/init-cli".into());
+        project.move_issue_to_column(0, Column::Done);
+
+        let outcome = PruneOutcome {
+            results: vec![PruneResult {
+                worktree: "bork-8-init-cli".into(),
+                outcome: RemoveOutcome::Removed,
+            }],
+        };
+        project.apply_prune_outcome(&outcome, 1_700_000_000);
+        project.auto_assign_worktrees();
+
+        let issue = &app.project().issues[0];
+        assert_eq!(issue.worktree, None);
+        assert_eq!(issue.pruned_at, Some(1_700_000_000));
+        assert_eq!(app.project().last_prune_at, Some(1_700_000_000));
     }
 
     #[test]
