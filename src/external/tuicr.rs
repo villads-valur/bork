@@ -1,20 +1,21 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::error::AppError;
-use crate::external::{mux, process};
+use crate::external::{mux, process, run};
 
 pub fn check_available() -> bool {
-    Command::new("tuicr")
-        .arg("--help")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
+    run::stdout(tuicr_command().arg("--help")).is_ok()
+}
+
+fn tuicr_command() -> Command {
+    let mut command = Command::new("tuicr");
+    crate::external::harden_command(&mut command);
+    command
 }
 
 const TUICR_WINDOW: &str = "tuicr";
@@ -131,17 +132,8 @@ pub struct DraftComments {
 /// Counts drafts across every persisted tuicr session. Only sessions tuicr
 /// reports as having comments are read.
 pub fn poll_drafts() -> Option<DraftComments> {
-    let mut command = Command::new("tuicr");
-    crate::external::harden_command(&mut command);
-    let output = command
-        .args(["review", "list", "--all"])
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let sessions: Vec<Value> = serde_json::from_slice(&output.stdout).ok()?;
+    let stdout = run::stdout(tuicr_command().args(["review", "list", "--all"])).ok()?;
+    let sessions: Vec<Value> = serde_json::from_str(&stdout).ok()?;
 
     let mut drafts = DraftComments::default();
     for session in &sessions {
@@ -240,6 +232,7 @@ mod tests {
     use crate::external::tmux;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
+    use std::process::Stdio;
 
     fn run_stack(input: &str, fail: bool) -> String {
         let dir = tempfile::tempdir().unwrap();
@@ -386,6 +379,13 @@ mod tests {
         assert_eq!(probes, 1);
     }
 
+    /// Not `bork-tuicr-…`: tmux matches `-t` by prefix, so the update tests'
+    /// `kill-session -t bork-tui` would kill such a session whenever it is
+    /// the only one that starts with `bork-tui`.
+    fn session_name(label: &str) -> String {
+        format!("review-test-{label}-{}", std::process::id())
+    }
+
     fn tuicr_windows(session: &str) -> usize {
         tmux::window_names(session)
             .iter()
@@ -400,7 +400,7 @@ mod tests {
             return;
         }
 
-        let session = format!("bork-tuicr-reopen-{}", std::process::id());
+        let session = session_name("reopen");
         let cwd = std::env::temp_dir();
         tmux::create_session(&session, &cwd).unwrap();
 
@@ -487,19 +487,16 @@ fn main() {
 
             let log = dir.path().join("launches");
             let release = dir.path().join("release-slow-shells");
-            let name = format!("bork-tuicr-{label}-{}", std::process::id());
+            let name = session_name(label);
             tmux::create_session(&name, dir.path()).unwrap();
             // A login shell would rebuild PATH from the system profile.
-            tmux::set_session_option(
-                &name,
-                "default-command",
-                &format!(
-                    "PATH='{}:/usr/bin:/bin' FAKE_TUICR_LOG='{}' FAKE_SHELL_RELEASE='{}' exec {shell}",
-                    bin.display(),
-                    log.display(),
-                    release.display()
-                ),
+            let default_command = format!(
+                "PATH='{}:/usr/bin:/bin' FAKE_TUICR_LOG='{}' FAKE_SHELL_RELEASE='{}' exec {shell}",
+                bin.display(),
+                log.display(),
+                release.display()
             );
+            tmux::set_options(&name, &[("default-command", &default_command)]);
             Self {
                 name,
                 log,
@@ -740,7 +737,7 @@ fn main() {
             return;
         }
 
-        let session = format!("bork-tuicr-review-session-{}", std::process::id());
+        let session = session_name("review-session");
         let cwd = std::env::temp_dir();
 
         let launched = launch_review_session(&session, &cwd, None);
@@ -760,7 +757,7 @@ fn main() {
             return;
         }
 
-        let session = format!("bork-tuicr-focus-{}", std::process::id());
+        let session = session_name("focus");
         let cwd = std::env::temp_dir();
         tmux::create_session(&session, &cwd).unwrap();
         tmux::create_window(&session, "terminal", &cwd).unwrap();

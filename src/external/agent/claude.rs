@@ -1,6 +1,7 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::external::hooks;
+use crate::paths;
 use crate::types::AgentMode;
 
 use super::{
@@ -81,7 +82,9 @@ impl AgentProvider for Claude {
     }
 
     fn has_session(&self, _project_root: &Path, session_id: &str) -> bool {
-        transcript_exists(&hooks::claude_config_dir().join("projects"), session_id).unwrap_or(true)
+        config_dir()
+            .and_then(|dir| transcript_exists(&dir.join("projects"), session_id))
+            .unwrap_or(true)
     }
 
     fn install_hooks(&self) -> anyhow::Result<()> {
@@ -90,6 +93,15 @@ impl AgentProvider for Claude {
 
     fn uninstall_hooks(&self) -> anyhow::Result<()> {
         hooks::uninstall_claude_hooks()
+    }
+}
+
+/// Claude's config dir: `CLAUDE_CONFIG_DIR` when set, else `~/.claude`.
+/// Holds its transcripts and the `settings.json` bork's hooks go in.
+pub(crate) fn config_dir() -> Option<PathBuf> {
+    match std::env::var_os("CLAUDE_CONFIG_DIR") {
+        Some(dir) if !dir.is_empty() => Some(PathBuf::from(dir)),
+        _ => Some(paths::home_dir()?.join(".claude")),
     }
 }
 
