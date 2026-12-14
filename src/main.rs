@@ -2897,6 +2897,10 @@ struct Tui {
     action_rx: mpsc::Receiver<ActionResult>,
     reload_tx: mpsc::Sender<ReloadResult>,
     reload_rx: mpsc::Receiver<ReloadResult>,
+    /// Worktree counts for the prune hint, from the threads `hint_at_prune`
+    /// starts.
+    prune_count_tx: mpsc::Sender<(ProjectId, usize)>,
+    prune_count_rx: mpsc::Receiver<(ProjectId, usize)>,
     needs_redraw: bool,
     /// A session an action result asked to show, opened once all results of
     /// the iteration are applied.
@@ -2919,6 +2923,7 @@ impl Tui {
     fn start(app: App, terminal: Terminal<CrosstermBackend<io::Stdout>>, lock_root: &Path) -> Self {
         let (action_tx, action_rx) = mpsc::channel::<ActionResult>();
         let (reload_tx, reload_rx) = mpsc::channel::<ReloadResult>();
+        let (prune_count_tx, prune_count_rx) = mpsc::channel();
         let shared = spawn_shared_workers(&app);
         let watchdog_lock_root = lock_root.to_path_buf();
         lock::spawn_signal_watchdog(shared.shutdown.clone(), move || {
@@ -2940,6 +2945,8 @@ impl Tui {
             action_rx,
             reload_tx,
             reload_rx,
+            prune_count_tx,
+            prune_count_rx,
             needs_redraw: true,
             pending_popup_session: None,
             last_linear_error: None,
@@ -3516,14 +3523,36 @@ impl Tui {
             self.poll_project_files();
         }
 
-        // A toast when a project has a lot of worktrees on disk and hasn't
-        // been prompted recently.
-        if let Some(msg) = maybe_auto_prune_message(&mut self.app) {
-            self.app.set_message(msg);
-            self.needs_redraw = true;
-        }
+        self.hint_at_prune();
 
         self.needs_redraw |= self.app.clear_expired_message();
+    }
+
+    /// A hint when a project has a lot of worktrees on disk and hasn't been
+    /// told recently. The count reads the project folder, so it runs on its
+    /// own thread and the hint shows once the count is back.
+    fn hint_at_prune(&mut self) {
+        while let Ok((project_id, count)) = self.prune_count_rx.try_recv() {
+            let Some(project) = self.app.find_project(&project_id) else {
+                continue;
+            };
+            if let Some(hint) = auto_prune_hint(project, count) {
+                self.app.set_message(hint);
+                self.needs_redraw = true;
+            }
+        }
+
+        let due = auto_prune_checks_due(&mut self.app, Instant::now(), clock::unix_now());
+        if due.is_empty() {
+            return;
+        }
+        let tx = self.prune_count_tx.clone();
+        thread::spawn(move || {
+            for (project_id, project_root) in due {
+                let count = prune::discover_worktree_names(&project_root).len();
+                let _ = tx.send((project_id, count));
+            }
+        });
     }
 
     /// Picks up what `bork backup` and `bork update --check` wrote from
@@ -3622,21 +3651,18 @@ fn pop_kitty_flags<W: io::Write>(out: &mut W) {
     let _ = execute!(out, PopKeyboardEnhancementFlags);
 }
 
-/// Check every visible project for a worktree count above its prune threshold
-/// and return a single toast string suggesting a prune (taking the first
-/// project that qualifies). Runs every tick, so the cheap timestamp gates
-/// come first; `last_auto_prune_check` is stamped on every real check, which
-/// throttles both the counting work and the toast to once per gap.
-fn maybe_auto_prune_message(app: &mut app::App) -> Option<String> {
-    let now_inst = std::time::Instant::now();
-    let now_secs = clock::unix_now();
-
+/// The projects whose worktrees should be counted against their prune
+/// threshold now, with the root to count in. Runs every tick, so it only
+/// compares timestamps. `last_auto_prune_check` is stamped on each project
+/// returned, which throttles both the count and the hint to once per gap.
+fn auto_prune_checks_due(app: &mut App, now: Instant, now_secs: u64) -> Vec<(ProjectId, PathBuf)> {
+    let mut due = Vec::new();
     for project in &mut app.projects {
         if project.config.prune_threshold == 0 {
             continue;
         }
         if let Some(prev) = project.last_auto_prune_check {
-            if now_inst.duration_since(prev) < PRUNE_PROMPT_MIN_GAP {
+            if now.duration_since(prev) < PRUNE_PROMPT_MIN_GAP {
                 continue;
             }
         }
@@ -3646,17 +3672,23 @@ fn maybe_auto_prune_message(app: &mut app::App) -> Option<String> {
                 continue;
             }
         }
-        project.last_auto_prune_check = Some(now_inst);
-        let count = prune::discover_worktree_names(&project.config.project_root).len();
-        if (count as u64) < project.config.prune_threshold {
-            continue;
-        }
-        return Some(format!(
-            "{} ({} worktrees): press W to prune",
-            project.config.project_name, count
-        ));
+        project.last_auto_prune_check = Some(now);
+        due.push((project.id(), project.config.project_root.clone()));
     }
-    None
+    due
+}
+
+/// The status bar hint for a project with `count` worktrees on disk, if
+/// that reaches its prune threshold.
+fn auto_prune_hint(project: &Project, count: usize) -> Option<String> {
+    let threshold = project.config.prune_threshold;
+    if threshold == 0 || (count as u64) < threshold {
+        return None;
+    }
+    Some(format!(
+        "{} ({} worktrees): press W to prune",
+        project.config.project_name, count
+    ))
 }
 
 /// RAII guard that pauses worker polling for its lifetime. Used while the
@@ -3985,6 +4017,58 @@ mod tests {
         app.focused_project = web.clone();
         assert!(shown_boards(&app).contains(&web));
         assert!(shown_boards(&app).contains(&api));
+    }
+
+    #[test]
+    fn a_project_is_due_for_a_worktree_count_once_per_gap() {
+        let mut app = App::new(test_support::test_config(), config::AppState::default());
+        let id = app.focused_project.clone();
+        let root = app.project().config.project_root.clone();
+        let start = Instant::now();
+
+        assert_eq!(
+            auto_prune_checks_due(&mut app, start, 1_000),
+            [(id.clone(), root.clone())]
+        );
+        let soon = start + PRUNE_PROMPT_MIN_GAP - Duration::from_secs(1);
+        assert_eq!(auto_prune_checks_due(&mut app, soon, 1_000), []);
+        assert_eq!(
+            auto_prune_checks_due(&mut app, start + PRUNE_PROMPT_MIN_GAP, 1_000),
+            [(id, root)]
+        );
+    }
+
+    #[test]
+    fn no_worktree_count_right_after_a_prune_or_with_the_hint_turned_off() {
+        let mut app = App::new(test_support::test_config(), config::AppState::default());
+        let interval = app.project().config.auto_prune_check_interval;
+        app.project_mut().last_prune_at = Some(1_000);
+        let now = Instant::now();
+
+        assert_eq!(
+            auto_prune_checks_due(&mut app, now, 1_000 + interval - 1),
+            []
+        );
+        assert_eq!(
+            auto_prune_checks_due(&mut app, now, 1_000 + interval).len(),
+            1
+        );
+
+        app.project_mut().last_auto_prune_check = None;
+        app.project_mut().config.prune_threshold = 0;
+        assert_eq!(auto_prune_checks_due(&mut app, now, 1_000 + interval), []);
+    }
+
+    #[test]
+    fn the_prune_hint_shows_from_the_threshold_up() {
+        let mut project = Project::new(test_support::test_config(), config::AppState::default());
+        project.config.prune_threshold = 5;
+
+        assert_eq!(auto_prune_hint(&project, 4), None);
+        assert_eq!(
+            auto_prune_hint(&project, 5).as_deref(),
+            Some("bork (5 worktrees): press W to prune")
+        );
     }
 
     #[test]
