@@ -2874,8 +2874,22 @@ pub fn delete_issue_from_app(
     Some(entry)
 }
 
+fn launch_session(
+    issue: &Issue,
+    config: &AppConfig,
+) -> Result<agent::LaunchOutcome, crate::error::AppError> {
+    // A real launch would run the test binary in a tmux pane and leave the
+    // session behind.
+    if cfg!(test) {
+        return Err(crate::error::AppError::Tmux(
+            "sessions are not launched under test".to_string(),
+        ));
+    }
+    agent::launch_session(issue, config)
+}
+
 fn launch_and_report(issue: Issue, config: AppConfig) -> ActionResult {
-    match agent::launch_session(&issue, &config) {
+    match launch_session(&issue, &config) {
         Ok(outcome) => launch_result(issue, outcome),
         Err(e) => ActionResult {
             message: format!("Failed to launch: {e}"),

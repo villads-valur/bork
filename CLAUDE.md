@@ -239,6 +239,7 @@ XDG_CONFIG_HOME=/tmp/bork-sandbox/xdg <worktree>/target/debug/bork issue create 
 
 - External commands: run them through `external::run` (`run::stdout` to capture, `run::status` when the command owns the terminal or streams to the user), normally via the tool's wrapper: `external::git_stdout(dir, args)`, `github::gh_graphql`, tmux's `tmux_run`/`tmux_stdout`, `rex`. Don't write another `.output()` + status check + lossy decode, and word a failure with `RunError::describe`. Only a streaming child, an `exec`, or a caller that needs the exit code spawns by hand.
 - tmux is only spawned inside `external/tmux.rs`, so tests always hit the private `bork-test` server.
+- Every tmux `-t`/`-s` value that names a session goes through `tmux::exact_target` (`=name:`, `=name:window`). A plain name also matches a session that only starts with it (`bork-5` hits `bork-51`), and `=name` without the colon falls back to another session for window and pane commands.
 - HTTP goes through `external::curl` (`CurlConfig` + `curl::send`), never a hand-built curl argv.
 - `HOME` and `XDG_CONFIG_HOME` are read only in `paths.rs`. An agent's own dir comes from its provider (`agent::claude::config_dir()`, `agent::codex::codex_dir()`, `agent::pi::agent_dir()`, `agent::opencode::config_dir()`).
 - Vim-style navigation: h/j/k/l for column jumping and vertical movement
