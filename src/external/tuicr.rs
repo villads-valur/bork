@@ -324,10 +324,10 @@ mod tests {
         assert_eq!(windows, 1);
     }
 
-    /// A session whose new windows run a plain `/bin/sh` with a fake `tuicr`
-    /// on `PATH`. The fake is compiled rather than scripted because macOS
-    /// reports a script by its interpreter's name; it logs each launch's
-    /// arguments and stays in the foreground as `tuicr`, like the real one.
+    /// A session whose new windows have a fake `tuicr` on `PATH`. The fake is
+    /// compiled rather than scripted because macOS reports a script by its
+    /// interpreter's name; it logs each launch's arguments and stays in the
+    /// foreground as `tuicr`, like the real one.
     struct FakeTuicrSession {
         name: String,
         log: std::path::PathBuf,
@@ -345,28 +345,34 @@ fn main() {
 }
 "#;
 
-    impl FakeTuicrSession {
-        fn start(label: &str) -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let bin = dir.path().join("bin");
-            std::fs::create_dir_all(&bin).unwrap();
-            let source = dir.path().join("fake_tuicr.rs");
+    /// The directory holding the fake `tuicr`, compiled once per test run.
+    fn fake_tuicr_bin() -> &'static Path {
+        static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        BIN.get_or_init(|| {
+            let dir = tmux::test_scratch_dir().join("fake-tuicr");
+            std::fs::create_dir_all(&dir).unwrap();
+            let source = dir.join("fake_tuicr.rs");
             std::fs::write(&source, FAKE_TUICR).unwrap();
             let compiled = Command::new("rustc")
                 .arg("-o")
-                .arg(bin.join("tuicr"))
+                .arg(dir.join("tuicr"))
                 .arg(&source)
                 .status()
                 .unwrap();
             assert!(compiled.success());
+            dir
+        })
+    }
 
+    impl FakeTuicrSession {
+        fn start(label: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
             let log = dir.path().join("launches");
             let name = format!("bork-tuicr-{label}-{}", std::process::id());
             tmux::create_session(&name, dir.path()).unwrap();
-            // A login shell would rebuild PATH from the system profile.
             let default_command = format!(
                 "PATH='{}:/usr/bin:/bin' FAKE_TUICR_LOG='{}' exec /bin/sh",
-                bin.display(),
+                fake_tuicr_bin().display(),
                 log.display()
             );
             tmux::set_options(&name, &[("default-command", &default_command)]);

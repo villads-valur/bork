@@ -2871,8 +2871,24 @@ pub fn delete_issue_from_app(
     Some(entry)
 }
 
+#[cfg(not(test))]
+use agent::launch_session;
+
+/// Stubbed under test: a real launch types this binary's `issue launch` into
+/// a tmux pane, which under test is the test binary, so the pane would run
+/// part of the suite again.
+#[cfg(test)]
+fn launch_session(
+    _issue: &Issue,
+    _config: &AppConfig,
+) -> Result<agent::LaunchOutcome, crate::error::AppError> {
+    Err(crate::error::AppError::Tmux(
+        "agents are not launched in tests".to_string(),
+    ))
+}
+
 fn launch_and_report(issue: Issue, config: AppConfig) -> ActionResult {
-    match agent::launch_session(&issue, &config) {
+    match launch_session(&issue, &config) {
         Ok(outcome) => launch_result(issue, outcome),
         Err(e) => ActionResult {
             message: format!("Failed to launch: {e}"),
