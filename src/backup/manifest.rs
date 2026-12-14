@@ -241,14 +241,12 @@ fn default_branch(main: &Path, remotes: &[Remote]) -> Option<String> {
     if let Some(remote) = remote {
         let head_ref = format!("refs/remotes/{}/HEAD", remote.name);
         if let Ok(full) = git_stdout(main, &["symbolic-ref", "--short", &head_ref]) {
-            let full = full.trim();
             let prefix = format!("{}/", remote.name);
-            return Some(full.strip_prefix(&prefix).unwrap_or(full).to_string());
+            return Some(full.strip_prefix(&prefix).unwrap_or(&full).to_string());
         }
     }
     git_stdout(main, &["symbolic-ref", "--short", "HEAD"])
         .ok()
-        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
 }
 

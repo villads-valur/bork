@@ -462,16 +462,7 @@ fn tmux_batch(commands: &[Vec<&str>]) {
 }
 
 fn tmux_error(error: RunError, subcommand: &str, target: &str) -> AppError {
-    let message = match &error {
-        RunError::Spawn { .. } => error.to_string(),
-        RunError::Failed { stderr, .. } if stderr.is_empty() => {
-            format!("tmux {subcommand} failed for '{target}'")
-        }
-        RunError::Failed { stderr, .. } => {
-            format!("tmux {subcommand} failed for '{target}': {stderr}")
-        }
-    };
-    AppError::Tmux(message)
+    AppError::Tmux(error.describe(&format!("tmux {subcommand} failed for '{target}'")))
 }
 
 #[cfg(not(test))]

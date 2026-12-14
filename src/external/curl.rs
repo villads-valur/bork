@@ -3,9 +3,8 @@
 //!
 //! Everything about a request (URL, method, headers, credentials, body) goes
 //! to curl as a config file on stdin, so `ps` only ever shows the fixed
-//! [`CURL_ARGS`]. Build a [`CurlConfig`], pass it to [`run`], and read the
-//! answer with [`CurlOutput::into_response`]. No HTTP crate: this is the one
-//! way bork makes an HTTP request.
+//! [`CURL_ARGS`]. Build a [`CurlConfig`] and pass it to [`send`]. No HTTP
+//! crate: this is the one way bork makes an HTTP request.
 
 use std::fmt;
 use std::io::{self, Write};
@@ -111,10 +110,10 @@ fn escape_config_value(value: &str) -> String {
 
 /// What one curl run produced. `stdout` is the body followed by `\n` and the
 /// HTTP status, from `--write-out`.
-pub struct CurlOutput {
-    pub success: bool,
-    pub stdout: Vec<u8>,
-    pub stderr: Vec<u8>,
+struct CurlOutput {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
 }
 
 /// An HTTP response, whatever its status.
@@ -127,6 +126,8 @@ pub struct Response {
 /// Why a curl run gave no HTTP response.
 #[derive(Debug, PartialEq, Eq)]
 pub enum CurlError {
+    /// curl couldn't be run (not installed). Holds the reason.
+    Spawn(String),
     /// curl exited non-zero (no network, TLS failure, timeout). Holds its
     /// trimmed stderr.
     Failed(String),
@@ -137,6 +138,7 @@ pub enum CurlError {
 impl fmt::Display for CurlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            CurlError::Spawn(reason) => write!(f, "failed to run curl: {reason}"),
             CurlError::Failed(stderr) => f.write_str(stderr),
             CurlError::NoStatus => f.write_str("curl printed no HTTP status"),
         }
@@ -146,7 +148,7 @@ impl fmt::Display for CurlError {
 impl CurlOutput {
     /// Split the body from the status. An error status (4xx, 5xx) is still a
     /// response: the caller decides what it means.
-    pub fn into_response(self) -> Result<Response, CurlError> {
+    fn into_response(self) -> Result<Response, CurlError> {
         if !self.success {
             let stderr = String::from_utf8_lossy(&self.stderr);
             return Err(CurlError::Failed(stderr.trim().to_string()));
@@ -161,14 +163,20 @@ impl CurlOutput {
     }
 }
 
-/// Send the request in `config` with the system `curl`. `Err` means curl
-/// itself couldn't be run.
-pub fn run(config: &CurlConfig) -> io::Result<CurlOutput> {
-    run_program("curl", config)
+/// Send the request in `config` with the system `curl` and return the
+/// response, whatever its HTTP status.
+pub fn send(config: &CurlConfig) -> Result<Response, CurlError> {
+    send_with("curl", config)
+}
+
+fn send_with(program: &str, config: &CurlConfig) -> Result<Response, CurlError> {
+    run_program(program, config)
+        .map_err(|error| CurlError::Spawn(error.to_string()))?
+        .into_response()
 }
 
 /// Spawn `program` with the fixed argv and write the config to its stdin.
-pub(crate) fn run_program(program: &str, config: &CurlConfig) -> io::Result<CurlOutput> {
+fn run_program(program: &str, config: &CurlConfig) -> io::Result<CurlOutput> {
     let mut child = curl_command(program).spawn()?;
 
     // Dropping stdin after the write closes it, which is how curl knows the
@@ -422,10 +430,7 @@ pub(crate) mod tests {
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
         let config = CurlConfig::new("GET", "https://example.com/v1/me", 20).basic_user(SECRET);
-        let response = run_program(&script.to_string_lossy(), &config)
-            .unwrap()
-            .into_response()
-            .unwrap();
+        let response = send_with(&script.to_string_lossy(), &config).unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(response.body, "{\"ok\":true}");
 
@@ -440,9 +445,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_missing_curl_is_an_io_error() {
+    fn a_missing_curl_is_a_spawn_error() {
         let config = CurlConfig::new("GET", "https://example.com", 20);
-        let error = run_program("bork-no-such-curl", &config).err().unwrap();
-        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        let error = send_with("bork-no-such-curl", &config).unwrap_err();
+        assert!(matches!(error, CurlError::Spawn(_)), "{error:?}");
+        assert!(error.to_string().starts_with("failed to run curl: "));
     }
 }

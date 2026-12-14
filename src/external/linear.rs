@@ -4,7 +4,7 @@ use serde::Deserialize;
 
 use crate::error::AppError;
 use crate::external::curl::{self, CurlConfig};
-use crate::external::run::{self, RunError};
+use crate::external::run;
 use crate::types::{LinkedLinear, LinkedLinearProject};
 
 const API_ENDPOINT: &str = "https://api.linear.app/graphql";
@@ -185,12 +185,8 @@ fn run_query(query: &str) -> Result<String, AppError> {
 }
 
 fn run_via_cli(query: &str) -> Result<String, AppError> {
-    run::stdout(linear_command().arg("api").arg(query)).map_err(|error| {
-        AppError::Linear(match &error {
-            RunError::Spawn { source, .. } => format!("failed to run linear cli: {source}"),
-            RunError::Failed { stderr, .. } => format!("linear api failed: {stderr}"),
-        })
-    })
+    run::stdout(linear_command().arg("api").arg(query))
+        .map_err(|error| AppError::Linear(error.describe("linear api failed")))
 }
 
 /// A `linear` command that never reads the terminal.
@@ -208,9 +204,7 @@ fn linear_command() -> Command {
 /// and [`checked_response`] turns that into the precise message.
 fn run_via_api(key: &str, query: &str) -> Result<String, AppError> {
     let body = serde_json::json!({ "query": query }).to_string();
-    let response = curl::run(&curl_config(key, &body))
-        .map_err(|e| AppError::Linear(format!("failed to run curl: {e}")))?
-        .into_response()
+    let response = curl::send(&curl_config(key, &body))
         .map_err(|error| AppError::Linear(format!("linear api request failed: {error}")))?;
     Ok(response.body)
 }

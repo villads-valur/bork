@@ -340,12 +340,11 @@ fn get_worktree_status(worktree_path: &Path) -> Option<WorktreeStatus> {
 }
 
 fn get_branch_name(worktree_path: &Path) -> Option<String> {
-    let stdout = git_stdout(worktree_path, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
-    let branch = stdout.trim();
+    let branch = git_stdout(worktree_path, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
     if branch.is_empty() || branch == "HEAD" {
         None
     } else {
-        Some(branch.to_string())
+        Some(branch)
     }
 }
 

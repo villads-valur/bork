@@ -215,9 +215,9 @@ XDG_CONFIG_HOME=/tmp/bork-sandbox/xdg <worktree>/target/debug/bork issue create 
 
 ## Conventions
 
-- External commands: run them through `external::run` (`run::stdout` to capture, `run::status` when the command owns the terminal or streams to the user), normally via the tool's wrapper: `external::git_stdout(dir, args)`, `github::gh_graphql`, tmux's `tmux_run`/`tmux_stdout`, `rex`. Don't write another `.output()` + status check + lossy decode. Only a streaming child, an `exec`, or a caller that needs the exit code spawns by hand.
+- External commands: run them through `external::run` (`run::stdout` to capture, `run::status` when the command owns the terminal or streams to the user), normally via the tool's wrapper: `external::git_stdout(dir, args)`, `github::gh_graphql`, tmux's `tmux_run`/`tmux_stdout`, `rex`. Don't write another `.output()` + status check + lossy decode, and word a failure with `RunError::describe`. Only a streaming child, an `exec`, or a caller that needs the exit code spawns by hand.
 - tmux is only spawned inside `external/tmux.rs`, so tests always hit the private `bork-test` server.
-- HTTP goes through `external::curl` (`CurlConfig` + `curl::run`), never a hand-built curl argv.
+- HTTP goes through `external::curl` (`CurlConfig` + `curl::send`), never a hand-built curl argv.
 - `HOME` and `XDG_CONFIG_HOME` are read only in `paths.rs`. An agent's own dir comes from its provider (`agent::claude::config_dir()`, `agent::codex::codex_dir()`, `agent::pi::agent_dir()`, `agent::opencode::config_dir()`).
 - Vim-style navigation: h/j/k/l for column jumping and vertical movement
 - State: {project_root}/.bork/state.json (atomic writes via .tmp.{pid} + rename)

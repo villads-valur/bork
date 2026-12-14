@@ -32,7 +32,6 @@ pub fn poll_listening_ports(sessions: &HashSet<String>) -> HashMap<String, Vec<u
         return rex_listening_ports(sessions);
     }
 
-    // Only the sessions we care about.
     let mut session_panes = tmux::all_pane_pids();
     session_panes.retain(|session, _| sessions.contains(session));
     if session_panes.is_empty() {

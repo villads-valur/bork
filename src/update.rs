@@ -7,7 +7,7 @@ use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 
 use crate::clock::unix_now;
-use crate::external::run::{self, RunError};
+use crate::external::run;
 use crate::external::tmux::{self, BORK_TUI_SESSION};
 use crate::external::{gh_command, git_command, git_stdout, process};
 use crate::global_config;
@@ -296,12 +296,7 @@ fn local_origin_main_sha(repo: &Path) -> Option<String> {
 
 /// Run one step of the update with its output shown to the user.
 fn run_step(command: &mut Command, what: &str) -> anyhow::Result<()> {
-    run::status(command).map_err(|error| match error {
-        RunError::Spawn { source, .. } => {
-            anyhow::Error::new(source).context(format!("failed to run {what}"))
-        }
-        RunError::Failed { .. } => anyhow::anyhow!("{what} failed"),
-    })
+    run::status(command).map_err(|error| anyhow::anyhow!(error.describe(&format!("{what} failed"))))
 }
 
 pub fn run_update() -> anyhow::Result<()> {

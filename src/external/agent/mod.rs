@@ -13,7 +13,6 @@ use crate::types::{
     AgentKind, AgentMode, Issue, IssueKind, LinkedGithubPr, LinkedLinear, PrImportSource,
 };
 
-// The providers whose config dir `hooks.rs` installs into are visible to it.
 pub(crate) mod claude;
 pub(crate) mod codex;
 mod cursor;

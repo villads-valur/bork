@@ -12,6 +12,14 @@ pub fn unix_now() -> u64 {
         .as_secs()
 }
 
+/// Milliseconds since the Unix epoch, for comparing with timestamps that
+/// other tools report in milliseconds (Rex). Never persisted.
+pub fn unix_now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

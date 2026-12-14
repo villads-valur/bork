@@ -46,8 +46,9 @@ pub fn git_command() -> Command {
 /// worked: `.ok()` when a failure just means "unknown", `.is_ok()` for a
 /// yes/no, or keep the error for its message.
 pub fn git_stdout(dir: &Path, args: &[&str]) -> Result<String, RunError> {
-    let stdout = run::stdout(git_command().arg("-C").arg(dir).args(args))?;
-    Ok(stdout.trim_end().to_string())
+    let mut stdout = run::stdout(git_command().arg("-C").arg(dir).args(args))?;
+    stdout.truncate(stdout.trim_end().len());
+    Ok(stdout)
 }
 
 /// A `gh` command that can never hang on a credential prompt. Run it

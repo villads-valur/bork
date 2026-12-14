@@ -8,7 +8,13 @@ use crate::error::AppError;
 use crate::external::{mux, process, run};
 
 pub fn check_available() -> bool {
-    run::stdout(Command::new("tuicr").arg("--help")).is_ok()
+    run::stdout(tuicr_command().arg("--help")).is_ok()
+}
+
+fn tuicr_command() -> Command {
+    let mut command = Command::new("tuicr");
+    crate::external::harden_command(&mut command);
+    command
 }
 
 const TUICR_WINDOW: &str = "tuicr";
@@ -100,9 +106,7 @@ pub struct DraftComments {
 /// Counts drafts across every persisted tuicr session. Only sessions tuicr
 /// reports as having comments are read.
 pub fn poll_drafts() -> Option<DraftComments> {
-    let mut command = Command::new("tuicr");
-    crate::external::harden_command(&mut command);
-    let stdout = run::stdout(command.args(["review", "list", "--all"])).ok()?;
+    let stdout = run::stdout(tuicr_command().args(["review", "list", "--all"])).ok()?;
     let sessions: Vec<Value> = serde_json::from_str(&stdout).ok()?;
 
     let mut drafts = DraftComments::default();

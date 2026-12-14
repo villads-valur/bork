@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Condvar, Mutex};
 
@@ -146,17 +147,16 @@ fn get_repo_identity(main_worktree: &Path) -> Result<RepoIdentity, String> {
 
 /// Run `gh <args>` in `dir` and return its stdout. Pass the result to
 /// [`checked_gh_output`] for a one-line error.
-fn gh(dir: &Path, args: &[&str]) -> Result<String, RunError> {
+fn gh<S: AsRef<OsStr>>(dir: &Path, args: &[S]) -> Result<String, RunError> {
     run::stdout(crate::external::gh_command().args(args).current_dir(dir))
 }
 
 /// Turn a `gh` failure into one line for the status bar.
 fn checked_gh_output(result: Result<String, RunError>) -> Result<String, String> {
-    result.map_err(|error| match error {
+    result.map_err(|error| match &error {
         RunError::Spawn { source, .. } => format!("Could not run gh: {source}"),
-        RunError::Failed { stderr, .. } => stderr
-            .lines()
-            .next()
+        RunError::Failed { .. } => error
+            .first_stderr_line()
             .unwrap_or("GitHub request failed")
             .to_string(),
     })
@@ -175,25 +175,15 @@ fn gh_graphql(dir: &Path, query: &str, vars: &[(&str, &str)]) -> Result<String, 
 /// and still exits non-zero when it holds GraphQL errors, and the
 /// `RunError` keeps that body.
 fn gh_graphql_response(dir: &Path, query: &str, vars: &[(&str, &str)]) -> Result<String, RunError> {
-    let fields = graphql_fields(query, vars);
-    let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
-    gh(dir, &graphql_args(&fields))
-}
-
-/// The query and its variables as `name=value` fields.
-fn graphql_fields(query: &str, vars: &[(&str, &str)]) -> Vec<String> {
-    std::iter::once(("query", query))
-        .chain(vars.iter().copied())
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect()
+    gh(dir, &graphql_args(query, vars))
 }
 
 /// `-f` (not `-F`): every value is sent as a string, never read as a file
 /// or a number.
-fn graphql_args<'a>(fields: &[&'a str]) -> Vec<&'a str> {
-    let mut args = vec!["api", "graphql"];
-    for field in fields {
-        args.extend(["-f", field]);
+fn graphql_args(query: &str, vars: &[(&str, &str)]) -> Vec<String> {
+    let mut args = vec!["api".to_string(), "graphql".to_string()];
+    for (name, value) in std::iter::once(&("query", query)).chain(vars) {
+        args.extend(["-f".to_string(), format!("{name}={value}")]);
     }
     args
 }
@@ -838,7 +828,7 @@ pub fn fetch_user_prs(main_worktree: &Path) -> Result<Vec<PrStatus>, String> {
         }}"#
     );
 
-    let stdout = run_graphql_search(main_worktree, &query, &search_query)?;
+    let stdout = gh_graphql(main_worktree, &query, &[("search", &search_query)])?;
     Ok(parse_search_response(&stdout))
 }
 
@@ -859,19 +849,15 @@ pub fn fetch_review_requested_prs(main_worktree: &Path) -> Result<ReviewDiscover
         repo.owner, repo.name, user
     );
     let mut discovery =
-        fetch_review_pages(|query| run_graphql_search(main_worktree, query, &search))?;
+        fetch_review_pages(|query| gh_graphql(main_worktree, query, &[("search", &search)]))?;
     let reviewed = format!(
         "repo:{}/{} is:pr is:open reviewed-by:{} -author:{}",
         repo.owner, repo.name, user, user
     );
     discovery.changes_requested = fetch_changes_requested_pages(&user, |query| {
-        run_graphql_search(main_worktree, query, &reviewed)
+        gh_graphql(main_worktree, query, &[("search", &reviewed)])
     })?;
     Ok(discovery)
-}
-
-fn run_graphql_search(main_worktree: &Path, query: &str, search: &str) -> Result<String, String> {
-    gh_graphql(main_worktree, query, &[("search", search)])
 }
 
 fn fetch_changes_requested_pages(
@@ -1386,11 +1372,8 @@ mod tests {
 
     #[test]
     fn graphql_variables_are_passed_as_string_fields() {
-        let fields = graphql_fields("query { x }", &[("owner", "acme"), ("repo", "a=b c")]);
-        let fields: Vec<&str> = fields.iter().map(String::as_str).collect();
-
         assert_eq!(
-            graphql_args(&fields),
+            graphql_args("query { x }", &[("owner", "acme"), ("repo", "a=b c")]),
             [
                 "api",
                 "graphql",

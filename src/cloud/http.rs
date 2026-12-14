@@ -2,14 +2,13 @@
 //! (`external::curl`), which keeps the key out of the process table.
 
 use std::fmt;
-use std::io;
 
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 
 use super::auth::ApiKey;
 use super::CloudError;
-use crate::external::curl::{self, CurlConfig, CurlError, CurlOutput};
+use crate::external::curl::{self, CurlConfig, CurlError, Response};
 
 /// Fixed, not configurable: the key is only ever sent to this host.
 const BASE_URL: &str = "https://api.cursor.com";
@@ -18,9 +17,8 @@ const MAX_TIME_SECS: u32 = 20;
 
 const MAX_ERROR_BODY: usize = 200;
 
-/// Runs curl with a config on stdin. Swapped out in tests so nothing touches
-/// the network.
-pub type Transport = Box<dyn Fn(&CurlConfig) -> io::Result<CurlOutput> + Send>;
+/// Sends one request. Swapped out in tests so nothing touches the network.
+pub type Transport = Box<dyn Fn(&CurlConfig) -> Result<Response, CurlError> + Send>;
 
 /// The Cursor API, authenticated with one key.
 pub struct Client {
@@ -44,7 +42,7 @@ pub struct Me {
 
 impl Client {
     pub fn new(key: ApiKey) -> Self {
-        Self::with_transport(key, Box::new(curl::run))
+        Self::with_transport(key, Box::new(curl::send))
     }
 
     pub fn with_transport(key: ApiKey, transport: Transport) -> Self {
@@ -75,13 +73,10 @@ impl Client {
 
     fn request(&self, method: &str, path: &str, body: Option<&str>) -> Result<String, CloudError> {
         let config = curl_config(&self.key, method, &format!("{BASE_URL}{path}"), body);
-        let response = (self.transport)(&config)
-            .map_err(|e| CloudError::Transport(format!("failed to run curl: {e}")))?
-            .into_response()
-            .map_err(|error| match error {
-                CurlError::Failed(stderr) => CloudError::Transport(stderr),
-                CurlError::NoStatus => CloudError::Parse(error.to_string()),
-            })?;
+        let response = (self.transport)(&config).map_err(|error| match error {
+            CurlError::Spawn(_) | CurlError::Failed(_) => CloudError::Transport(error.to_string()),
+            CurlError::NoStatus => CloudError::Parse(error.to_string()),
+        })?;
 
         if (200..300).contains(&response.status) {
             return Ok(response.body);
@@ -163,13 +158,12 @@ pub(super) mod tests {
     pub fn fake(status: u16, body: &str) -> (Transport, Seen) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let recorder = Arc::clone(&seen);
-        let stdout = format!("{body}\n{status}").into_bytes();
+        let body = body.to_string();
         let transport: Transport = Box::new(move |config: &CurlConfig| {
             recorder.lock().unwrap().push(config_text(config));
-            Ok(CurlOutput {
-                success: true,
-                stdout: stdout.clone(),
-                stderr: Vec::new(),
+            Ok(Response {
+                status,
+                body: body.clone(),
             })
         });
         (transport, seen)
@@ -180,22 +174,16 @@ pub(super) mod tests {
         (Client::with_transport(test_key(SENTINEL), transport), seen)
     }
 
-    /// A client whose transport always returns `output`.
-    fn client_with(output: fn() -> io::Result<CurlOutput>) -> Client {
-        Client::with_transport(test_key(SENTINEL), Box::new(move |_| output()))
+    /// A client whose every request fails with `error`.
+    fn failing_with(error: fn() -> CurlError) -> Client {
+        Client::with_transport(test_key(SENTINEL), Box::new(move |_| Err(error())))
     }
 
     fn failing_client(stderr: &str) -> Client {
-        let stderr = stderr.as_bytes().to_vec();
+        let stderr = stderr.to_string();
         Client::with_transport(
             test_key(SENTINEL),
-            Box::new(move |_| {
-                Ok(CurlOutput {
-                    success: false,
-                    stdout: Vec::new(),
-                    stderr: stderr.clone(),
-                })
-            }),
+            Box::new(move |_| Err(CurlError::Failed(stderr.clone()))),
         )
     }
 
@@ -278,13 +266,7 @@ pub(super) mod tests {
 
     #[test]
     fn missing_status_line_is_a_parse_error() {
-        let client = client_with(|| {
-            Ok(CurlOutput {
-                success: true,
-                stdout: b"garbage".to_vec(),
-                stderr: Vec::new(),
-            })
-        });
+        let client = failing_with(|| CurlError::NoStatus);
         assert!(matches!(client.me().unwrap_err(), CloudError::Parse(_)));
     }
 
@@ -299,7 +281,7 @@ pub(super) mod tests {
 
     #[test]
     fn missing_curl_is_a_transport_error() {
-        let client = client_with(|| Err(io::Error::new(io::ErrorKind::NotFound, "No such file")));
+        let client = failing_with(|| CurlError::Spawn("No such file".into()));
         assert!(matches!(client.me().unwrap_err(), CloudError::Transport(_)));
     }
 

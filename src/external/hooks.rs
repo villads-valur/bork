@@ -237,7 +237,7 @@ pub(crate) fn uninstall_opencode_plugin() -> anyhow::Result<()> {
 
 /// Pi loads extensions from `<PI_CODING_AGENT_DIR or ~/.pi/agent>/extensions/`.
 fn pi_extension_path() -> anyhow::Result<PathBuf> {
-    Ok(agent_dir(pi::agent_dir(), "Pi")?
+    Ok(require_dir(pi::agent_dir(), "Pi")?
         .join("extensions")
         .join("bork-status.ts"))
 }
@@ -245,7 +245,7 @@ fn pi_extension_path() -> anyhow::Result<PathBuf> {
 /// An agent's own dir, from its provider. Without a home dir there is
 /// nowhere to install into, which is an error rather than a path relative
 /// to the cwd.
-fn agent_dir(dir: Option<PathBuf>, agent: &str) -> anyhow::Result<PathBuf> {
+fn require_dir(dir: Option<PathBuf>, agent: &str) -> anyhow::Result<PathBuf> {
     dir.with_context(|| format!("can't locate {agent}'s config dir: HOME is not set"))
 }
 
@@ -277,15 +277,15 @@ pub(crate) fn uninstall_pi_extension() -> anyhow::Result<()> {
 }
 
 fn claude_settings_path() -> anyhow::Result<PathBuf> {
-    Ok(agent_dir(claude::config_dir(), "Claude Code")?.join("settings.json"))
+    Ok(require_dir(claude::config_dir(), "Claude Code")?.join("settings.json"))
 }
 
 fn codex_hooks_path() -> anyhow::Result<PathBuf> {
-    Ok(agent_dir(codex::codex_dir(), "Codex")?.join("hooks.json"))
+    Ok(require_dir(codex::codex_dir(), "Codex")?.join("hooks.json"))
 }
 
 fn codex_config_path() -> anyhow::Result<PathBuf> {
-    Ok(agent_dir(codex::codex_dir(), "Codex")?.join("config.toml"))
+    Ok(require_dir(codex::codex_dir(), "Codex")?.join("config.toml"))
 }
 
 // --- Shared hooks helpers ---

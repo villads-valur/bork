@@ -502,7 +502,6 @@ fn spawn_pr_poll_worker(
     thread::spawn(move || {
         let remote =
             external::git_stdout(&main_worktree, &["config", "--get", "remote.origin.url"])
-                .map(|url| url.trim().to_string())
                 .unwrap_or_default();
         let cache_path = main_worktree
             .parent()

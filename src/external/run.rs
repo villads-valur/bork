@@ -64,6 +64,20 @@ impl RunError {
             None => self.to_string(),
         }
     }
+
+    /// The error as a message that says what was being done: `failure`
+    /// ("tmux kill-session failed for 'x'") followed by stderr when there is
+    /// some. A program that couldn't start is named instead.
+    ///
+    /// Use when mapping to a tool's own error type, so every tool words a
+    /// failure the same way.
+    pub fn describe(&self, failure: &str) -> String {
+        match self {
+            RunError::Spawn { .. } => self.to_string(),
+            RunError::Failed { stderr, .. } if stderr.is_empty() => failure.to_string(),
+            RunError::Failed { stderr, .. } => format!("{failure}: {stderr}"),
+        }
+    }
 }
 
 impl fmt::Display for RunError {
@@ -172,6 +186,23 @@ mod tests {
         let error = stdout(&mut sh("exit 1")).unwrap_err();
         assert_eq!(error.first_stderr_line(), None);
         assert_eq!(error.to_string(), "sh failed");
+    }
+
+    #[test]
+    fn describe_says_what_failed_and_adds_stderr_when_there_is_some() {
+        let silent = stdout(&mut sh("exit 1")).unwrap_err();
+        assert_eq!(silent.describe("sync failed"), "sync failed");
+
+        let loud = stdout(&mut sh("echo ' no remote ' >&2; exit 1")).unwrap_err();
+        assert_eq!(loud.describe("sync failed"), "sync failed: no remote");
+
+        let missing = stdout(&mut Command::new("bork-no-such-program")).unwrap_err();
+        assert!(
+            missing
+                .describe("sync failed")
+                .starts_with("failed to run bork-no-such-program: "),
+            "{missing}"
+        );
     }
 
     #[test]
