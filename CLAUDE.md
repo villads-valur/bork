@@ -67,7 +67,7 @@ src/
 ├── types.rs          # Domain types (Issue, Column, AgentKind, IssueKind, PrStatus, etc.)
 ├── error.rs          # Error types
 ├── init.rs           # `bork init` subcommand (clone repo, scaffold .bork/ directory)
-├── lock.rs           # Single-instance PID file lock + signal handlers (SIGTERM, SIGHUP)
+├── lock.rs           # Single-instance PID file lock + signal handlers (SIGTERM, SIGHUP) + watchdog that exits when the event loop is stuck on a hung-up terminal
 ├── worktree.rs       # `bork worktree` subcommand (create git worktree, register with state)
 ├── issue_plan.rs     # Save an issue's plan before its worktree is removed; drop `plans/<id>/` on purge
 ├── backup/           # Backups (library; `bork backup` CLI in main.rs is a thin layer)

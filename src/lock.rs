@@ -4,8 +4,11 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
+use std::thread;
+use std::time::{Duration, Instant};
 
 static SIGNAL_RECEIVED: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// Held for the lifetime of the process; dropping it releases the flock.
 static LOCK_FILE: Mutex<Option<File>> = Mutex::new(None);
@@ -30,6 +33,60 @@ pub fn install_signal_handlers() {
 
 extern "C" fn signal_handler(_sig: libc::c_int) {
     SIGNAL_RECEIVED.store(true, Ordering::Relaxed);
+}
+
+/// The event loop calls this once it has stopped and is shutting down.
+pub fn mark_shutdown_started() {
+    SHUTDOWN_STARTED.store(true, Ordering::Relaxed);
+}
+
+/// How long the event loop gets to react to a signal. It checks the flag
+/// every 50ms tick, so a miss this long means it's stuck.
+const SIGNAL_GRACE: Duration = Duration::from_secs(2);
+const WATCHDOG_POLL: Duration = Duration::from_millis(250);
+
+/// Run `on_stuck` if a signal arrives and the event loop never reacts to it.
+///
+/// When the terminal goes away (tmux session killed, window closed),
+/// crossterm's `event::poll` spins forever on the hung-up tty and never
+/// returns to the loop. The process would then keep a core busy and keep its
+/// workers polling, with nobody draining their results.
+pub fn spawn_signal_watchdog(on_stuck: impl FnOnce() + Send + 'static) {
+    thread::spawn(move || {
+        let stuck = wait_for_stuck_loop(
+            signal_received,
+            || SHUTDOWN_STARTED.load(Ordering::Relaxed),
+            SIGNAL_GRACE,
+            WATCHDOG_POLL,
+        );
+        if stuck {
+            on_stuck();
+        }
+    });
+}
+
+/// Blocks until a signal arrived. Returns true when the loop then failed to
+/// start its shutdown within `grace`, false when it did.
+fn wait_for_stuck_loop(
+    signalled: impl Fn() -> bool,
+    shutdown_started: impl Fn() -> bool,
+    grace: Duration,
+    poll: Duration,
+) -> bool {
+    while !signalled() {
+        if shutdown_started() {
+            return false;
+        }
+        thread::sleep(poll);
+    }
+    let signalled_at = Instant::now();
+    while signalled_at.elapsed() < grace {
+        if shutdown_started() {
+            return false;
+        }
+        thread::sleep(poll.min(grace));
+    }
+    !shutdown_started()
 }
 
 fn lock_path(lock_dir: &Path) -> PathBuf {
@@ -97,4 +154,29 @@ fn read_pid_from_file(file: &mut File) -> Option<u32> {
     let mut buf = String::new();
     file.read_to_string(&mut buf).ok()?;
     buf.trim().parse::<u32>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GRACE: Duration = Duration::from_millis(40);
+    const POLL: Duration = Duration::from_millis(5);
+
+    #[test]
+    fn loop_that_ignores_a_signal_is_reported_stuck() {
+        assert!(wait_for_stuck_loop(|| true, || false, GRACE, POLL));
+    }
+
+    #[test]
+    fn loop_that_shuts_down_after_a_signal_is_not_stuck() {
+        let signalled_at = Instant::now();
+        let shutting_down = || signalled_at.elapsed() >= Duration::from_millis(10);
+        assert!(!wait_for_stuck_loop(|| true, shutting_down, GRACE, POLL));
+    }
+
+    #[test]
+    fn normal_quit_without_a_signal_is_not_stuck() {
+        assert!(!wait_for_stuck_loop(|| false, || true, GRACE, POLL));
+    }
 }
