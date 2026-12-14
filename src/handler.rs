@@ -1009,7 +1009,7 @@ fn handle_normal(
         }
 
         Action::OpenReview | Action::OpenReviewPR => {
-            if !app.context_project(ctx).tuicr_available {
+            if !app.tools.tuicr {
                 return PostAction::None;
             }
             let Some(issue) = app.context_project(ctx).selected_issue(&q) else {
@@ -2187,7 +2187,7 @@ fn open_pr_group(
         spawn_open_prs(app, ch, cwd, numbers, String::new());
         return PostAction::None;
     }
-    if !project.tuicr_available {
+    if !app.tools.tuicr {
         app.set_warning("tuicr is not installed");
         return PostAction::None;
     }
@@ -4416,7 +4416,7 @@ mod tests {
     #[test]
     fn pr_review_without_an_open_pr_warns_instead_of_opening_the_local_review() {
         let mut app = test_app();
-        app.project_mut().tuicr_available = true;
+        app.tools.tuicr = true;
         app.project_mut().issues.push(crate::types::Issue {
             worktree: Some("main".to_string()),
             ..test_issue_titled("bork-1", "Work", Column::Todo)
@@ -4501,7 +4501,7 @@ mod tests {
     #[test]
     fn linear_picker_import_creates_issue_in_todo() {
         let mut app = test_app();
-        app.project_mut().linear_available = true;
+        app.tools.linear = true;
         app.project_mut().live.linear_issues =
             vec![test_linear_issue("uuid-1", "TEST-1", "First issue")];
 
@@ -4524,7 +4524,7 @@ mod tests {
     #[test]
     fn linear_picker_import_rejects_duplicate() {
         let mut app = test_app();
-        app.project_mut().linear_available = true;
+        app.tools.linear = true;
         app.project_mut().live.linear_issues =
             vec![test_linear_issue("uuid-1", "TEST-1", "First issue")];
 
@@ -4550,7 +4550,7 @@ mod tests {
     #[test]
     fn linear_picker_search_filters_issues() {
         let mut app = test_app();
-        app.project_mut().linear_available = true;
+        app.tools.linear = true;
         app.project_mut().live.linear_issues = vec![
             test_linear_issue("uuid-1", "TEST-1", "Login page"),
             test_linear_issue("uuid-2", "TEST-2", "Dashboard bug"),
@@ -4587,7 +4587,7 @@ mod tests {
     #[test]
     fn linear_picker_navigation() {
         let mut app = test_app();
-        app.project_mut().linear_available = true;
+        app.tools.linear = true;
         app.project_mut().live.linear_issues = vec![
             test_linear_issue("uuid-1", "TEST-1", "First"),
             test_linear_issue("uuid-2", "TEST-2", "Second"),
@@ -4615,7 +4615,7 @@ mod tests {
     #[test]
     fn linear_picker_close_restores_normal() {
         let mut app = test_app();
-        app.project_mut().linear_available = true;
+        app.tools.linear = true;
         app.project_mut().live.linear_issues = vec![test_linear_issue("uuid-1", "TEST-1", "First")];
 
         let ctx = app.action_context();
@@ -4634,7 +4634,7 @@ mod tests {
     #[test]
     fn edit_dialog_with_linear_tabs_through_and_wraps() {
         let mut app = test_app();
-        app.project_mut().linear_available = true;
+        app.tools.linear = true;
 
         app.project_mut()
             .issues
@@ -4660,7 +4660,7 @@ mod tests {
     #[test]
     fn edit_dialog_with_linear_tab_wraps_without_issues_loaded() {
         let mut app = test_app();
-        app.project_mut().linear_available = true;
+        app.tools.linear = true;
         // No linear issues loaded
         app.project_mut().live.linear_issues = vec![];
 
@@ -4700,7 +4700,7 @@ mod tests {
     #[test]
     fn projects_field_shows_why_nothing_can_be_attached() {
         let mut app = test_app();
-        app.project_mut().linear_available = true;
+        app.tools.linear = true;
         app.project_mut().live.linear_error = Some("linear api failed: no API key".into());
         let mut issue = test_issue_titled("bork-1", "Orchestrate", Column::Todo);
         let _ = issue.set_kind(IssueKind::Orchestrator);
@@ -4722,7 +4722,7 @@ mod tests {
     #[test]
     fn projects_field_opens_picker_on_projects_tab() {
         let mut app = test_app();
-        app.project_mut().linear_available = true;
+        app.tools.linear = true;
         app.project_mut().live.linear_issues = vec![test_linear_issue("uuid-1", "TEST-1", "First")];
         app.project_mut().live.linear_projects = vec![LinearProject {
             id: "proj-1".into(),
@@ -4761,7 +4761,7 @@ mod tests {
     #[test]
     fn edit_dialog_with_linear_shift_enter_submits_from_any_field() {
         let mut app = test_app();
-        app.project_mut().linear_available = true;
+        app.tools.linear = true;
 
         app.project_mut()
             .issues
@@ -6722,7 +6722,7 @@ mod tests {
     #[test]
     fn closing_everything_drops_the_dialog_under_an_attach_picker() {
         let mut app = test_app();
-        app.project_mut().linear_available = true;
+        app.tools.linear = true;
         app.project_mut().live.linear_issues = vec![test_linear_issue("uuid-1", "TEST-1", "First")];
         let ctx = app.action_context();
         app.open_dialog(&ctx);
