@@ -339,7 +339,8 @@ fn render_right_indicators(frame: &mut Frame, app: &App, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppConfig, AppState};
+    use crate::config::AppState;
+    use crate::test_support::test_config;
 
     fn footer_row(app: &App, width: u16) -> String {
         crate::ui::test_screen(width, 1, |frame| render_footer(frame, app, frame.area())).remove(0)
@@ -347,7 +348,7 @@ mod tests {
 
     #[test]
     fn right_aligned_content_does_not_move_when_the_spinner_starts() {
-        let mut app = App::new(AppConfig::default(), AppState::default());
+        let mut app = App::new(test_config(), AppState::default());
         app.update_available = true;
         let idle = footer_row(&app, 120);
         let notice = idle.find("\u{2191} Update Available").unwrap();
@@ -362,7 +363,7 @@ mod tests {
 
     #[test]
     fn footer_hints_use_the_shared_key_format() {
-        let app = App::new(AppConfig::default(), AppState::default());
+        let app = App::new(test_config(), AppState::default());
         let row = footer_row(&app, 120);
         assert!(row.starts_with(" h/l:focus  j/k:nav  Enter:open"), "{row}");
     }

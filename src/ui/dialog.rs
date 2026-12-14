@@ -408,8 +408,9 @@ fn render_tag_field(
 mod tests {
     use super::*;
     use crate::app::DialogState;
-    use crate::config::{AppConfig, AppState};
-    use crate::types::{AgentKind, Column, Issue, LinkedGithubPr};
+    use crate::config::AppState;
+    use crate::test_support::{test_config, test_issue_titled};
+    use crate::types::{AgentKind, Column, LinkedGithubPr};
 
     fn row_of(width: u16, draw: impl FnOnce(&mut Frame, Rect)) -> String {
         let row = crate::ui::test_screen(width, 1, |frame| draw(frame, frame.area())).remove(0);
@@ -529,7 +530,7 @@ mod tests {
     }
 
     fn app_with_dialog(dialog: DialogState) -> App {
-        let mut app = App::new(AppConfig::default(), AppState::default());
+        let mut app = App::new(test_config(), AppState::default());
         app.dialog = Some(dialog);
         app
     }
@@ -570,7 +571,7 @@ mod tests {
 
     #[test]
     fn edit_dialog_shows_the_issue_fields() {
-        let mut issue = Issue::new("bork-1", "Existing title", Column::Todo, AgentKind::Claude);
+        let mut issue = test_issue_titled("bork-1", "Existing title", Column::Todo);
         issue.prompt = Some("Do the thing".into());
         issue.github_pr_links = vec![LinkedGithubPr {
             number: 42,

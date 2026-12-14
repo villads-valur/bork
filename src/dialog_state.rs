@@ -446,6 +446,7 @@ fn delete_to_word_start(text: &mut TextArea<'static>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::test_issue_titled;
 
     fn dialog() -> DialogState {
         DialogState::new(
@@ -487,7 +488,7 @@ mod tests {
 
     #[test]
     fn a_title_with_line_breaks_opens_as_one_line() {
-        let issue = Issue::new("bork-1", "two\nlines", Column::Todo, AgentKind::Claude);
+        let issue = test_issue_titled("bork-1", "two\nlines", Column::Todo);
         let d = DialogState::from_issue(&issue, vec![AgentKind::Claude], false, false);
         assert_eq!(d.title_text(), "two lines");
     }
@@ -604,7 +605,7 @@ mod tests {
 
     #[test]
     fn editing_is_told_by_the_issue_id() {
-        let issue = Issue::new("bork-1", "Existing", Column::Todo, AgentKind::Claude);
+        let issue = test_issue_titled("bork-1", "Existing", Column::Todo);
         let d = DialogState::from_issue(&issue, vec![AgentKind::Claude], false, false);
         assert!(d.is_editing());
         assert_eq!(d.title_text(), "Existing");

@@ -49,7 +49,7 @@ KeyEvent → map_key_to_action() → Action → handle_action() → App mutation
 
 All rendering is pure: UI functions take `&App` and produce widgets, never mutate state.
 
-All user-facing actions route through `active_project()` / `active_project_mut()` which returns the project in the currently focused swimlane (not necessarily the primary focused project).
+All user-facing actions act on the project in the currently focused swimlane (not necessarily the primary focused project). `handle_action()` gets it as an `ActionContext` (`app.action_context()`), read with `active_project()` and mutated with `context_project_mut(ctx)`.
 
 ### File Structure
 
@@ -58,13 +58,15 @@ src/
 ├── main.rs           # Entry point, CLI (clap), event loop, terminal setup, worker management
 ├── app.rs            # App/Project/LiveState/SidebarState structs, navigation, worktree detection
 ├── agent_config.rs   # Agent preferences from layered config + PATH detection
-├── toml_lite.rs      # Shared minimal TOML reader for config files
+├── toml_lite.rs      # Shared minimal TOML reader and writer (`upsert`, `quote`) for config files
 ├── handler.rs        # Action dispatch, state mutations, dialog submit/confirm
 ├── undo.rs           # Single-slot undo (UndoEntry + Change variants: column moves, deletes; 10s window)
 ├── rex_sync.rs       # Rex only: keeps the Rex sidebar, agent tab names and needs-you records in step with the board
-├── config.rs         # Config/state persistence (atomic writes)
+├── config.rs         # Config key table (`CONFIG_KEYS`), config/state persistence (atomic writes)
 ├── global_config.rs  # Global project registry (~/.config/bork/projects.json)
 ├── types.rs          # Domain types (Issue, Column, AgentKind, IssueKind, PrStatus, etc.)
+├── text.rs           # Wording helpers for user-facing messages (`count_of`: "1 issue", "3 issues")
+├── test_support.rs   # Test-only fixtures (test_config, test_config_named, test_issue, test_issue_titled); use these instead of new copies
 ├── error.rs          # Error types
 ├── init.rs           # `bork init` subcommand (clone repo, scaffold .bork/ directory)
 ├── lock.rs           # Single-instance PID file lock + signal handlers (SIGTERM, SIGHUP)
@@ -104,7 +106,7 @@ src/
 └── ui/
     ├── mod.rs         # Root render, layout composition, swimlane splitting
     ├── board.rs       # 4-column kanban board with adaptive card sizes
-    ├── card.rs        # Issue card widget (Full/Medium/Compact sizes)
+    ├── card.rs        # Issue card widget (Full/Medium sizes)
     ├── sidebar.rs     # Project sidebar with needs-you markers
     ├── dialog.rs      # New/edit issue dialog overlay
     ├── help.rs        # Help overlay (keybinding reference popup)
@@ -131,10 +133,11 @@ Build overlays from the shared pieces instead of laying them out by hand:
 ```
 App
 ├── projects: Vec<Project>          # All registered projects
-├── focused_project: usize          # Primary project (has main workers)
-├── focused_swimlane: usize         # Which swimlane receives keyboard input
+├── focused_project: ProjectId      # Primary project (has main workers); a ProjectId is the canonical project root
+├── focused_swimlane: usize         # Which swimlane receives keyboard input (index into the visible swimlanes)
 ├── sidebar: Option<SidebarState>   # None if single project
-│   └── swimlane_indices: Vec<usize>  # Source of truth for visible swimlanes
+│   ├── visible: bool                 # Open; opening it moves keyboard input to it
+│   └── swimlanes: Vec<ProjectId>     # Source of truth for visible swimlanes
 └── (global UI state: input_mode, dialog, picker, message, etc.)
 
 Project
@@ -166,9 +169,15 @@ bork/                           # container (the agent's cwd)
 
 State lives in `.bork/` at the container root. Config is detected by walking up from cwd looking for a `.bork/` directory. Failures that would otherwise only flash in the status bar (currently worktree prune) are appended to `.bork/errors.log`.
 
+## Prune
+
+- Prune and archive never delete files themselves. `prune::execute_removals` (up to 8 worktrees at a time) and `worktree::remove_worktree_in` (archive) both end in `worktree::detach_worktree`: check `git status --porcelain` is empty, rename the directory into `.bork/trash/` and remove its record under `main/.git/worktrees/`. It refuses a dirty worktree or one with submodules (unless archive is forced, which skips the status check), a locked one and anything that isn't a worktree of `main/` (an independent clone's branches exist nowhere else). Don't swap the record removal for `git worktree prune`: after a moved project folder that drops every worktree's record.
+- `worktree::empty_trash` deletes the files, one call at a time per process. Callers run it after reporting the outcome: the TUI's prune and archive threads after sending their result, the CLI (`bork prune`, `bork issue archive`) after saving the board. Leftovers from an interrupted delete go on the next removal or TUI start.
+- The git poller skips Done worktrees, so the dialog opens with those as unknown (Keep) and fetches the missing statuses in the background (`prune::worktree_statuses`, `PruneDialogState::apply_statuses`). Rows the user already toggled keep their choice. `bork prune` uses the same discovery and statuses as the dialog.
+
 ## Global State
 
-- `~/.config/bork/config.toml` — global config layer (agents allowlist, default_agent, default_mode, default_prompt, review_prompt, stack_review_prompt, orchestrator_prompt, setup_script, teardown_script, auto_import_reviews, auto_import_authored_prs, etc.). Same flat schema as `<project>/.bork/config.toml`; project values override global. `default_mode` (alias `agent_mode`) sets the default agent mode (plan/build/yolo) for new issues created via the TUI dialog or `bork issue create`/`bork issue start` when no `--mode` is given, and for imported cards (review/authored PRs, stacks, Linear, `bork worktree`), which go through `Project::new_issue`. Unset, new issues get yolo for agents that support it (claude, codex) and build for the rest (`ops::default_agent_mode`). Scalar keys can be read/written with `bork config get|set|list`. `multiplexer` (`tmux`, the default, `rex`, or `auto`: Rex inside a Rex terminal outside tmux) is global-only and read once per process (`config::multiplexer_setting`, `external::mux::backend`).
+- `~/.config/bork/config.toml` — global config layer (agents allowlist, default_agent, default_mode, default_prompt, review_prompt, stack_review_prompt, orchestrator_prompt, setup_script, teardown_script, auto_import_reviews, auto_import_authored_prs, etc.). Same flat schema as `<project>/.bork/config.toml`; project values override global. `default_mode` (alias `agent_mode`) sets the default agent mode (plan/build/yolo) for new issues created via the TUI dialog or `bork issue create`/`bork issue start` when no `--mode` is given, and for imported cards (review/authored PRs, stacks, Linear, `bork worktree`), which go through `Project::new_issue`. Unset, new issues get yolo for agents that support it (claude, codex) and build for the rest (`ops::default_agent_mode`). Every key is one entry in `config::CONFIG_KEYS` (name, aliases, value type, `AppConfig` field, global-only, settable), which drives both loading (`config_from_tables`: built-in defaults from `AppConfig::defaults_for`, then the global file, then the project file; an invalid value is skipped, so it falls back to the layer below) and `bork config get|set|list`. To add a setting: the `AppConfig` field, its default in `defaults_for`, and one table entry. `[agent.<name>]` launch args (`apply_agent_launch`) and `[backup]` (`backup/config.rs`) are read separately. Write TOML files only through `config::upsert_toml_file` / `toml_lite::upsert` with `toml_lite::quote` for strings. CLI enums (`Column`, `AgentMode`, `IssueKind`) derive clap's `ValueEnum`; parse their names anywhere else with `types::parse_value_enum`. `multiplexer` (`tmux`, the default, `rex`, or `auto`: Rex inside a Rex terminal outside tmux) is global-only and read once per process (`config::multiplexer_setting`, `external::mux::backend`).
 - `~/.config/bork/projects.json` — registry of all bork projects (auto-registered, auto-pruned). Its order is the sidebar order (Shift+J/K in the sidebar). Each entry's `name` follows the config `project_name`; an optional `label` holds a rename from the sidebar (Shift+R) and is shown in the sidebar, header, lane titles and terminal title. Issue IDs and tmux session names always use `project_name`. `--project` matches `name` or `label`. Removing from the sidebar (Shift+D, with a y/n prompt) only unregisters; files stay on disk.
 - `~/.config/bork/bork.pid` — flock-based single instance lock
 
@@ -225,6 +234,8 @@ XDG_CONFIG_HOME=/tmp/bork-sandbox/xdg <worktree>/target/debug/bork issue create 
 
 - Vim-style navigation: h/j/k/l for column jumping and vertical movement
 - State: {project_root}/.bork/state.json (atomic writes via .tmp.{pid} + rename)
+- CLI state writes go through `ops::with_state` / `ops::with_issue` (state lock, load, mutate, save when changed). Don't call `config::save_state` from CLI code (`bork import` is the exception: it writes a whole restored board), and keep slow work (teardown, git, network, session kills) outside the closure. A nested call for the same project fails rather than hanging on its own lock. The TUI mutates its in-memory board and `mark_dirty()`s instead, and its flush doesn't take the lock.
+- Issue ids from user input are matched case-insensitively with `ops::find_issue` / `find_issue_mut` / `same_issue_id`, not a hand-written compare.
 - Config: {project_root}/.bork/config.toml
 - Issue IDs: {project_name}-{number} (e.g. bork-1, bork-2)
 - Tmux agent sessions named: {project_name}-{issue-id}
@@ -258,7 +269,7 @@ The dialog picker uses multi-select in Attach mode (Enter toggles, Backspace rem
 Issues can be tied to other issues in the same project via a symmetric `linked_issues: Vec<String>` field (each side stores the other's id, case-insensitive). Links power a board filter that narrows the view to one connected component (BFS over `linked_issues`, see `Project::linked_component` and `ops::linked_component`).
 
 - **Auto-link on spawn**: agent sessions export `BORK_ISSUE_ID`; `bork issue start` links the new issue back to the spawning issue (or to `--link <id>`) when the target resolves in the same project. This ties an orchestrator to the sub-issues it spawns.
-- **Manual links**: `bork integration link <a> <b>` / `unlink <a> <b>`, or the TUI link picker (`c`, model after `linear_picker`).
+- **Manual links**: `bork integration link <a> <b>` / `unlink <a> <b>`, or the TUI link picker (`c`, model after `linear_picker`). Both change the link through `ops::set_linked`.
 - **Filter**: `f` toggles the board to the selected issue's connected component; `Esc`/`f` clears. `bork issue list --linked <id>` does the same from the CLI.
 - Cards show a cyan `∞N` badge (link count). Deleting an issue strips its id from every other issue's `linked_issues` (`ops::remove_link_references`); the deleted entry keeps its own `linked_issues`, so a restore re-adds both sides (`ops::restore_deleted`).
 - Any new `Issue` field (including `linked_issues`) must be added to `merge_issue_fields` in `app.rs` or concurrent TUI edits drop CLI-written values.

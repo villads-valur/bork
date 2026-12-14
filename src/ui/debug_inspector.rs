@@ -60,10 +60,11 @@ pub fn render_debug_inspector(frame: &mut Frame, app: &App) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppConfig, AppState};
+    use crate::config::AppState;
+    use crate::test_support::test_config;
 
     fn inspector_screen(line_count: usize, scroll: usize) -> String {
-        let mut app = App::new(AppConfig::default(), AppState::default());
+        let mut app = App::new(test_config(), AppState::default());
         let json: Vec<String> = (1..=line_count).map(|n| format!("line {n};")).collect();
         app.open_debug_inspector(json.join("\n"));
         app.debug_inspector_scroll = scroll;

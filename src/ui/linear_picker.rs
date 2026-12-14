@@ -6,6 +6,7 @@ use ratatui::Frame;
 
 use crate::app::{App, GithubPickerEntry, ImportSource, LinearPickerContext, MessageKind, Project};
 use crate::external::linear::{LinearIssue, LinearProject};
+use crate::text::count_of;
 use crate::types::PrState;
 use crate::ui::picker::{self, Picker};
 use crate::ui::styles;
@@ -312,9 +313,9 @@ fn github_rows<'a>(
                         "stack"
                     };
                     format!(
-                        " {label} #{} · {} PRs",
+                        " {label} #{} · {}",
                         stack.number,
-                        stack.pull_requests.len()
+                        count_of(stack.pull_requests.len(), "PR")
                     )
                 })
                 .unwrap_or_default();
