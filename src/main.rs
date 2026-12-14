@@ -2360,12 +2360,8 @@ impl BoardWorkers {
         self.by_project.contains_key(id)
     }
 
-    /// The focused project first, so its messages are set before a
-    /// swimlane's.
-    fn focused_first(&self, focused: &ProjectId) -> Vec<(&ProjectId, &ProjectWorkers)> {
-        let mut boards: Vec<_> = self.by_project.iter().collect();
-        boards.sort_by_key(|(id, _)| *id != focused);
-        boards
+    fn boards(&self) -> impl Iterator<Item = (&ProjectId, &ProjectWorkers)> {
+        self.by_project.iter()
     }
 
     fn wake_session_pollers(&self) {
@@ -2381,6 +2377,13 @@ fn shown_boards(app: &App) -> HashSet<ProjectId> {
         shown.extend(sidebar.swimlanes.iter().cloned());
     }
     shown
+}
+
+/// Which boards one drain step covers.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Boards {
+    Focused,
+    Swimlanes,
 }
 
 /// Outcome of draining one project's worker channels for a single tick.
@@ -3085,6 +3088,7 @@ impl Tui {
 
         app.focused_project = id;
         app.focused_swimlane = 0;
+        self.board_workers.sync(app);
         let _ = execute!(
             self.terminal.backend_mut(),
             SetTitle(format!("bork: {}", app.project().display_name()))
@@ -3241,11 +3245,14 @@ impl Tui {
             rex_sync.tick(&self.app, self.terminal.backend_mut());
         }
         self.drain_ports();
-        self.drain_boards();
+        self.drain_boards(Boards::Focused);
         self.drain_update_check();
         self.drain_backup();
         self.drain_tuicr();
         self.drain_linear();
+        // After the shared results above: a swimlane's drain turns its
+        // needs-you filter off when those left nothing needing attention.
+        self.drain_boards(Boards::Swimlanes);
         // Only when session data changed: no need to take the lock 20x/sec
         // against the port worker.
         if sessions_changed {
@@ -3282,7 +3289,7 @@ impl Tui {
         }
     }
 
-    fn drain_boards(&mut self) {
+    fn drain_boards(&mut self, part: Boards) {
         let app = &mut self.app;
         let now = clock::unix_now();
         let picker_project = (app.import_picker().is_some()
@@ -3303,7 +3310,11 @@ impl Tui {
         }
         let query = app.search_query.clone();
         let focused = app.focused_project.clone();
-        for (project_id, workers) in self.board_workers.focused_first(&focused) {
+        for (project_id, workers) in self.board_workers.boards() {
+            let is_focused = *project_id == focused;
+            if is_focused != (part == Boards::Focused) {
+                continue;
+            }
             let Some(project) = app.find_project_mut(project_id) else {
                 continue;
             };
