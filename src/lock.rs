@@ -3,7 +3,9 @@ use std::io::{Read, Seek, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
 static SIGNAL_RECEIVED: AtomicBool = AtomicBool::new(false);
 
@@ -28,8 +30,66 @@ pub fn install_signal_handlers() {
     }
 }
 
+/// Longer than any clean shutdown: the watchdog's grace plus the 10s a quit
+/// waits for a backup in flight.
+const KERNEL_KILL_AFTER_SECS: libc::c_uint = 30;
+
 extern "C" fn signal_handler(_sig: libc::c_int) {
     SIGNAL_RECEIVED.store(true, Ordering::Relaxed);
+    // Fallback if neither the event loop nor the watchdog gets the process
+    // out: a second signal, or the alarm, terminates it in the kernel.
+    // SAFETY: `signal` and `alarm` are async-signal-safe.
+    unsafe {
+        libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        libc::signal(libc::SIGHUP, libc::SIG_DFL);
+        libc::alarm(KERNEL_KILL_AFTER_SECS);
+    }
+}
+
+/// The event loop checks the signal flag every 50ms tick, so a miss this
+/// long means it's stuck.
+const SIGNAL_GRACE: Duration = Duration::from_secs(2);
+const WATCHDOG_POLL: Duration = Duration::from_millis(250);
+
+/// Run `on_stuck` if a signal arrives and the event loop never sets
+/// `shutdown`. When the terminal goes away (tmux session killed, window
+/// closed), crossterm's `event::poll` spins forever on the hung-up tty and
+/// never returns to the loop.
+pub fn spawn_signal_watchdog(shutdown: Arc<AtomicBool>, on_stuck: impl FnOnce() + Send + 'static) {
+    thread::spawn(move || {
+        let shutdown_started = || shutdown.load(Ordering::Relaxed);
+        if loop_ignores_signal(
+            signal_received,
+            shutdown_started,
+            SIGNAL_GRACE,
+            WATCHDOG_POLL,
+        ) {
+            on_stuck();
+        }
+    });
+}
+
+/// Blocks until the loop shuts down (false) or leaves a signal unanswered
+/// for `grace` (true).
+fn loop_ignores_signal(
+    signalled: impl Fn() -> bool,
+    shutdown_started: impl Fn() -> bool,
+    grace: Duration,
+    poll: Duration,
+) -> bool {
+    let mut deadline: Option<Instant> = None;
+    loop {
+        if shutdown_started() {
+            return false;
+        }
+        if deadline.is_none() && signalled() {
+            deadline = Some(Instant::now() + grace);
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return true;
+        }
+        thread::sleep(poll);
+    }
 }
 
 fn lock_path(lock_dir: &Path) -> PathBuf {
@@ -97,4 +157,29 @@ fn read_pid_from_file(file: &mut File) -> Option<u32> {
     let mut buf = String::new();
     file.read_to_string(&mut buf).ok()?;
     buf.trim().parse::<u32>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GRACE: Duration = Duration::from_millis(40);
+    const POLL: Duration = Duration::from_millis(5);
+
+    #[test]
+    fn loop_that_ignores_a_signal_is_reported_stuck() {
+        assert!(loop_ignores_signal(|| true, || false, GRACE, POLL));
+    }
+
+    #[test]
+    fn loop_that_shuts_down_after_a_signal_is_not_stuck() {
+        let signalled_at = Instant::now();
+        let shutting_down = || signalled_at.elapsed() >= Duration::from_millis(10);
+        assert!(!loop_ignores_signal(|| true, shutting_down, GRACE, POLL));
+    }
+
+    #[test]
+    fn normal_quit_without_a_signal_is_not_stuck() {
+        assert!(!loop_ignores_signal(|| false, || true, GRACE, POLL));
+    }
 }
