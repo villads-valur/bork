@@ -35,6 +35,11 @@ Main Thread (50ms tick event loop)
 └── Action Threads (fire-and-forget per user action)
 ```
 
+The event loop is `Tui` in main.rs. `Tui::iteration` is one pass, in this order: draw, save
+dirty boards, read input, apply action results, sync workers (`sync_workers`), drain worker
+results (`drain_workers`, one `drain_*` method per worker), clock-driven work (`tick`). Add
+a new step as a method there instead of growing one of the others.
+
 Workers send results over per-worker `mpsc` channels drained on the main loop tick.
 Results are diffed against the previous data before triggering a redraw. Every
 poller runs the loop in `poller.rs` (`poller::spawn_every` for a fixed interval
@@ -254,7 +259,7 @@ XDG_CONFIG_HOME=/tmp/bork-sandbox/xdg <worktree>/target/debug/bork issue create 
 - State: {project_root}/.bork/state.json (atomic writes via .tmp.{pid} + rename)
 - CLI state writes go through `ops::with_state` / `ops::with_issue` (state lock, load, mutate, save when changed). Don't call `config::save_state` from CLI code (`bork import` is the exception: it writes a whole restored board), and keep slow work (teardown, git, network, session kills) outside the closure. A nested call for the same project fails rather than hanging on its own lock. The TUI mutates its in-memory board and `mark_dirty()`s instead. The event loop saves dirty projects once per tick, after the draw (`flush_dirty_projects` in main.rs): merge and save under the same state lock (skipped until the next tick while another bork command holds it), a failed save stays dirty, shows in the status bar and is retried every 5s, and one that still fails at exit is printed after the terminal is restored.
 - Key handlers never run a command or search files themselves: they `begin_busy()`, spawn a thread and send an `ActionResult` (see `submit_edit`, which kills a session before applying an edit, and `handler::open_edit_dialog`, which looks up lost sessions after the dialog is open). Every result ends one `begin_busy()`, except a launch's, which is tracked in `App.launches` (`begin_launch` / `finish_launch`, keyed by project and issue).
-- Terminal: `TuiSession` (main.rs) restores the terminal and releases the instance lock when dropped, so don't return from inside the event loop: set `fatal` and break, which still runs the shutdown below the loop. The panic hook (`tui_panic_hook`) tears the terminal down only for the UI thread; a worker's panic is shown in the status bar and logged to `.bork/errors.log`.
+- Terminal: `TuiSession` (main.rs) restores the terminal and releases the instance lock when dropped, so a terminal error never returns out of `run_tui` early: the step sets `Tui::fatal` and returns `ControlFlow::Break`, which ends `Tui::run` and still runs `Tui::shut_down`. The panic hook (`tui_panic_hook`) tears the terminal down only for the UI thread; a worker's panic is shown in the status bar and logged to `.bork/errors.log`.
 - Issue ids from user input are matched case-insensitively with `ops::find_issue` / `find_issue_mut` / `same_issue_id`, not a hand-written compare.
 - Config: {project_root}/.bork/config.toml
 - Issue IDs: {project_name}-{number} (e.g. bork-1, bork-2)
