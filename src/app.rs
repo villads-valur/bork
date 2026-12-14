@@ -1778,8 +1778,10 @@ impl Project {
         );
         numbers.sort_unstable();
         numbers.dedup();
-        let mut prs: Vec<_> = numbers
+        // Newest first.
+        numbers
             .into_iter()
+            .rev()
             .map(|number| GithubPickerEntry {
                 number,
                 status: self.pr_by_number(number),
@@ -1793,9 +1795,7 @@ impl Project {
                             || pr.head_branch.to_lowercase().contains(&query)
                     })
             })
-            .collect();
-        prs.sort_by_key(|pr| std::cmp::Reverse(pr.number));
-        prs
+            .collect()
     }
 
     pub fn next_issue_id(&self) -> String {
@@ -2981,17 +2981,14 @@ impl App {
         self.input_mode = InputMode::Dialog;
     }
 
-    pub fn open_edit_dialog(&mut self, issue: &Issue, index: usize, ctx: &ActionContext) {
+    pub fn open_edit_dialog(&mut self, issue: &Issue, _index: usize, ctx: &ActionContext) {
         let p = self.context_project(ctx);
         let github_available = p.can_browse_github() || issue.has_pr();
-        let live = &p.live;
         let mut dialog = DialogState::from_issue(
             issue,
-            index,
             p.available_agents.clone(),
             p.linear_available,
             github_available,
-            live,
         );
         dialog.lost_sessions = issue
             .sessions
@@ -3131,9 +3128,8 @@ impl App {
                 {
                     attached.extend(stack.pull_requests.iter().map(|pr| pr.number));
                 }
-                prs.sort_by_key(|pr| {
-                    (!attached.contains(&pr.number), std::cmp::Reverse(pr.number))
-                });
+                // Stable, so each group keeps the newest-first order.
+                prs.sort_by_key(|pr| !attached.contains(&pr.number));
             }
         }
         prs
@@ -6008,7 +6004,7 @@ mod tests {
     fn dialog_claude_mode_cycles_plan_build_yolo() {
         let mut d = claude_dialog();
         assert_eq!(d.agent_mode, crate::types::AgentMode::Plan);
-        d.focused_field = 2; // Mode field (Kind, Agent, Mode)
+        d.focused = DialogField::Mode;
         d.push_char(' ');
         assert_eq!(d.agent_mode, crate::types::AgentMode::Build);
         d.push_char(' ');
@@ -6020,7 +6016,7 @@ mod tests {
     #[test]
     fn dialog_opencode_mode_cycles_plan_build_only() {
         let mut d = opencode_dialog();
-        d.focused_field = 2; // Mode field (Kind, Agent, Mode)
+        d.focused = DialogField::Mode;
         d.push_char(' ');
         assert_eq!(d.agent_mode, crate::types::AgentMode::Build);
         d.push_char(' ');
@@ -6032,7 +6028,7 @@ mod tests {
     #[test]
     fn dialog_codex_mode_cycles_plan_build_yolo() {
         let mut d = codex_dialog();
-        d.focused_field = 2; // Mode field (Kind, Agent, Mode)
+        d.focused = DialogField::Mode;
         d.push_char(' ');
         assert_eq!(d.agent_mode, crate::types::AgentMode::Build);
         d.push_char(' ');
@@ -6044,7 +6040,7 @@ mod tests {
     #[test]
     fn dialog_mode_toggle_with_h_and_l_keys() {
         let mut d = claude_dialog();
-        d.focused_field = 2; // Mode field (Kind, Agent, Mode)
+        d.focused = DialogField::Mode;
         d.push_char('l');
         assert_eq!(d.agent_mode, crate::types::AgentMode::Build);
         d.push_char('h');
@@ -6070,7 +6066,7 @@ mod tests {
         // Start on Claude in Yolo, then cycle agents until we land on Pi.
         let mut d = claude_dialog();
         d.agent_mode = crate::types::AgentMode::Yolo;
-        d.focused_field = 1; // Agent field
+        d.focused = DialogField::Agent;
 
         for _ in 0..crate::types::AgentKind::ALL.len() {
             if d.agent_kind == crate::types::AgentKind::Pi {
@@ -6100,14 +6096,8 @@ mod tests {
         let mut issue = test_issue("bork-1", Column::Todo);
         issue.agent_kind = crate::types::AgentKind::Claude;
         issue.agent_mode = crate::types::AgentMode::Yolo;
-        let d = DialogState::from_issue(
-            &issue,
-            0,
-            crate::types::AgentKind::ALL.to_vec(),
-            false,
-            false,
-            &LiveState::default(),
-        );
+        let d =
+            DialogState::from_issue(&issue, crate::types::AgentKind::ALL.to_vec(), false, false);
         assert_eq!(d.agent_kind, crate::types::AgentKind::Claude);
         assert_eq!(d.agent_mode, crate::types::AgentMode::Yolo);
     }
@@ -6122,14 +6112,13 @@ mod tests {
             false,
         );
         assert_eq!(d.kind, IssueKind::Agentic);
-        // Agentic, no linear: Kind(0), Agent(1), Mode(2), Title(3)
-        assert_eq!(d.focused_field, 3);
+        assert_eq!(d.current_field(), DialogField::Title);
     }
 
     #[test]
     fn dialog_kind_space_cycles_three_kinds() {
         let mut d = opencode_dialog();
-        d.focused_field = 0; // Kind field
+        d.focused = DialogField::Kind;
         d.push_char(' ');
         assert_eq!(d.kind, IssueKind::Orchestrator);
         d.push_char(' ');
@@ -6141,7 +6130,7 @@ mod tests {
     #[test]
     fn dialog_kind_h_l_move_and_clamp() {
         let mut d = opencode_dialog();
-        d.focused_field = 0; // Kind field
+        d.focused = DialogField::Kind;
         d.push_char('l');
         assert_eq!(d.kind, IssueKind::Orchestrator);
         d.push_char('l');
@@ -6188,20 +6177,7 @@ mod tests {
             imported: true,
             import_source: Some(PrImportSource::ReviewRequested),
         }];
-        let mut pr = test_pr(106, "linear-api-fallback");
-        pr.is_cross_repository = true;
-        let live = LiveState {
-            review_requested_prs: vec![pr],
-            ..Default::default()
-        };
-        let d = DialogState::from_issue(
-            &issue,
-            0,
-            crate::types::AgentKind::ALL.to_vec(),
-            false,
-            true,
-            &live,
-        );
+        let d = DialogState::from_issue(&issue, crate::types::AgentKind::ALL.to_vec(), false, true);
         assert_eq!(d.github_prs.len(), 1);
         assert_eq!(d.github_prs[0].number, 106);
     }
@@ -6210,15 +6186,8 @@ mod tests {
     fn dialog_from_orchestrator_issue_focuses_title() {
         let mut issue = test_issue("bork-1", Column::Todo);
         issue.kind = IssueKind::Orchestrator;
-        let d = DialogState::from_issue(
-            &issue,
-            0,
-            crate::types::AgentKind::ALL.to_vec(),
-            true,
-            true,
-            &LiveState::default(),
-        );
-        assert_eq!(d.ordered_fields()[d.focused_field], DialogField::Title);
+        let d = DialogState::from_issue(&issue, crate::types::AgentKind::ALL.to_vec(), true, true);
+        assert_eq!(d.current_field(), DialogField::Title);
     }
 
     #[test]
@@ -6230,8 +6199,7 @@ mod tests {
             false,
             false,
         );
-        // Agentic, no linear: Kind(0), Agent(1), Mode(2), Title(3), Prompt(4)
-        d.focused_field = 4;
+        d.focused = DialogField::Prompt;
 
         for c in "todo note".chars() {
             d.push_char(c);

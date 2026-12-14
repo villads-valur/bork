@@ -1220,7 +1220,10 @@ fn handle_debug_inspector(app: &mut App, action: Action) {
     match action {
         Action::DebugInspectorClose => app.close_debug_inspector(),
         Action::DebugInspectorScrollDown => {
-            app.debug_inspector_scroll = app.debug_inspector_scroll.saturating_add(1);
+            // Stop at the last line, or scrolling back up would first have
+            // to undo every key pressed past the end.
+            let last_line = app.debug_inspector_line_count().saturating_sub(1);
+            app.debug_inspector_scroll = (app.debug_inspector_scroll + 1).min(last_line);
         }
         Action::DebugInspectorScrollUp => {
             app.debug_inspector_scroll = app.debug_inspector_scroll.saturating_sub(1);
@@ -1395,7 +1398,7 @@ fn submit_dialog(app: &mut App, ctx: &ActionContext) {
 
     app.input_mode = InputMode::Normal;
 
-    let title = dialog.title.trim().to_string();
+    let title = dialog.title_text().trim().to_string();
     if title.is_empty() {
         app.set_warning("Title cannot be empty");
         return;
@@ -1410,7 +1413,7 @@ fn submit_dialog(app: &mut App, ctx: &ActionContext) {
 
     let proj_id = ctx.project_id.clone();
 
-    if dialog.editing_index.is_some() {
+    if dialog.is_editing() {
         // Only apply the dialog's agent when the user actually moved the
         // picker. An untouched picker's value can be wrong two ways: a
         // normalized fallback for an unavailable stored agent, or stale
@@ -3006,7 +3009,7 @@ mod tests {
     use std::sync::mpsc;
 
     use super::*;
-    use crate::app::App;
+    use crate::app::{App, DialogField};
     use crate::input::Action;
     use crate::test_support::{test_config, test_config_named, test_issue, test_issue_titled};
     use crate::types::Column;
@@ -3608,7 +3611,7 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         assert!(text.contains("#120"));
-        assert!(text.contains("Esc close"));
+        assert!(text.contains("Esc:close"));
         assert!(!text.contains("#1 "));
         app.project_mut().issues.clear();
         act(&mut app, Action::StackUp);
@@ -3944,7 +3947,7 @@ mod tests {
         handle_action(&mut app, Action::DialogNextField, &ctx, &test_channels());
 
         let dialog = app.dialog.as_ref().unwrap();
-        assert_eq!(dialog.focused_field, 4);
+        assert_eq!(dialog.current_field(), DialogField::Prompt);
         assert_eq!(
             dialog.prompt_text(),
             "",
@@ -3977,15 +3980,15 @@ mod tests {
 
         // Agentic with agents, no linear: Kind(0), Agent(1), Mode(2), Title(3), Prompt(4)
         // Starts on Title (field 3)
-        assert_eq!(app.dialog.as_ref().unwrap().focused_field, 3);
+        assert_eq!(focused_field(&app), DialogField::Title);
 
         // Tab: Title(3) -> Prompt(4)
         handle_action(&mut app, Action::DialogNextField, &ctx, &test_channels());
-        assert_eq!(app.dialog.as_ref().unwrap().focused_field, 4);
+        assert_eq!(focused_field(&app), DialogField::Prompt);
 
         // Tab on last field (Prompt) wraps to Kind(0)
         handle_action(&mut app, Action::DialogNextField, &ctx, &test_channels());
-        assert_eq!(app.dialog.as_ref().unwrap().focused_field, 0);
+        assert_eq!(focused_field(&app), DialogField::Kind);
     }
 
     #[test]
@@ -3996,11 +3999,11 @@ mod tests {
 
         // Starts on Title (field 3). Advance to Prompt (field 4)
         handle_action(&mut app, Action::DialogNextField, &ctx, &test_channels());
-        assert_eq!(app.dialog.as_ref().unwrap().focused_field, 4);
+        assert_eq!(focused_field(&app), DialogField::Prompt);
 
         // Go back to Title (field 3)
         handle_action(&mut app, Action::DialogPrevField, &ctx, &test_channels());
-        assert_eq!(app.dialog.as_ref().unwrap().focused_field, 3);
+        assert_eq!(focused_field(&app), DialogField::Title);
     }
 
     #[test]
@@ -4015,11 +4018,11 @@ mod tests {
         handle_action(&mut app, Action::DialogPrevField, &ctx, &test_channels());
 
         handle_action(&mut app, Action::DialogPrevField, &ctx, &test_channels());
-        assert_eq!(app.dialog.as_ref().unwrap().focused_field, 0);
+        assert_eq!(focused_field(&app), DialogField::Kind);
 
         // One more Shift+Tab wraps to last field (Prompt = 4)
         handle_action(&mut app, Action::DialogPrevField, &ctx, &test_channels());
-        assert_eq!(app.dialog.as_ref().unwrap().focused_field, 4);
+        assert_eq!(focused_field(&app), DialogField::Prompt);
     }
 
     #[test]
@@ -4300,8 +4303,8 @@ mod tests {
         assert!(matches!(post, PostAction::None));
         assert_eq!(app.input_mode, InputMode::Dialog);
         let dialog = app.dialog.as_ref().expect("dialog should be open");
-        assert_eq!(dialog.title, "Manual task");
-        assert_eq!(dialog.focused_field, 1);
+        assert_eq!(dialog.title_text(), "Manual task");
+        assert_eq!(dialog.current_field(), DialogField::Title);
     }
 
     #[test]
@@ -4496,18 +4499,17 @@ mod tests {
         let issue = app.project().issues[0].clone();
         app.open_edit_dialog(&issue, 0, &ctx);
 
-        // Agentic + agents + linear: Kind(0), Agent(1), Mode(2), Linear(3), Title(4), Prompt(5)
-        // Should start on Title (field 4)
-        assert_eq!(app.dialog.as_ref().unwrap().focused_field, 4);
-        assert_eq!(app.dialog.as_ref().unwrap().active_field_count(), 6);
+        // Agentic + agents + linear: Kind, Linear, Agent, Mode, Title, Prompt
+        assert_eq!(focused_field(&app), DialogField::Title);
+        assert_eq!(app.dialog.as_ref().unwrap().ordered_fields().len(), 6);
 
-        // Tab: Title(4) -> Prompt(5)
+        // Tab: Title -> Prompt
         handle_action(&mut app, Action::DialogNextField, &ctx, &test_channels());
-        assert_eq!(app.dialog.as_ref().unwrap().focused_field, 5);
+        assert_eq!(focused_field(&app), DialogField::Prompt);
 
         // Tab on Prompt (last field) wraps to Kind(0)
         handle_action(&mut app, Action::DialogNextField, &ctx, &test_channels());
-        assert_eq!(app.dialog.as_ref().unwrap().focused_field, 0);
+        assert_eq!(focused_field(&app), DialogField::Kind);
     }
 
     #[test]
@@ -4528,11 +4530,11 @@ mod tests {
         // Agentic + agents + linear: Kind(0), Agent(1), Mode(2), Linear(3), Title(4), Prompt(5)
         // Starts on Title(4). Tab to Prompt(5), then tab wraps.
         handle_action(&mut app, Action::DialogNextField, &ctx, &test_channels());
-        assert_eq!(app.dialog.as_ref().unwrap().focused_field, 5);
+        assert_eq!(focused_field(&app), DialogField::Prompt);
 
         // Tab on Prompt (last field) wraps to Kind(0)
         handle_action(&mut app, Action::DialogNextField, &ctx, &test_channels());
-        assert_eq!(app.dialog.as_ref().unwrap().focused_field, 0);
+        assert_eq!(focused_field(&app), DialogField::Kind);
     }
 
     fn render_dialog_text(app: &App) -> String {
@@ -4563,11 +4565,7 @@ mod tests {
         let issue = app.project().issues[0].clone();
         app.open_edit_dialog(&issue, 0, &ctx);
         let dialog = app.dialog.as_mut().unwrap();
-        dialog.focused_field = dialog
-            .ordered_fields()
-            .iter()
-            .position(|f| *f == crate::app::DialogField::LinearProject)
-            .unwrap();
+        dialog.focused = DialogField::LinearProject;
 
         handle_action(&mut app, Action::DialogChar(' '), &ctx, &test_channels());
 
@@ -4596,11 +4594,7 @@ mod tests {
         let issue = app.project().issues[0].clone();
         app.open_edit_dialog(&issue, 0, &ctx);
         let dialog = app.dialog.as_mut().unwrap();
-        dialog.focused_field = dialog
-            .ordered_fields()
-            .iter()
-            .position(|f| *f == crate::app::DialogField::LinearProject)
-            .unwrap();
+        dialog.focused = DialogField::LinearProject;
         assert!(render_dialog_text(&app).contains("Space:attach"));
 
         handle_action(&mut app, Action::DialogChar(' '), &ctx, &test_channels());
@@ -4632,8 +4626,8 @@ mod tests {
         let issue = app.project().issues[0].clone();
         app.open_edit_dialog(&issue, 0, &ctx);
 
-        // Starts on Title(4). Shift+Enter should submit from any field.
-        assert_eq!(app.dialog.as_ref().unwrap().focused_field, 4);
+        // Starts on Title. Shift+Enter should submit from any field.
+        assert_eq!(focused_field(&app), DialogField::Title);
 
         handle_action(&mut app, Action::DialogSubmit, &ctx, &test_channels());
         assert_eq!(app.input_mode, crate::app::InputMode::Normal);
@@ -4678,11 +4672,7 @@ mod tests {
         let issue = app.project().issues[0].clone();
         app.open_edit_dialog(&issue, 0, &ctx);
         let dialog = app.dialog.as_mut().unwrap();
-        dialog.focused_field = dialog
-            .ordered_fields()
-            .iter()
-            .position(|field| *field == crate::dialog_state::DialogField::Agent)
-            .unwrap();
+        dialog.focused = DialogField::Agent;
         ctx
     }
 
@@ -4914,10 +4904,26 @@ mod tests {
         }
     }
 
+    fn focused_field(app: &App) -> DialogField {
+        app.dialog.as_ref().unwrap().current_field()
+    }
+
     fn act(app: &mut App, action: Action) -> PostAction {
         let ctx = app.action_context();
         let ch = test_channels();
         handle_action(app, action, &ctx, &ch)
+    }
+
+    #[test]
+    fn debug_inspector_scroll_stops_at_the_last_line() {
+        let mut app = test_app();
+        app.open_debug_inspector("one\ntwo\nthree".into());
+        for _ in 0..10 {
+            act(&mut app, Action::DebugInspectorScrollDown);
+        }
+        assert_eq!(app.debug_inspector_scroll, 2);
+        act(&mut app, Action::DebugInspectorScrollUp);
+        assert_eq!(app.debug_inspector_scroll, 1);
     }
 
     #[test]
@@ -5140,8 +5146,8 @@ mod tests {
         act(&mut app, Action::EditIssue);
         assert_eq!(app.input_mode, InputMode::Dialog);
         let dialog = app.dialog.as_ref().unwrap();
-        assert!(dialog.editing_index.is_some());
-        assert_eq!(dialog.title, "Test issue bork-1");
+        assert!(dialog.is_editing());
+        assert_eq!(dialog.title_text(), "Test issue bork-1");
     }
 
     #[test]
@@ -5858,7 +5864,7 @@ mod tests {
         let ctx = app.action_context();
         app.open_dialog_in_column(Column::Done, &ctx);
         if let Some(ref mut dialog) = app.dialog {
-            dialog.title = "Born done".to_string();
+            dialog.title.insert_str("Born done");
         }
         submit_dialog(&mut app, &ctx);
 
@@ -6621,7 +6627,7 @@ mod tests {
         assert_eq!(app.input_mode, InputMode::Dialog);
 
         if let Some(ref mut dialog) = app.dialog {
-            dialog.title = "Beta issue".to_string();
+            dialog.title.insert_str("Beta issue");
         }
 
         submit_dialog(&mut app, &ctx);
@@ -7038,14 +7044,11 @@ mod tests {
         let issue = cloud_issue("bork-1", None);
         let mut dialog = crate::dialog_state::DialogState::from_issue(
             &issue,
-            0,
             AgentKind::ALL.to_vec(),
             false,
             false,
-            &crate::app::LiveState::default(),
         );
-        dialog.focused_field = 0;
-        assert_eq!(dialog.current_field(), crate::app::DialogField::Kind);
+        dialog.focused = DialogField::Kind;
         for c in [' ', 'h', 'l'] {
             dialog.push_char(c);
             assert_eq!(dialog.kind, IssueKind::Cloud);
