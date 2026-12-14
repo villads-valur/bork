@@ -83,8 +83,8 @@ impl AgentProvider for OpenCode {
 
 /// OpenCode's config dir, `opencode/` in the XDG config dir. Its `plugins/`
 /// is where bork's status plugin goes.
-pub(crate) fn config_dir() -> PathBuf {
-    crate::paths::xdg_config_home().join("opencode")
+pub(crate) fn config_dir() -> Option<PathBuf> {
+    Some(crate::paths::locate_xdg_config_home()?.join("opencode"))
 }
 
 /// Run `opencode session list` and return every session ID found.

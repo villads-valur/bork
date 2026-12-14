@@ -196,14 +196,14 @@ pub fn uninstall() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn opencode_plugin_path() -> PathBuf {
-    opencode::config_dir()
+fn opencode_plugin_path() -> anyhow::Result<PathBuf> {
+    Ok(require_dir(opencode::config_dir(), "OpenCode")?
         .join("plugins")
-        .join("bork-status.ts")
+        .join("bork-status.ts"))
 }
 
 pub(crate) fn install_opencode_plugin() -> anyhow::Result<()> {
-    let path = opencode_plugin_path();
+    let path = opencode_plugin_path()?;
 
     if path.exists() {
         if let Ok(existing) = fs::read_to_string(&path) {
@@ -223,7 +223,7 @@ pub(crate) fn install_opencode_plugin() -> anyhow::Result<()> {
 }
 
 pub(crate) fn uninstall_opencode_plugin() -> anyhow::Result<()> {
-    let path = opencode_plugin_path();
+    let path = opencode_plugin_path()?;
     if path.exists() {
         fs::remove_file(&path)?;
         println!("  OpenCode plugin removed from {}", path.display());

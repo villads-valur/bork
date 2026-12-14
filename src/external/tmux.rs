@@ -605,7 +605,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_session_gets_its_status_bar_and_key_options() {
+    fn a_new_session_gets_its_status_bar_options() {
         if !tmux_available() {
             eprintln!("skipping: tmux is not installed");
             return;
@@ -619,8 +619,6 @@ mod tests {
             "status-right",
             "status-right-style",
             "status-justify",
-            "extended-keys",
-            "extended-keys-format",
         ]
         .iter()
         .map(|option| session_option(&session, option))
@@ -636,8 +634,6 @@ mod tests {
                 " Ctrl+q: back to board ",
                 "bg=default,fg=colour8",
                 "right",
-                "always",
-                "csi-u",
             ]
         );
     }

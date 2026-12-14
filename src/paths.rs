@@ -22,17 +22,18 @@ pub fn home_dir() -> Option<PathBuf> {
 /// `.config` relative to the cwd, which is non-ideal but avoids a hard error
 /// at every call site.
 pub fn xdg_config_home() -> PathBuf {
+    locate_xdg_config_home().unwrap_or_else(|| PathBuf::from(".config"))
+}
+
+/// [`xdg_config_home`] without the cwd fallback: `None` with neither
+/// variable set. Use when writing into another tool's config, where a file
+/// dropped in the cwd would be worse than an error.
+pub fn locate_xdg_config_home() -> Option<PathBuf> {
     xdg_config_home_from(std::env::var_os("XDG_CONFIG_HOME"), home_dir())
 }
 
-fn xdg_config_home_from(xdg: Option<OsString>, home: Option<PathBuf>) -> PathBuf {
-    if let Some(dir) = non_empty(xdg) {
-        return dir;
-    }
-    match home {
-        Some(home) => home.join(".config"),
-        None => PathBuf::from(".config"),
-    }
+fn xdg_config_home_from(xdg: Option<OsString>, home: Option<PathBuf>) -> Option<PathBuf> {
+    non_empty(xdg).or_else(|| home.map(|home| home.join(".config")))
 }
 
 fn non_empty(value: Option<OsString>) -> Option<PathBuf> {
@@ -74,11 +75,11 @@ mod tests {
         let home = || Some(PathBuf::from("/home/me"));
         assert_eq!(
             xdg_config_home_from(Some("/xdg".into()), home()),
-            PathBuf::from("/xdg")
+            Some(PathBuf::from("/xdg"))
         );
         assert_eq!(
             xdg_config_home_from(None, home()),
-            PathBuf::from("/home/me/.config")
+            Some(PathBuf::from("/home/me/.config"))
         );
     }
 
@@ -86,7 +87,7 @@ mod tests {
     fn an_empty_variable_counts_as_unset() {
         assert_eq!(
             xdg_config_home_from(Some("".into()), Some(PathBuf::from("/home/me"))),
-            PathBuf::from("/home/me/.config")
+            Some(PathBuf::from("/home/me/.config"))
         );
         assert_eq!(non_empty(Some("".into())), None);
         assert_eq!(non_empty(None), None);
@@ -94,8 +95,9 @@ mod tests {
     }
 
     #[test]
-    fn without_any_home_the_config_dir_is_relative() {
-        assert_eq!(xdg_config_home_from(None, None), PathBuf::from(".config"));
+    fn without_xdg_or_home_there_is_no_config_dir_to_locate() {
+        assert_eq!(xdg_config_home_from(None, None), None);
+        assert_eq!(xdg_config_home_from(Some("".into()), None), None);
     }
 
     #[test]
