@@ -188,7 +188,7 @@ fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     // Temporary message
-    if let Some((ref msg, kind)) = app.message {
+    if let Some((msg, kind)) = app.message() {
         let color = match kind {
             MessageKind::Info => styles::DIM,
             MessageKind::Warning => ratatui::style::Color::Yellow,

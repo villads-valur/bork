@@ -222,7 +222,7 @@ pub fn append_error_log(project_root: &Path, lines: &[String]) {
     else {
         return;
     };
-    let now = crate::app::unix_now();
+    let now = crate::clock::unix_now();
     for line in lines {
         let _ = writeln!(file, "[{now}] {line}");
     }

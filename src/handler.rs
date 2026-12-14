@@ -5,8 +5,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::app::{
-    ActionContext, App, ConfirmAction, DialogState, ImportSource, Launch, LaunchKey, MessageKind,
-    Overlay, Project, ProjectId, ProjectRename,
+    ActionContext, App, ArchiveAttempt, ConfirmAction, DialogState, ImportSource, Launch,
+    LaunchKey, MessageKind, Overlay, Project, ProjectId, ProjectRename,
 };
 use crate::config::AppConfig;
 use crate::external::linear::LinearProject;
@@ -397,7 +397,7 @@ fn open_stack_details(app: &mut App, ctx: &ActionContext, issue_id: String) {
         issue_id,
         selected: 0,
     });
-    app.message = None;
+    app.clear_message();
 }
 
 /// Open `(label, url)` links in the browser off the main thread. `noun`
@@ -788,8 +788,7 @@ fn handle_normal(
         }
 
         Action::AddIssue => {
-            let column = Column::from_index(app.context_project(ctx).selected_column)
-                .unwrap_or(Column::Todo);
+            let column = app.context_project(ctx).cursor.column;
             app.open_dialog_in_column(column, ctx);
             PostAction::None
         }
@@ -844,8 +843,7 @@ fn handle_normal(
                 ConfirmAction::ArchiveIssue {
                     issue_ids,
                     project_id: ctx.project_id.clone(),
-                    force: false,
-                    teardown_due: Vec::new(),
+                    attempt: ArchiveAttempt::First,
                 },
             );
             PostAction::None
@@ -1740,7 +1738,7 @@ fn submit_dialog(app: &mut App, ctx: &ActionContext, action_tx: &mpsc::Sender<Ac
             prompt,
             model: None,
         },
-        crate::app::unix_now(),
+        crate::clock::unix_now(),
     );
 
     apply_linear_fields(&mut issue, &dialog);
@@ -2732,8 +2730,7 @@ fn handle_confirm(app: &mut App, action: Action, action_tx: &mpsc::Sender<Action
                     ConfirmAction::ArchiveIssue {
                         issue_ids,
                         project_id,
-                        force,
-                        teardown_due,
+                        attempt,
                     } => run_confirmed(
                         app,
                         action_tx,
@@ -2742,7 +2739,7 @@ fn handle_confirm(app: &mut App, action: Action, action_tx: &mpsc::Sender<Action
                         "Archived",
                         "issue",
                         move |config, project_id, issue| {
-                            let removal = archive_removal(force, &teardown_due, &issue.id);
+                            let removal = archive_removal(&attempt, &issue.id);
                             archive_issue_off_thread(config, project_id, issue, removal)
                         },
                     ),
@@ -2759,13 +2756,16 @@ fn handle_confirm(app: &mut App, action: Action, action_tx: &mpsc::Sender<Action
 /// How a confirmed archive removes `issue_id`'s worktree. A forced archive
 /// follows an attempt that stopped short: the teardown already ran, unless
 /// the attempt stopped at an unsaved plan (`teardown_due`).
-fn archive_removal(force: bool, teardown_due: &[String], issue_id: &str) -> Removal {
-    if !force {
-        Removal::Safe
-    } else if teardown_due.iter().any(|id| id == issue_id) {
-        Removal::Force
-    } else {
-        Removal::ForceSkipTeardown
+fn archive_removal(attempt: &ArchiveAttempt, issue_id: &str) -> Removal {
+    match attempt {
+        ArchiveAttempt::First => Removal::Safe,
+        ArchiveAttempt::Forced { teardown_due } => {
+            if teardown_due.iter().any(|id| id == issue_id) {
+                Removal::Force
+            } else {
+                Removal::ForceSkipTeardown
+            }
+        }
     }
 }
 
@@ -2859,8 +2859,7 @@ pub fn show_queued_force_archive(app: &mut App) -> bool {
         ConfirmAction::ArchiveIssue {
             issue_ids: offers.into_iter().map(|(issue_id, _)| issue_id).collect(),
             project_id,
-            force: true,
-            teardown_due,
+            attempt: ArchiveAttempt::Forced { teardown_due },
         },
     );
     true
@@ -2947,7 +2946,7 @@ pub fn archive_issue_in_app(app: &mut App, project_id: &ProjectId, issue_id: &st
         return false;
     };
     let removed_worktree = issue.worktree.clone();
-    issue.mark_archived(crate::app::unix_now());
+    issue.mark_archived(crate::clock::unix_now());
     if let Some(worktree) = removed_worktree {
         project.forget_worktree(&worktree);
     }
@@ -3047,7 +3046,7 @@ pub fn delete_issue_from_app(
         &mut project.issues,
         &mut project.deleted_issues,
         index,
-        crate::app::unix_now(),
+        crate::clock::unix_now(),
     );
     let removed = &entry.issue;
     if project
@@ -3687,7 +3686,7 @@ mod tests {
         app.project_mut().issues[0] = saved;
         act(&mut app, Action::ExpandStack);
         assert_eq!(app.input_mode(), InputMode::StackDetails);
-        assert!(app.message.is_none());
+        assert!(app.message().is_none());
     }
 
     #[test]
@@ -3708,7 +3707,7 @@ mod tests {
                 .collect(),
             ..test_issue("bork-1", Column::CodeReview)
         });
-        app.project_mut().selected_column = Column::CodeReview.index();
+        app.project_mut().cursor.column = Column::CodeReview;
         act(&mut app, Action::ExpandStack);
         assert_eq!(app.input_mode(), InputMode::StackDetails);
         for _ in 0..5 {
@@ -4429,11 +4428,8 @@ mod tests {
         assert!(matches!(post, PostAction::None));
         assert_eq!(app.busy_count, 0);
         assert_eq!(
-            app.message,
-            Some((
-                "No open PRs linked to this issue".to_string(),
-                MessageKind::Warning
-            ))
+            app.message(),
+            Some(("No open PRs linked to this issue", MessageKind::Warning))
         );
     }
 
@@ -4891,11 +4887,8 @@ mod tests {
         assert_eq!(app.input_mode(), InputMode::Normal);
         assert_eq!(app.busy_count, 1);
         assert_eq!(
-            app.message,
-            Some((
-                "Resetting the session of bork-1...".to_string(),
-                MessageKind::Info
-            ))
+            app.message(),
+            Some(("Resetting the session of bork-1...", MessageKind::Info))
         );
         assert_eq!(
             app.project().issues[0].current_session_id(),
@@ -4906,15 +4899,15 @@ mod tests {
         handle_action(&mut app, Action::StartSession, &ctx, &ch);
         assert!(app.launches.is_empty());
         assert_eq!(
-            app.message.as_ref().unwrap().0,
+            app.message().unwrap().0,
             "Session is being reset, try again in a moment"
         );
 
-        app.message = None;
+        app.clear_message();
         handle_action(&mut app, Action::EditIssue, &ctx, &ch);
         assert_eq!(app.input_mode(), InputMode::Normal);
         assert_eq!(
-            app.message.as_ref().unwrap().0,
+            app.message().unwrap().0,
             "Session is being reset, try again in a moment"
         );
 
@@ -4925,7 +4918,7 @@ mod tests {
 
         assert_eq!(app.project().issues[0].current_session_id(), None);
         assert_eq!(
-            app.message.as_ref().unwrap().0,
+            app.message().unwrap().0,
             "Updated bork-1 (next launch starts a new session)"
         );
         assert!(app.session_resets.is_empty());
@@ -4964,7 +4957,7 @@ mod tests {
 
         assert!(matches!(post, PostAction::None));
         assert_eq!(
-            app.message.as_ref().unwrap().0,
+            app.message().unwrap().0,
             "Session is being reset, try again in a moment"
         );
     }
@@ -5110,7 +5103,7 @@ mod tests {
         handle_action(&mut app, Action::DialogBackspace, &ctx, &test_channels());
         handle_action(&mut app, Action::DialogSubmit, &ctx, &test_channels());
 
-        assert_eq!(app.message.as_ref().unwrap().1, MessageKind::Warning);
+        assert_eq!(app.message().unwrap().1, MessageKind::Warning);
         assert_eq!(app.project().issues[0].sessions.len(), 2);
     }
 
@@ -5126,7 +5119,7 @@ mod tests {
         focus_agent(&mut app, AgentKind::OpenCode);
         handle_action(&mut app, Action::DialogSubmit, &ctx, &test_channels());
 
-        assert_eq!(app.message.as_ref().unwrap().1, MessageKind::Info);
+        assert_eq!(app.message().unwrap().1, MessageKind::Info);
         assert_eq!(app.project().issues[0].sessions.len(), 2);
     }
 
@@ -5316,52 +5309,49 @@ mod tests {
         assert!(!app.backup_manual_pending);
         assert_eq!(app.busy_count, 0);
         assert_eq!(
-            app.message,
-            Some((
-                crate::backup::schedule::WORKER_STOPPED.to_string(),
-                MessageKind::Error
-            ))
+            app.message(),
+            Some((crate::backup::schedule::WORKER_STOPPED, MessageKind::Error))
         );
     }
 
     #[test]
     fn move_down_increments_row() {
         let mut app = app_with_issues();
-        assert_eq!(app.project().selected_row[0], 0);
+        assert_eq!(app.project().cursor.rows[0], 0);
         act(&mut app, Action::MoveDown);
-        assert_eq!(app.project().selected_row[0], 1);
+        assert_eq!(app.project().cursor.rows[0], 1);
     }
 
     #[test]
     fn move_up_decrements_row() {
         let mut app = app_with_issues();
-        app.project_mut().selected_row[0] = 1;
+        app.project_mut().cursor.rows[0] = 1;
         act(&mut app, Action::MoveUp);
-        assert_eq!(app.project().selected_row[0], 0);
+        assert_eq!(app.project().cursor.rows[0], 0);
     }
 
     #[test]
     fn jump_column_right() {
         let mut app = app_with_issues();
-        assert_eq!(app.project().selected_column, 0);
+        assert_eq!(app.project().cursor.column, Column::Todo);
         act(&mut app, Action::JumpColumnRight);
         // Should jump to InProgress (next column with issues)
-        assert_eq!(app.project().selected_column, 1);
+        assert_eq!(app.project().cursor.column, Column::InProgress);
     }
 
     #[test]
     fn scroll_to_top() {
         let mut app = app_with_issues();
-        app.project_mut().selected_row[0] = 1;
+        app.project_mut().cursor.rows[0] = 1;
         act(&mut app, Action::ScrollToTop);
-        assert_eq!(app.project().selected_row[0], 0);
+        assert_eq!(app.project().cursor.rows[0], 0);
     }
 
     #[test]
     fn scroll_to_bottom() {
         let mut app = app_with_issues();
         act(&mut app, Action::ScrollToBottom);
-        assert_eq!(app.project().selected_row[0], 1); // 2 issues in Todo, last index is 1
+        assert_eq!(app.project().cursor.rows[0], 1); // 2 issues in Todo, last index is 1
     }
 
     // ================================================================
@@ -5380,7 +5370,7 @@ mod tests {
     #[test]
     fn move_issue_left_changes_column() {
         let mut app = app_with_issues();
-        app.project_mut().selected_column = 1;
+        app.project_mut().cursor.column = Column::InProgress;
         assert_eq!(app.project().issues[2].column, Column::InProgress);
         act(&mut app, Action::MoveIssueLeft);
         assert_eq!(app.project().issues[2].column, Column::Todo);
@@ -5399,7 +5389,7 @@ mod tests {
     #[test]
     fn move_to_todo() {
         let mut app = app_with_issues();
-        app.project_mut().selected_column = 1;
+        app.project_mut().cursor.column = Column::InProgress;
         act(&mut app, Action::MoveToTodo);
         assert_eq!(app.project().issues[2].column, Column::Todo);
         assert!(app.project().state_dirty);
@@ -5410,7 +5400,7 @@ mod tests {
         let mut app = app_with_issues();
         act(&mut app, Action::MoveIssueRight);
         assert_eq!(app.project().issues[0].column, Column::InProgress);
-        assert!(app.message.as_ref().unwrap().0.contains("u to undo"));
+        assert!(app.message().unwrap().0.contains("u to undo"));
 
         app.project_mut().state_dirty = false;
         act(&mut app, Action::Undo);
@@ -5424,7 +5414,7 @@ mod tests {
         let mut app = app_with_issues();
         app.project_mut().issues[0].column = Column::Done;
         app.project_mut().issues[0].done_at = Some(1700000000);
-        app.project_mut().selected_column = Column::Done.index();
+        app.project_mut().cursor.column = Column::Done;
 
         act(&mut app, Action::MoveToTodo);
         assert_eq!(app.project().issues[0].done_at, None);
@@ -5437,7 +5427,7 @@ mod tests {
     fn undo_after_repeated_moves_returns_to_start() {
         let mut app = app_with_issues();
         act(&mut app, Action::MoveToDone);
-        app.project_mut().selected_column = Column::Done.index();
+        app.project_mut().cursor.column = Column::Done;
         act(&mut app, Action::MoveIssueLeft);
         assert_eq!(app.project().issues[0].column, Column::CodeReview);
 
@@ -5470,7 +5460,7 @@ mod tests {
         act(&mut app, Action::Undo);
         assert_eq!(app.project().issues[0].column, Column::Todo);
         assert_eq!(app.project().issues[1].column, Column::CodeReview);
-        assert!(app.message.as_ref().unwrap().0.contains("1 skipped"));
+        assert!(app.message().unwrap().0.contains("1 skipped"));
     }
 
     #[test]
@@ -5481,14 +5471,14 @@ mod tests {
 
         act(&mut app, Action::Undo);
         assert_eq!(app.project().issues[0].column, Column::InProgress);
-        assert_eq!(app.message.as_ref().unwrap().1, MessageKind::Warning);
+        assert_eq!(app.message().unwrap().1, MessageKind::Warning);
     }
 
     #[test]
     fn undo_with_nothing_recorded_warns() {
         let mut app = app_with_issues();
         act(&mut app, Action::Undo);
-        assert_eq!(app.message.as_ref().unwrap().0, "Nothing to undo");
+        assert_eq!(app.message().unwrap().0, "Nothing to undo");
     }
 
     // ================================================================
@@ -5574,8 +5564,7 @@ mod tests {
         confirm_delete(&mut app, &["bork-1"]);
         assert!(app.project().issues[1].linked_issues.is_empty());
         assert!(app
-            .message
-            .as_ref()
+            .message()
             .is_some_and(|(text, _)| text.contains("u to undo")));
 
         act(&mut app, Action::Undo);
@@ -5913,8 +5902,7 @@ mod tests {
         );
         match app.pending_confirm() {
             Some(ConfirmAction::ArchiveIssue {
-                force: true,
-                teardown_due,
+                attempt: ArchiveAttempt::Forced { teardown_due },
                 ..
             }) => assert_eq!(teardown_due, &["bork-1"]),
             other => panic!("expected a forced ArchiveIssue, got {other:?}"),
@@ -5948,7 +5936,10 @@ mod tests {
             Some("2 issues stopped short (bork-1: plan not saved, bork-2: teardown exit 2). Archive anyway and lose the unsaved plans? (y/n)")
         );
         match app.pending_confirm() {
-            Some(ConfirmAction::ArchiveIssue { teardown_due, .. }) => {
+            Some(ConfirmAction::ArchiveIssue {
+                attempt: ArchiveAttempt::Forced { teardown_due },
+                ..
+            }) => {
                 assert_eq!(teardown_due, &["bork-1"])
             }
             other => panic!("expected a forced ArchiveIssue, got {other:?}"),
@@ -5957,11 +5948,16 @@ mod tests {
 
     #[test]
     fn a_forced_archive_runs_the_teardown_only_where_it_is_due() {
-        let due = vec!["bork-1".to_string()];
-        assert_eq!(archive_removal(false, &due, "bork-1"), Removal::Safe);
-        assert_eq!(archive_removal(true, &due, "bork-1"), Removal::Force);
+        let forced = ArchiveAttempt::Forced {
+            teardown_due: vec!["bork-1".to_string()],
+        };
         assert_eq!(
-            archive_removal(true, &due, "bork-2"),
+            archive_removal(&ArchiveAttempt::First, "bork-1"),
+            Removal::Safe
+        );
+        assert_eq!(archive_removal(&forced, "bork-1"), Removal::Force);
+        assert_eq!(
+            archive_removal(&forced, "bork-2"),
             Removal::ForceSkipTeardown
         );
     }
@@ -6048,8 +6044,7 @@ mod tests {
             Some(ConfirmAction::ArchiveIssue {
                 issue_ids,
                 project_id: confirmed_project,
-                force: true,
-                teardown_due,
+                attempt: ArchiveAttempt::Forced { teardown_due },
             }) => {
                 assert_eq!(issue_ids, &["bork-1"]);
                 assert_eq!(confirmed_project, &project_id);
@@ -6109,7 +6104,7 @@ mod tests {
         match app.pending_confirm() {
             Some(ConfirmAction::ArchiveIssue {
                 issue_ids,
-                force: true,
+                attempt: ArchiveAttempt::Forced { .. },
                 ..
             }) => assert_eq!(issue_ids, &["bork-1", "bork-2"]),
             _ => panic!("expected a forced ArchiveIssue"),
@@ -6149,7 +6144,10 @@ mod tests {
         assert!(show_queued_force_archive(&mut app));
         assert!(matches!(
             app.pending_confirm(),
-            Some(ConfirmAction::ArchiveIssue { force: true, .. })
+            Some(ConfirmAction::ArchiveIssue {
+                attempt: ArchiveAttempt::Forced { .. },
+                ..
+            })
         ));
     }
 
@@ -6314,7 +6312,7 @@ mod tests {
     #[test]
     fn add_issue_opens_dialog_for_current_column() {
         let mut app = app_with_issues();
-        app.project_mut().selected_column = 1; // InProgress
+        app.project_mut().cursor.column = Column::InProgress; // InProgress
         act(&mut app, Action::AddIssue);
         assert_eq!(app.input_mode(), InputMode::Dialog);
         let dialog = app.dialog().unwrap();
@@ -6382,9 +6380,9 @@ mod tests {
         act(&mut app, Action::KillSession);
         // No active session, so it just sets a message
         assert_eq!(app.input_mode(), InputMode::Normal);
-        let (msg, kind) = app.message.as_ref().unwrap();
+        let (msg, kind) = app.message().unwrap();
         assert!(msg.contains("No active session"));
-        assert_eq!(*kind, MessageKind::Warning);
+        assert_eq!(kind, MessageKind::Warning);
     }
 
     #[test]
@@ -6406,9 +6404,9 @@ mod tests {
     fn open_pr_no_pr_shows_warning() {
         let mut app = app_with_issues();
         act(&mut app, Action::OpenPR);
-        let (msg, kind) = app.message.as_ref().unwrap();
+        let (msg, kind) = app.message().unwrap();
         assert!(msg.contains("No PR found"));
-        assert_eq!(*kind, MessageKind::Warning);
+        assert_eq!(kind, MessageKind::Warning);
     }
 
     #[test]
@@ -6447,9 +6445,9 @@ mod tests {
     fn open_all_prs_no_pr_shows_warning() {
         let mut app = app_with_issues();
         act(&mut app, Action::OpenAllPRs);
-        let (msg, kind) = app.message.as_ref().unwrap();
+        let (msg, kind) = app.message().unwrap();
         assert!(msg.contains("No PR found"));
-        assert_eq!(*kind, MessageKind::Warning);
+        assert_eq!(kind, MessageKind::Warning);
         assert_eq!(app.input_mode(), InputMode::Normal);
     }
 
@@ -6460,18 +6458,18 @@ mod tests {
             .linear_links
             .push(crate::types::LinkedLinear::bare("VIL-9"));
         act(&mut app, Action::OpenLinear);
-        let (msg, kind) = app.message.as_ref().unwrap();
+        let (msg, kind) = app.message().unwrap();
         assert!(msg.contains("No Linear URL known for VIL-9"), "{msg}");
-        assert_eq!(*kind, MessageKind::Warning);
+        assert_eq!(kind, MessageKind::Warning);
     }
 
     #[test]
     fn open_linear_no_url_shows_warning() {
         let mut app = app_with_issues();
         act(&mut app, Action::OpenLinear);
-        let (msg, kind) = app.message.as_ref().unwrap();
+        let (msg, kind) = app.message().unwrap();
         assert!(msg.contains("No Linear issue linked"));
-        assert_eq!(*kind, MessageKind::Warning);
+        assert_eq!(kind, MessageKind::Warning);
     }
 
     // ================================================================
@@ -6522,9 +6520,9 @@ mod tests {
         let mut app = test_app();
         app.project_mut().config.debug = true;
         act(&mut app, Action::DebugInspect);
-        let (msg, kind) = app.message.as_ref().unwrap();
+        let (msg, kind) = app.message().unwrap();
         assert!(msg.contains("No issue selected"));
-        assert_eq!(*kind, MessageKind::Warning);
+        assert_eq!(kind, MessageKind::Warning);
     }
 
     #[test]
@@ -6535,9 +6533,9 @@ mod tests {
         // Title is empty by default, submit immediately
         act(&mut app, Action::DialogSubmit);
         assert_eq!(app.input_mode(), InputMode::Normal);
-        let (msg, kind) = app.message.as_ref().unwrap();
+        let (msg, kind) = app.message().unwrap();
         assert!(msg.contains("Title cannot be empty"));
-        assert_eq!(*kind, MessageKind::Warning);
+        assert_eq!(kind, MessageKind::Warning);
     }
 
     // --- Multi-project / sidebar tests ---
@@ -6683,7 +6681,7 @@ mod tests {
 
         let mut app = test_multi_app();
         open_sidebar(&mut app, 0);
-        let board_cursor = app.project().selected_row;
+        let board_cursor = app.project().cursor;
 
         press(&mut app, KeyCode::Char('?'));
         assert!(screen(&app).contains("Keybindings"));
@@ -6698,7 +6696,7 @@ mod tests {
         // not the board's.
         press(&mut app, KeyCode::Char('j'));
         assert_eq!(app.sidebar.as_ref().unwrap().selected, 1);
-        assert_eq!(app.project().selected_row, board_cursor);
+        assert_eq!(app.project().cursor, board_cursor);
 
         press(&mut app, KeyCode::Esc);
         assert!(!screen(&app).contains(" Projects "));
@@ -6776,7 +6774,7 @@ mod tests {
 
             assert!(crate::global_config::list_projects().is_empty());
             assert_eq!(app.sidebar.as_ref().unwrap().selected, 0);
-            assert!(app.message.is_none());
+            assert!(app.message().is_none());
         });
     }
 
@@ -6974,7 +6972,7 @@ mod tests {
         app.sidebar.as_mut().unwrap().selected = 3;
         handle_sidebar(&mut app, Action::SidebarToggleSwimlane);
         assert_eq!(app.sidebar.as_ref().unwrap().swimlanes.len(), 3);
-        assert!(app.message.is_some());
+        assert!(app.message().is_some());
     }
 
     #[test]
@@ -7019,15 +7017,15 @@ mod tests {
         let mut app = test_multi_app();
         app.sidebar.as_mut().unwrap().swimlanes = vec![app.projects[0].id(), app.projects[1].id()];
         app.focused_swimlane = 0;
-        app.projects[0].selected_column = 2;
-        app.projects[1].selected_column = 0;
-        app.projects[1].selected_row[2] = 7;
+        app.projects[0].cursor.column = Column::CodeReview;
+        app.projects[1].cursor.column = Column::Todo;
+        app.projects[1].cursor.rows[2] = 7;
 
         act(&mut app, Action::NextSwimlane);
 
-        assert_eq!(app.active_project().selected_column, 2);
+        assert_eq!(app.active_project().cursor.column, Column::CodeReview);
         assert_eq!(
-            app.active_project().selected_row[2],
+            app.active_project().cursor.rows[2],
             0,
             "row is clamped to the cards in the new lane's column"
         );
@@ -7097,8 +7095,8 @@ mod tests {
 
         let ctx = app.action_context();
         // Select first issue in beta
-        app.context_project_mut(&ctx).selected_column = 1; // InProgress
-        app.context_project_mut(&ctx).selected_row[1] = 0;
+        app.context_project_mut(&ctx).cursor.column = Column::InProgress; // InProgress
+        app.context_project_mut(&ctx).cursor.rows[1] = 0;
 
         act(&mut app, Action::DeleteIssue);
         assert_eq!(app.input_mode(), InputMode::Confirm);
@@ -7255,8 +7253,7 @@ mod tests {
         assert!(app.prune_dialog().is_none());
         assert!(app.input_mode() == InputMode::Normal);
         assert!(app
-            .message
-            .as_ref()
+            .message()
             .is_some_and(|(m, _)| m.contains("No worktrees")));
     }
 
@@ -7402,8 +7399,7 @@ mod tests {
         act(&mut app, Action::PruneConfirm);
         assert!(app.prune_dialog().is_none());
         assert!(app
-            .message
-            .as_ref()
+            .message()
             .is_some_and(|(m, _)| m.contains("Pruning 1 worktree(s)")));
     }
 
@@ -7443,9 +7439,9 @@ mod tests {
             assert!(matches!(post, PostAction::None));
             assert!(app.launches.is_empty());
             assert!(app.dialog().is_none());
-            let (msg, kind) = app.message.as_ref().unwrap();
+            let (msg, kind) = app.message().unwrap();
             assert_eq!(msg, "cloud agent is still being created");
-            assert_eq!(*kind, MessageKind::Warning);
+            assert_eq!(kind, MessageKind::Warning);
         }
     }
 
@@ -7455,9 +7451,9 @@ mod tests {
         app.project_mut().issues.push(cloud_issue("bork-1", None));
         act(&mut app, Action::KillSession);
         assert_eq!(app.input_mode(), InputMode::Normal);
-        let (msg, kind) = app.message.as_ref().unwrap();
+        let (msg, kind) = app.message().unwrap();
         assert!(msg.contains("bork issue cancel bork-1"), "{msg}");
-        assert_eq!(*kind, MessageKind::Warning);
+        assert_eq!(kind, MessageKind::Warning);
     }
 
     #[test]
@@ -7468,7 +7464,7 @@ mod tests {
         let post = act(&mut app, Action::StartSession);
         assert!(matches!(post, PostAction::None));
         assert!(app.launches.is_empty());
-        let (msg, _) = app.message.as_ref().unwrap();
+        let (msg, _) = app.message().unwrap();
         assert_eq!(msg, "No marked issues could be started");
     }
 

@@ -64,8 +64,8 @@ pub fn render_import_picker(frame: &mut Frame, app: &App) {
     let on_github = app.picker_tab == ImportSource::GitHub;
     let notice = if !on_github || project.live.gh_missing {
         ""
-    } else if let Some((message, MessageKind::Warning | MessageKind::Error)) = &app.message {
-        message.as_str()
+    } else if let Some((message, MessageKind::Warning | MessageKind::Error)) = app.message() {
+        message
     } else {
         project.live.github_error.as_deref().unwrap_or("")
     };
