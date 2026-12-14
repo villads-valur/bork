@@ -205,7 +205,7 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
     let prompt_rows = inner
         .height
         .saturating_sub(next_row + 2)
-        .clamp(3, PROMPT_VISIBLE_LINES);
+        .clamp(1, PROMPT_VISIBLE_LINES);
     let prompt_area = Rect::new(
         inner.x + 1,
         inner.y + next_row,
@@ -513,6 +513,15 @@ mod tests {
         let prompt = row_with(&rows, "Prompt:");
         let footer = row_with(&rows, "Ctrl+S:start");
         assert!(prompt < footer, "{}", rows.join("\n"));
+        let bottom_border = rows
+            .iter()
+            .rposition(|row| row.contains('\u{2514}'))
+            .unwrap();
+        assert!(
+            rows[bottom_border].trim_end().ends_with("\u{2500}\u{2518}"),
+            "the prompt scrollbar ran over the border:\n{}",
+            rows.join("\n")
+        );
     }
 
     fn dialog_screen(app: &App) -> Vec<String> {
