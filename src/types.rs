@@ -1,13 +1,45 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Parse the CLI name of a `ValueEnum` (`Column`, `AgentMode`, `IssueKind`)
+/// outside a clap flag, e.g. a config value or a positional argument. Takes
+/// the same names and aliases as the flags, ignoring case and surrounding
+/// whitespace. The error lists the accepted names.
+pub fn parse_value_enum<T: ValueEnum>(value: &str) -> Result<T, String> {
+    T::from_str(value.trim(), true).map_err(|_| {
+        let names: Vec<String> = T::value_variants()
+            .iter()
+            .filter_map(ValueEnum::to_possible_value)
+            .map(|possible| possible.get_name().to_string())
+            .collect();
+        format!("unknown value '{value}' (expected {})", names.join(", "))
+    })
+}
+
+/// [`AgentKind::parse`] with an error that lists the agents, for `--agent`
+/// flags and `bork config set`. Agent names come from the provider registry,
+/// so `AgentKind` is not a `ValueEnum`.
+pub fn parse_agent_kind(value: &str) -> Result<AgentKind, String> {
+    AgentKind::parse(value).ok_or_else(|| {
+        format!(
+            "Unknown agent '{}'. Options: {}",
+            value,
+            crate::external::agent::display_names_csv()
+        )
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 pub enum Column {
     #[serde(alias = "Planning")]
+    #[value(aliases = ["to-do", "to_do"])]
     Todo,
+    #[value(aliases = ["in_progress", "inprogress"])]
     InProgress,
+    #[value(aliases = ["code_review", "codereview", "review"])]
     CodeReview,
     Done,
 }
@@ -108,7 +140,7 @@ impl fmt::Display for AgentKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ValueEnum)]
 pub enum AgentMode {
     Plan,
     Build,
@@ -117,16 +149,6 @@ pub enum AgentMode {
 }
 
 impl AgentMode {
-    /// Parse a mode name from config (case-insensitive).
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "plan" => Some(AgentMode::Plan),
-            "build" => Some(AgentMode::Build),
-            "yolo" => Some(AgentMode::Yolo),
-            _ => None,
-        }
-    }
-
     /// Cycles Plan → Build → Plan (for OpenCode, which has no yolo mode).
     pub fn toggle(self) -> Self {
         match self {
@@ -170,18 +192,21 @@ impl fmt::Display for PrImportSource {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 pub enum IssueKind {
     #[default]
     Agentic,
+    #[value(name = "todo", aliases = ["non-agentic", "nonagentic"])]
     NonAgentic,
     /// Coordinates work across multiple bork issues: maintains a plan file,
     /// spawns issues via `bork issue start`, and monitors their agents.
+    #[value(aliases = ["orch", "planner"])]
     Orchestrator,
     /// A Cursor cloud agent. Runs on Cursor's VMs, so it has no tmux session
     /// and no worktree; its state lives in `Issue.cloud`. Not agentic in the
     /// `is_agentic` sense, so no local launch path (including bulk start)
     /// ever picks it up.
+    #[value(skip)]
     Cloud,
 }
 
@@ -891,7 +916,6 @@ impl Issue {
         !self.linear_links.is_empty()
     }
 
-    #[allow(dead_code)] // Symmetric with has_linear(); natural API for issue state checks
     pub fn has_pr(&self) -> bool {
         !self.github_pr_links.is_empty() || self.github_stack.is_some()
     }
@@ -932,11 +956,6 @@ impl Issue {
 
     pub fn has_pr_number(&self, number: u32) -> bool {
         self.github_pr_links.iter().any(|l| l.number == number)
-    }
-
-    #[allow(dead_code)] // Used for deduplication when importing Linear issues
-    pub fn has_linear_id(&self, id: &str) -> bool {
-        self.linear_links.iter().any(|l| l.id == id)
     }
 
     pub fn has_links(&self) -> bool {
@@ -1075,14 +1094,32 @@ pub struct GithubStackPullRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::test_issue;
 
-    fn test_issue(id: &str, column: Column) -> Issue {
-        Issue::new(
-            id,
-            format!("Test issue {}", id),
-            column,
-            AgentKind::OpenCode,
-        )
+    // --- CLI enum names ---
+
+    #[test]
+    fn parse_value_enum_takes_names_and_aliases_ignoring_case_and_spaces() {
+        assert_eq!(parse_value_enum(" In_Progress "), Ok(Column::InProgress));
+        assert_eq!(parse_value_enum("review"), Ok(Column::CodeReview));
+        assert_eq!(parse_value_enum("to-do"), Ok(Column::Todo));
+        assert_eq!(parse_value_enum("YOLO"), Ok(AgentMode::Yolo));
+        assert_eq!(parse_value_enum("non-agentic"), Ok(IssueKind::NonAgentic));
+        assert_eq!(parse_value_enum("planner"), Ok(IssueKind::Orchestrator));
+    }
+
+    #[test]
+    fn parse_value_enum_error_lists_the_names_and_leaves_out_cloud() {
+        assert_eq!(
+            parse_value_enum::<IssueKind>("cloud"),
+            Err("unknown value 'cloud' (expected agentic, todo, orchestrator)".to_string())
+        );
+        assert_eq!(
+            parse_value_enum::<Column>("later"),
+            Err(
+                "unknown value 'later' (expected todo, in-progress, code-review, done)".to_string()
+            )
+        );
     }
 
     // --- PR types ---
