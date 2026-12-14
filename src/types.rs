@@ -786,6 +786,13 @@ impl Issue {
         }
     }
 
+    /// Record a finished archive: the worktree is gone and the issue is Done.
+    /// Call once the teardown (`ops::archive_teardown`) has succeeded.
+    pub fn mark_archived(&mut self, now: u64) {
+        self.worktree = None;
+        self.move_to_column(Column::Done, now);
+    }
+
     /// Attach a worktree to this issue. Clears the `pruned_at` marker so the
     /// "pruned" card indicator disappears, and `setup_ran` because the setup
     /// script is scoped to a worktree — a fresh checkout (re-attach after a
@@ -966,6 +973,19 @@ impl Issue {
         self.linked_issues
             .iter()
             .any(|l| l.eq_ignore_ascii_case(id))
+    }
+
+    /// Record a link to `id` on this side only, unless it's already there.
+    /// `ops::set_linked` links two live issues on both sides.
+    pub fn add_link(&mut self, id: &str) {
+        if !self.is_linked_to(id) {
+            self.linked_issues.push(id.to_string());
+        }
+    }
+
+    /// Drop the link to `id` on this side only.
+    pub fn remove_link(&mut self, id: &str) {
+        self.linked_issues.retain(|l| !l.eq_ignore_ascii_case(id));
     }
 }
 
@@ -1420,6 +1440,18 @@ mod tests {
         let mut issue = test_issue("bork-1", Column::Todo);
         issue.move_to_column(Column::InProgress, 1700000000);
         assert_eq!(issue.done_at, None);
+    }
+
+    #[test]
+    fn mark_archived_drops_the_worktree_and_moves_to_done() {
+        let mut issue = test_issue("bork-1", Column::InProgress);
+        issue.worktree = Some("bork-1-fix".into());
+
+        issue.mark_archived(1700000000);
+
+        assert_eq!(issue.worktree, None);
+        assert_eq!(issue.column, Column::Done);
+        assert_eq!(issue.done_at, Some(1700000000));
     }
 
     fn draft(column: Column, prompt: Option<&str>) -> IssueDraft {

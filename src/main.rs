@@ -1250,7 +1250,7 @@ fn run_prune_command(
     use std::io::Write;
 
     let config = config::load_config();
-    let mut state = config::load_state(&config.project_root);
+    let state = config::load_state(&config.project_root);
 
     let names = discover_worktree_names(&config.project_root);
     let statuses = worktree_statuses(&config.project_root, &names);
@@ -1354,9 +1354,13 @@ fn run_prune_command(
     }
 
     let now = app::unix_now();
-    apply_outcome_to_issues(&mut state.issues, &outcome, now);
-    state.last_prune_at = Some(now);
-    config::save_state(&state, &config.project_root)?;
+    // On the state as it is now, not the copy loaded before the prompt and
+    // the removals, so writes made meanwhile aren't lost.
+    ops::with_state(&config.project_root, |state| {
+        apply_outcome_to_issues(&mut state.issues, &outcome, now);
+        state.last_prune_at = Some(now);
+        Ok(())
+    })?;
 
     println!("\nDone. Pruned {} worktree(s).", outcome.removed_count());
     worktree::empty_trash(&config.project_root);
@@ -2020,39 +2024,24 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
     let link_target = opts
         .link
         .or_else(session_issue_id)
-        .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case(&issue.id));
+        .filter(|id| !id.is_empty() && !ops::same_issue_id(id, &issue.id));
 
-    let state = ops::record_start(
+    let linked_to = ops::record_start(
         project_root,
         &issue,
         outcome.agent_session_id,
         outcome.setup_ran,
+        link_target.as_deref(),
     )?;
 
-    let linked_to = link_target.and_then(|target| {
-        let target_exists = state
-            .issues
-            .iter()
-            .any(|i| i.id.eq_ignore_ascii_case(&target));
-        if !target_exists {
-            // An env-derived target missing here means a cross-project spawn:
-            // skip quietly. An explicit --link miss is a user error worth noting.
-            if explicit_link {
-                eprintln!(
-                    "Warning: --link target '{}' not found in this project; issue not linked",
-                    target
-                );
-            }
-            return None;
-        }
-        match ops::link_issues(project_root, &issue.id, &target) {
-            Ok((_, other)) => Some(other),
-            Err(e) => {
-                eprintln!("Warning: failed to link {} to {}: {}", issue.id, target, e);
-                None
-            }
-        }
-    });
+    // An env-derived target missing here means a cross-project spawn: skip
+    // quietly. An explicit --link miss is a user error worth noting.
+    if let (None, Some(target), true) = (&linked_to, &link_target, explicit_link) {
+        eprintln!(
+            "Warning: --link target '{}' not found in this project; issue not linked",
+            target
+        );
+    }
 
     Ok(StartIssueReport {
         issue_id: issue.id,
