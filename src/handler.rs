@@ -2998,7 +2998,13 @@ mod tests {
 
     fn test_app() -> App {
         let state = crate::config::AppState::default();
-        let mut app = App::new(test_config(), state);
+        // A project default prompt is set so the dialog tests catch it
+        // leaking into an issue's own prompt.
+        let config = AppConfig {
+            default_prompt: Some("Check AGENTS.md for context.".to_string()),
+            ..test_config()
+        };
+        let mut app = App::new(config, state);
         app.project_mut().available_agents = AgentKind::ALL.to_vec();
         app
     }

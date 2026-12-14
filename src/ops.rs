@@ -114,6 +114,8 @@ pub fn linked_component(issues: &[Issue], anchor: &str) -> HashSet<String> {
 
 pub fn list_issues(project_root: &Path, opts: &ListOptions) -> anyhow::Result<String> {
     let state = config::load_state(project_root);
+    // Loaded only for its warnings about a broken config file.
+    config::load_config_from(project_root);
 
     let component = opts
         .linked
