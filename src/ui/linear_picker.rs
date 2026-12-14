@@ -1,13 +1,13 @@
 use std::collections::HashSet;
 
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::{App, ImportSource, LinearPickerContext};
-use crate::ui::styles;
+use crate::ui::{status_bar, styles};
 
 const PICKER_MIN_WIDTH: u16 = 50;
 const PICKER_MAX_WIDTH: u16 = 100;
@@ -22,38 +22,18 @@ pub fn render_import_picker(frame: &mut Frame, app: &App) {
     let tabs = app.picker_tabs();
     let show_tabs = tabs.len() > 1;
 
-    let area = frame.area();
-    let width = (area.width * 70 / 100)
-        .clamp(PICKER_MIN_WIDTH, PICKER_MAX_WIDTH)
-        .min(area.width);
-    let height = (VISIBLE_ITEMS as u16 + if show_tabs { 11 } else { 8 }).min(area.height);
-    let x = area.width.saturating_sub(width) / 2;
-    let y = area.height.saturating_sub(height) / 2;
-
-    let picker_area = Rect::new(x, y, width, height);
-    frame.render_widget(Clear, picker_area);
+    let width = (frame.area().width * 70 / 100).clamp(PICKER_MIN_WIDTH, PICKER_MAX_WIDTH);
+    let height = VISIBLE_ITEMS as u16 + if show_tabs { 11 } else { 8 };
 
     let picker_title = match (app.linear_picker_context, app.picker_tab) {
-        (LinearPickerContext::Attach, ImportSource::GitHub) => " Attach GitHub PRs ",
-        (LinearPickerContext::Attach, ImportSource::Linear) => " Attach Linear Issues ",
-        (LinearPickerContext::Attach, ImportSource::LinearProject) => " Attach Linear Projects ",
-        (_, ImportSource::GitHub) => " Import GitHub PR ",
-        (_, ImportSource::LinearProject) => " Import Linear Project ",
-        (_, ImportSource::Linear) => " Import Linear Issue ",
+        (LinearPickerContext::Attach, ImportSource::GitHub) => "Attach GitHub PRs",
+        (LinearPickerContext::Attach, ImportSource::Linear) => "Attach Linear Issues",
+        (LinearPickerContext::Attach, ImportSource::LinearProject) => "Attach Linear Projects",
+        (_, ImportSource::GitHub) => "Import GitHub PR",
+        (_, ImportSource::LinearProject) => "Import Linear Project",
+        (_, ImportSource::Linear) => "Import Linear Issue",
     };
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(styles::ACCENT))
-        .title(Span::styled(
-            picker_title,
-            Style::default()
-                .fg(styles::ACCENT)
-                .add_modifier(Modifier::BOLD),
-        ));
-
-    let inner = block.inner(picker_area);
-    frame.render_widget(block, picker_area);
+    let inner = styles::popup(frame, picker_title, width, height);
 
     if inner.height < 4 || inner.width < 10 {
         return;
@@ -80,12 +60,7 @@ pub fn render_import_picker(frame: &mut Frame, app: &App) {
     };
 
     let search_line = Line::from(vec![
-        Span::styled(
-            "Search: ",
-            Style::default()
-                .fg(styles::ACCENT)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled("Search: ", styles::accent_bold()),
         Span::styled(&search_display, Style::default().fg(styles::TEXT)),
         Span::styled("\u{2588}", Style::default().fg(styles::ACCENT)),
     ]);
@@ -157,12 +132,7 @@ pub fn render_import_picker(frame: &mut Frame, app: &App) {
     let footer_area = Rect::new(inner.x + 1, footer_y, inner.width - 2, 1);
     let loading =
         app.picker_tab == ImportSource::GitHub && app.active_project().live.github_fetching();
-    let mut content_area = footer_area;
-    if loading {
-        content_area.width = content_area
-            .width
-            .saturating_sub(super::status_bar::SPINNER_WIDTH);
-    }
+    let content_area = status_bar::footer_with_spinner(frame, app, footer_area, loading);
 
     let count = match app.picker_tab {
         ImportSource::Linear => app.filtered_linear_issues().len(),
@@ -179,9 +149,6 @@ pub fn render_import_picker(frame: &mut Frame, app: &App) {
         app.active_project().live.stacks_available && !app.active_project().live.gh_missing,
     );
     frame.render_widget(Paragraph::new(footer), content_area);
-    if loading {
-        super::status_bar::render_loading_spinner(frame, app, footer_area);
-    }
 }
 
 fn picker_footer(
@@ -202,40 +169,22 @@ fn picker_footer(
     if source == ImportSource::GitHub && stacks_available {
         bindings.push(("Ctrl+s", "stack"));
     }
-    let required = bindings
-        .iter()
-        .map(|(key, label)| key.len() + label.len() + 3)
-        .sum::<usize>()
-        + "Esc close".len()
-        + counter.len()
-        + 2;
-    if required + "Ctrl+r refresh  ".len() <= width {
-        bindings.push(("Ctrl+r", "refresh"));
-    }
     bindings.push(("Esc", "close"));
-    let mut spans = Vec::new();
-    for (index, (key, label)) in bindings.iter().enumerate() {
-        if index > 0 {
-            spans.push(Span::raw("  "));
-        }
-        spans.push(Span::styled(*key, styles::statusbar_key_style()));
-        spans.push(Span::styled(
-            format!(" {label}"),
-            styles::statusbar_desc_style(),
-        ));
+    // Refresh is the one optional hint: it goes when the row gets narrow.
+    let mut with_refresh = bindings.clone();
+    with_refresh.insert(bindings.len() - 1, ("Ctrl+r", "refresh"));
+    let mut line = styles::key_hints(&with_refresh);
+    if line.width() + 2 + counter.len() > width {
+        line = styles::key_hints(&bindings);
     }
-    let used: usize = spans.iter().map(Span::width).sum();
-    spans.push(Span::raw(
-        " ".repeat(width.saturating_sub(used + counter.len()).max(1)),
-    ));
-    spans.push(Span::styled(counter, styles::dim_style()));
-    Line::from(spans)
+    let gap = width.saturating_sub(line.width() + counter.len()).max(1);
+    line.push_span(Span::raw(" ".repeat(gap)));
+    line.push_span(Span::styled(counter, styles::dim_style()));
+    line
 }
 
 fn render_tab_bar(frame: &mut Frame, tabs: &[ImportSource], active: ImportSource, area: Rect) {
-    let active_style = Style::default()
-        .fg(styles::ACCENT)
-        .add_modifier(Modifier::BOLD);
+    let active_style = styles::accent_bold();
     let bracket_style = Style::default().fg(styles::ACCENT);
     let inactive_style = styles::dim_style();
 
@@ -324,9 +273,7 @@ fn render_linear_list(
 
             let pointer = if is_selected { "\u{25b8} " } else { "  " };
             let pointer_style = if is_selected {
-                Style::default()
-                    .fg(styles::ACCENT)
-                    .add_modifier(Modifier::BOLD)
+                styles::accent_bold()
             } else {
                 Style::default()
             };
@@ -430,9 +377,7 @@ fn render_linear_project_list(
 
         let pointer = if is_selected { "\u{25b8} " } else { "  " };
         let pointer_style = if is_selected {
-            Style::default()
-                .fg(styles::ACCENT)
-                .add_modifier(Modifier::BOLD)
+            styles::accent_bold()
         } else {
             Style::default()
         };
@@ -518,9 +463,7 @@ fn render_github_list(
 
             let pointer = if is_selected { "\u{25b8} " } else { "  " };
             let pointer_style = if is_selected {
-                Style::default()
-                    .fg(styles::ACCENT)
-                    .add_modifier(Modifier::BOLD)
+                styles::accent_bold()
             } else {
                 Style::default()
             };
@@ -642,7 +585,7 @@ mod tests {
             .map(|span| span.content.as_ref())
             .collect();
         assert!(!text.contains("Ctrl+s"));
-        assert!(text.contains("Enter toggle"));
+        assert!(text.contains("Enter:toggle"));
     }
 
     #[test]
@@ -662,9 +605,10 @@ mod tests {
                 .iter()
                 .map(|span| span.content.as_ref())
                 .collect();
-            assert!(text.contains("Enter toggle"));
-            assert!(text.contains("Ctrl+s stack"));
-            assert!(text.contains("Esc close"));
+            assert!(text.contains("Enter:toggle"));
+            assert!(text.contains("Ctrl+s:stack"));
+            assert!(text.contains("Esc:close"));
+            assert_eq!(text.contains("Ctrl+r:refresh"), width > 46);
             assert!(text.ends_with("1/554"));
             assert_eq!(text.matches("Enter").count(), 1);
         }

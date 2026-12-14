@@ -1,12 +1,13 @@
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::{App, Project};
+use crate::text::count_of;
 use crate::types::{GithubStackPullRequest, PrState};
-use crate::ui::{card, styles};
+use crate::ui::{card, status_bar, styles};
 
 pub fn render(frame: &mut Frame, app: &App) {
     let Some(details) = &app.stack_details else {
@@ -32,23 +33,12 @@ pub fn render(frame: &mut Frame, app: &App) {
     if width < 10 || height < 5 {
         return;
     }
-    let area = Rect::new(
-        size.x + (size.width - width) / 2,
-        size.y + (size.height - height) / 2,
-        width,
-        height,
-    );
-    frame.render_widget(Clear, area);
     let title = match issue.github_stack {
-        Some(number) => format!(" Stack #{number} · {} ", issue.id),
-        None => format!(" PRs · {} ", issue.id),
+        Some(number) => format!("Stack #{number} · {}", issue.id),
+        None => format!("PRs · {}", issue.id),
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(title)
-        .border_style(Style::default().fg(styles::ACCENT));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = styles::popup(frame, &title, width, height);
+    let footer_area = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
 
     let refresh_error = project
         .live
@@ -59,8 +49,8 @@ pub fn render(frame: &mut Frame, app: &App) {
         let members = project.linked_pr_members(issue);
         let summary = refresh_error.unwrap_or_else(|| {
             format!(
-                "{} PRs · CI: {}",
-                members.len(),
+                "{} · CI: {}",
+                count_of(members.len(), "PR"),
                 project.member_checks(&members).label()
             )
         });
@@ -76,37 +66,31 @@ pub fn render(frame: &mut Frame, app: &App) {
         return;
     }
     let Some(stack) = project.attached_stack(issue) else {
-        if project.live.github_loading() {
-            if project.live.github_fetching() {
-                super::status_bar::render_loading_spinner(frame, app, inner);
-            }
+        let loading = project.live.github_loading();
+        let hints: &[(&str, &str)] = if loading {
+            &[("Esc", "close")]
+        } else {
             frame.render_widget(
-                Paragraph::new("Esc close"),
-                Rect::new(
-                    inner.x,
-                    inner.bottom() - 1,
-                    inner.width.saturating_sub(super::status_bar::SPINNER_WIDTH),
-                    1,
-                ),
+                Paragraph::new(format!(
+                    "Stack {} · {}",
+                    project.live.missing_github_status(),
+                    project.live.github_error.as_deref().unwrap_or("")
+                )),
+                inner,
             );
-            return;
-        }
-        frame.render_widget(
-            Paragraph::new(format!(
-                "Stack {} · {} · P refresh · Esc close",
-                project.live.missing_github_status(),
-                project.live.github_error.as_deref().unwrap_or("")
-            )),
-            inner,
-        );
+            &[("P", "refresh"), ("Esc", "close")]
+        };
+        let fetching = loading && project.live.github_fetching();
+        let hint_area = status_bar::footer_with_spinner(frame, app, footer_area, fetching);
+        frame.render_widget(Paragraph::new(styles::key_hints(hints)), hint_area);
         return;
     };
     let summary = if let Some(error) = refresh_error {
         error
     } else if project.live.stacks_available {
         format!(
-            "{} PRs · base {} · CI: {}",
-            stack.pull_requests.len(),
+            "{} · base {} · CI: {}",
+            count_of(stack.pull_requests.len(), "PR"),
             stack.base_ref,
             project.stack_checks(stack).label()
         )
@@ -191,26 +175,27 @@ fn render_members(
         );
     }
     let footer = if let Some((message, _)) = &app.message {
-        message.clone()
+        Line::styled(message.clone(), styles::dim_style())
     } else {
-        format!(
-            "j/k move  o open  O open all  R review all  P refresh  Esc close  {}/{}",
-            (offset + visible).min(members.len()),
-            members.len()
-        )
+        let mut hints = styles::key_hints(&[
+            ("j/k", "move"),
+            ("o", "open"),
+            ("O", "open all"),
+            ("R", "review all"),
+            ("P", "refresh"),
+            ("Esc", "close"),
+        ]);
+        hints.push_span(Span::styled(
+            format!(
+                "  {}/{}",
+                (offset + visible).min(members.len()),
+                members.len()
+            ),
+            styles::dim_style(),
+        ));
+        hints
     };
     let footer_area = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
-    let mut content_area = footer_area;
-    if loading {
-        content_area.width = content_area
-            .width
-            .saturating_sub(super::status_bar::SPINNER_WIDTH);
-    }
-    frame.render_widget(
-        Paragraph::new(footer).style(styles::dim_style()),
-        content_area,
-    );
-    if loading {
-        super::status_bar::render_loading_spinner(frame, app, footer_area);
-    }
+    let content_area = status_bar::footer_with_spinner(frame, app, footer_area, loading);
+    frame.render_widget(Paragraph::new(footer), content_area);
 }

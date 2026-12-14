@@ -1,7 +1,7 @@
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::{App, InputMode};
@@ -20,31 +20,9 @@ pub fn render_debug_inspector(frame: &mut Frame, app: &App) {
     };
 
     let area = frame.area();
-    let width = (area.width * INSPECTOR_WIDTH_PCT / 100)
-        .max(40)
-        .min(area.width);
-    let height = (area.height * INSPECTOR_HEIGHT_PCT / 100)
-        .max(10)
-        .min(area.height);
-    let x = area.width.saturating_sub(width) / 2;
-    let y = area.height.saturating_sub(height) / 2;
-
-    let popup_area = Rect::new(x, y, width, height);
-
-    frame.render_widget(Clear, popup_area);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(styles::ACCENT))
-        .title(Span::styled(
-            " Debug: Issue ",
-            Style::default()
-                .fg(styles::ACCENT)
-                .add_modifier(Modifier::BOLD),
-        ));
-
-    let inner = block.inner(popup_area);
-    frame.render_widget(block, popup_area);
+    let width = (area.width * INSPECTOR_WIDTH_PCT / 100).max(40);
+    let height = (area.height * INSPECTOR_HEIGHT_PCT / 100).max(10);
+    let inner = styles::popup(frame, "Debug: Issue", width, height);
 
     if inner.height < 3 || inner.width < 10 {
         return;
@@ -76,15 +54,10 @@ pub fn render_debug_inspector(frame: &mut Frame, app: &App) {
         String::new()
     };
 
-    let footer = Line::from(vec![
-        Span::styled(" Esc", styles::statusbar_key_style()),
-        Span::styled(":close  ", styles::statusbar_desc_style()),
-        Span::styled("j/k", styles::statusbar_key_style()),
-        Span::styled(":scroll", styles::statusbar_desc_style()),
-        Span::styled(scroll_indicator, styles::dim_style()),
-    ]);
+    let mut footer = styles::key_hints(&[("Esc", "close"), ("j/k", "scroll")]);
+    footer.push_span(Span::styled(scroll_indicator, styles::dim_style()));
     frame.render_widget(
         Paragraph::new(footer),
-        Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1),
+        Rect::new(inner.x + 1, inner.y + inner.height - 1, inner.width - 1, 1),
     );
 }

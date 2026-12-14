@@ -1,7 +1,7 @@
 use ratatui::layout::Rect;
-use ratatui::style::{Modifier, Style};
+use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::App;
@@ -19,27 +19,13 @@ pub fn render_link_picker(frame: &mut Frame, app: &App) {
     let candidates = app.link_picker_candidates();
     let count = candidates.len();
 
-    let area = frame.area();
-    let width = (area.width * 70 / 100).clamp(PICKER_MIN_WIDTH, PICKER_MAX_WIDTH);
-    let height = (VISIBLE_ITEMS as u16 + 7).min(area.height);
-    let x = area.width.saturating_sub(width) / 2;
-    let y = area.height.saturating_sub(height) / 2;
-
-    let picker_area = Rect::new(x, y, width, height);
-    frame.render_widget(Clear, picker_area);
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(styles::ACCENT))
-        .title(Span::styled(
-            format!(" Link {} to ", picker.anchor_id),
-            Style::default()
-                .fg(styles::ACCENT)
-                .add_modifier(Modifier::BOLD),
-        ));
-
-    let inner = block.inner(picker_area);
-    frame.render_widget(block, picker_area);
+    let width = (frame.area().width * 70 / 100).clamp(PICKER_MIN_WIDTH, PICKER_MAX_WIDTH);
+    let inner = styles::popup(
+        frame,
+        &format!("Link {} to", picker.anchor_id),
+        width,
+        VISIBLE_ITEMS as u16 + 7,
+    );
 
     if inner.height < 4 || inner.width < 10 {
         return;
@@ -50,12 +36,7 @@ pub fn render_link_picker(frame: &mut Frame, app: &App) {
 
     let search_area = Rect::new(inner.x + 1, row_y, inner.width - 2, 1);
     let search_line = Line::from(vec![
-        Span::styled(
-            "Search: ",
-            Style::default()
-                .fg(styles::ACCENT)
-                .add_modifier(Modifier::BOLD),
-        ),
+        Span::styled("Search: ", styles::accent_bold()),
         Span::styled(&picker.search, Style::default().fg(styles::TEXT)),
         Span::styled("\u{2588}", Style::default().fg(styles::ACCENT)),
     ]);
@@ -105,9 +86,7 @@ pub fn render_link_picker(frame: &mut Frame, app: &App) {
 
             let pointer = if is_selected { "\u{25b8} " } else { "  " };
             let pointer_style = if is_selected {
-                Style::default()
-                    .fg(styles::ACCENT)
-                    .add_modifier(Modifier::BOLD)
+                styles::accent_bold()
             } else {
                 Style::default()
             };
@@ -137,17 +116,14 @@ pub fn render_link_picker(frame: &mut Frame, app: &App) {
 
     let footer_y = inner.y + inner.height - 1;
     let footer_area = Rect::new(inner.x + 1, footer_y, inner.width - 2, 1);
-    let footer_spans = vec![
-        Span::styled("Enter", styles::statusbar_key_style()),
-        Span::styled(":toggle  ", styles::statusbar_desc_style()),
-        Span::styled("\u{2191}\u{2193}", styles::statusbar_key_style()),
-        Span::styled(":navigate  ", styles::statusbar_desc_style()),
-        Span::styled("Esc", styles::statusbar_key_style()),
-        Span::styled(":close", styles::statusbar_desc_style()),
-        Span::styled(
-            format!("  {}/{}", count.min(picker.selected + 1), count),
-            styles::dim_style(),
-        ),
-    ];
-    frame.render_widget(Paragraph::new(Line::from(footer_spans)), footer_area);
+    let mut footer = styles::key_hints(&[
+        ("Enter", "toggle"),
+        ("\u{2191}\u{2193}", "navigate"),
+        ("Esc", "close"),
+    ]);
+    footer.push_span(Span::styled(
+        format!("  {}/{}", count.min(picker.selected + 1), count),
+        styles::dim_style(),
+    ));
+    frame.render_widget(Paragraph::new(footer), footer_area);
 }

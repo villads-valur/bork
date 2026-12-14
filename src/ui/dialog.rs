@@ -3,9 +3,7 @@ use std::collections::BTreeMap;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{
-    Block, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
-};
+use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 use ratatui::Frame;
 
 use crate::app::{App, DialogField, DialogState, MessageKind};
@@ -24,36 +22,13 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
         None => return,
     };
 
-    let area = frame.area();
-    let width = (area.width * 60 / 100)
-        .clamp(DIALOG_MIN_WIDTH, DIALOG_MAX_WIDTH)
-        .min(area.width);
-    let height = DIALOG_HEIGHT.min(area.height);
-    let x = area.width.saturating_sub(width) / 2;
-    let y = area.height.saturating_sub(height) / 2;
-
-    let dialog_area = Rect::new(x, y, width, height);
-
-    frame.render_widget(Clear, dialog_area);
-
+    let width = (frame.area().width * 60 / 100).clamp(DIALOG_MIN_WIDTH, DIALOG_MAX_WIDTH);
     let dialog_title = if dialog.editing_index.is_some() {
-        " Edit Issue "
+        "Edit Issue"
     } else {
-        " New Issue "
+        "New Issue"
     };
-
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(styles::ACCENT))
-        .title(Span::styled(
-            dialog_title,
-            Style::default()
-                .fg(styles::ACCENT)
-                .add_modifier(Modifier::BOLD),
-        ));
-
-    let inner = block.inner(dialog_area);
-    frame.render_widget(block, dialog_area);
+    let inner = styles::popup(frame, dialog_title, width, DIALOG_HEIGHT);
 
     if inner.height < 12 || inner.width < 10 {
         return;
@@ -215,9 +190,9 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
         || dialog.is_on_linear_project_field()
         || dialog.is_on_github_field();
     let submit_hint = if dialog.editing_index.is_some() || dialog.kind == IssueKind::NonAgentic {
-        ":save  "
+        "save"
     } else {
-        ":start  "
+        "start"
     };
 
     // The app footer is hidden behind the dialog, so warnings raised from
@@ -230,41 +205,20 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
                 Color::Yellow
             };
             Line::from(Span::styled(message.as_str(), Style::default().fg(color)))
-        } else if on_external_field {
-            Line::from(vec![
-                Span::styled("Space", styles::statusbar_key_style()),
-                Span::styled(":attach  ", styles::statusbar_desc_style()),
-                Span::styled("Bksp", styles::statusbar_key_style()),
-                Span::styled(":detach  ", styles::statusbar_desc_style()),
-                Span::styled("Ctrl+S", styles::statusbar_key_style()),
-                Span::styled(submit_hint, styles::statusbar_desc_style()),
-                Span::styled("Esc", styles::statusbar_key_style()),
-                Span::styled(":cancel", styles::statusbar_desc_style()),
-            ])
         } else {
-            let next_key = if is_prompt_focused { "Tab" } else { "Enter" };
-            let mut spans = vec![
-                Span::styled(next_key, styles::statusbar_key_style()),
-                Span::styled(":next  ", styles::statusbar_desc_style()),
-            ];
-            if is_prompt_focused {
-                spans.push(Span::styled("Ctrl+e", styles::statusbar_key_style()));
-                spans.push(Span::styled(":editor  ", styles::statusbar_desc_style()));
+            let mut hints = Vec::new();
+            if on_external_field {
+                hints.extend([("Space", "attach"), ("Bksp", "detach")]);
+            } else if is_prompt_focused {
+                hints.extend([("Tab", "next"), ("Ctrl+e", "editor")]);
+            } else {
+                hints.push(("Enter", "next"));
             }
             if dialog.is_on_agent_field() && dialog.shows_session(dialog.agent_kind, sessions) {
-                spans.push(Span::styled("Bksp", styles::statusbar_key_style()));
-                spans.push(Span::styled(
-                    ":new session  ",
-                    styles::statusbar_desc_style(),
-                ));
+                hints.push(("Bksp", "new session"));
             }
-            spans.extend([
-                Span::styled("Ctrl+S", styles::statusbar_key_style()),
-                Span::styled(submit_hint, styles::statusbar_desc_style()),
-                Span::styled("Esc", styles::statusbar_key_style()),
-                Span::styled(":cancel", styles::statusbar_desc_style()),
-            ]);
-            Line::from(spans)
+            hints.extend([("Ctrl+S", submit_hint), ("Esc", "cancel")]);
+            styles::key_hints(&hints)
         };
     let footer_area = Rect::new(inner.x + 1, footer_y, inner.width - 2, 1);
     frame.render_widget(Paragraph::new(footer), footer_area);
@@ -450,9 +404,7 @@ fn render_kind_field(
     label_width: usize,
 ) {
     let label_style = field_label_style(focused);
-    let selected_style = Style::default()
-        .fg(styles::ACCENT)
-        .add_modifier(Modifier::BOLD);
+    let selected_style = styles::accent_bold();
     let unselected_style = styles::dim_style();
     let indicator = |selected: bool| if selected { "\u{25cf}" } else { "\u{25cb}" };
 
@@ -502,9 +454,7 @@ fn render_agent_field(
     label_width: usize,
 ) {
     let label_style = field_label_style(focused);
-    let selected_style = Style::default()
-        .fg(styles::ACCENT)
-        .add_modifier(Modifier::BOLD);
+    let selected_style = styles::accent_bold();
     let unselected_style = styles::dim_style();
     let indicator = |selected: bool| if selected { "\u{25cf}" } else { "\u{25cb}" };
 
@@ -548,9 +498,7 @@ fn render_tag_field(
     label_width: usize,
 ) {
     let label_style = field_label_style(focused);
-    let accent_style = Style::default()
-        .fg(styles::ACCENT)
-        .add_modifier(Modifier::BOLD);
+    let accent_style = styles::accent_bold();
 
     let mut spans = vec![Span::styled(
         format!("{:<width$}", label, width = label_width),
@@ -593,9 +541,7 @@ fn render_github_pr_field(
     label_width: usize,
 ) {
     let label_style = field_label_style(focused);
-    let accent_style = Style::default()
-        .fg(styles::ACCENT)
-        .add_modifier(Modifier::BOLD);
+    let accent_style = styles::accent_bold();
 
     let mut spans = vec![Span::styled(
         format!("{:<width$}", "GitHub:", width = label_width),
@@ -642,9 +588,7 @@ fn render_mode_field(
 ) {
     let label_style = field_label_style(focused);
 
-    let selected_style = Style::default()
-        .fg(styles::ACCENT)
-        .add_modifier(Modifier::BOLD);
+    let selected_style = styles::accent_bold();
     let unselected_style = styles::dim_style();
 
     let indicator = |selected: bool| if selected { "\u{25cf}" } else { "\u{25cb}" };
@@ -694,9 +638,7 @@ fn render_mode_field(
 
 fn field_label_style(focused: bool) -> Style {
     if focused {
-        Style::default()
-            .fg(styles::ACCENT)
-            .add_modifier(Modifier::BOLD)
+        styles::accent_bold()
     } else {
         styles::dim_style()
     }

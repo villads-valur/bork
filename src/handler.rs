@@ -3564,7 +3564,7 @@ mod tests {
             .map(|cell| cell.symbol())
             .collect::<String>();
         assert!(text.contains("#120"));
-        assert!(text.contains("Esc close"));
+        assert!(text.contains("Esc:close"));
         assert!(!text.contains("#1 "));
         app.project_mut().issues.clear();
         act(&mut app, Action::StackUp);
