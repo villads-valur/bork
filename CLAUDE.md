@@ -57,6 +57,7 @@ All user-facing actions act on the project in the currently focused swimlane (no
 src/
 ├── main.rs           # Entry point, CLI (clap), event loop, terminal setup, worker management
 ├── app.rs            # App/Project/LiveState/SidebarState structs, navigation, worktree detection
+├── app/board_filter.rs # BoardFilter: which cards a project's board shows (search, linked issues, needs-you)
 ├── agent_config.rs   # Agent preferences from layered config + PATH detection
 ├── toml_lite.rs      # Shared minimal TOML reader and writer (`upsert`, `quote`) for config files
 ├── overlay.rs        # Overlay: what is open over the board (help, sidebar, prompt, dialog, pickers, search) and its data
@@ -144,7 +145,7 @@ App
 ├── sidebar: Option<SidebarState>   # None if single project
 │   └── swimlanes: Vec<ProjectId>     # Source of truth for visible swimlanes
 ├── overlay: Overlay                # What is open over the board, and so where keys go (overlay.rs)
-└── (global UI state: search_query, message, etc.)
+└── (global UI state: message, undo, etc.)
 
 Project
 ├── issues: Vec<Issue>              # Persistent (saved to state.json)
@@ -152,6 +153,7 @@ Project
 ├── label: Option<String>           # Sidebar rename from projects.json; display_name() falls back to config.project_name
 ├── available_agents: Vec<AgentKind> # Resolved at startup from layered config + PATH
 ├── cursor: BoardCursor             # Selected column and the row remembered in each (per-project)
+├── filter: BoardFilter             # Which cards the board shows: search, linked-issues filter, needs-you filter (app/board_filter.rs)
 ├── live: LiveState                 # Ephemeral worker data (sessions, git, PRs, etc.)
 └── state_dirty: bool               # Triggers flush to disk
 ```
@@ -159,6 +161,8 @@ Project
 Key accessors:
 - `app.project()` → primary focused project (has workers)
 - `app.active_project()` → project in the focused swimlane (receives user actions)
+
+`Project::filter` says which cards a board shows, and `Project::issues_in_column(column)` is the only place that applies it. The cursor, the counts, movement and every action read cards through it, so don't pass a search string around or filter `project.issues` by hand for something the user sees. The search is the same on every project: set it only with `App::set_search_query` and read it with `app.search_query()`. The linked-issues and needs-you filters are per project (`filter.linked_to`, `filter.needs_you`).
 
 `App::overlay` is the only record of what is open: help, the sidebar, a y/n prompt, the issue dialog, a picker, search. Each `Overlay` variant owns the data that exists while it is open (the dialog's fields, a picker's selection and what it is for, the prompt's message and action), so don't add an `App` field for it. Read it through the accessors (`app.dialog()`, `app.import_picker()`, `app.confirm()`, `app.sidebar_open()`), and close with `app.close_overlay()`, which goes back to what was underneath (the dialog under an attach picker, the sidebar under a help or prompt opened from it). `app.close_overlays()` drops everything. `InputMode` is derived from the overlay (`app.input_mode()`) and only picks the key map.
 
