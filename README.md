@@ -284,6 +284,7 @@ bork update --check   # force a fresh check without pulling
 | `O` | Open all PRs attached to the issue in browser, or a stack's open PRs (with marks: all marked issues' PRs) |
 | `t` | Open project-root terminal in tmux |
 | `/` | Search / filter board |
+| `z` | Collapse or expand the Done column (a search expands it while active) |
 | `?` | Show keybinding help overlay |
 | `I` | Import issue from Linear |
 | `i` | Open linked Linear issue in browser (or all marked issues' Linear issues) |

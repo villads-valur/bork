@@ -779,6 +779,10 @@ fn handle_normal(
             app.toggle_attention_filter();
             PostAction::None
         }
+        Action::ToggleCollapseDone => {
+            app.toggle_collapse_done();
+            PostAction::None
+        }
         Action::OpenLinkPicker => {
             app.open_link_picker(ctx);
             PostAction::None

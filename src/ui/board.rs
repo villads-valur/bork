@@ -10,6 +10,8 @@ use crate::ui::card::{self, CARD_HEIGHT, CARD_HEIGHT_MEDIUM};
 use crate::ui::styles;
 
 const MIN_SWIMLANE_HEIGHT: u16 = 3;
+/// Fits the " Done " title between the corners.
+const COLLAPSED_COLUMN_WIDTH: u16 = 8;
 
 fn effective_card_height(card_size: CardSize) -> u16 {
     match card_size {
@@ -88,15 +90,21 @@ fn render_columns(
     is_focused_lane: bool,
     search_query: &str,
 ) {
-    let columns = Layout::horizontal([
-        Constraint::Percentage(25),
-        Constraint::Percentage(25),
-        Constraint::Percentage(25),
-        Constraint::Percentage(25),
-    ])
-    .split(area);
+    let done_collapsed = project.done_collapsed(search_query);
+    let constraints = Column::ALL.map(|column| {
+        if done_collapsed && column == Column::Done {
+            Constraint::Length(COLLAPSED_COLUMN_WIDTH)
+        } else {
+            Constraint::Fill(1)
+        }
+    });
+    let columns = Layout::horizontal(constraints).split(area);
 
     for (col_idx, column) in Column::ALL.iter().enumerate() {
+        if done_collapsed && *column == Column::Done {
+            render_collapsed_column(frame, project, *column, columns[col_idx], search_query);
+            continue;
+        }
         let is_selected_col = is_focused_lane && col_idx == project.selected_column;
         render_column(
             frame,
@@ -108,6 +116,28 @@ fn render_columns(
             search_query,
         );
     }
+}
+
+/// A folded column: just its name and how many issues it holds.
+fn render_collapsed_column(
+    frame: &mut Frame,
+    project: &Project,
+    column: Column,
+    area: Rect,
+    search_query: &str,
+) {
+    let count = project.issues_in_column(column, search_query).len();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(styles::card_border_style(false, false))
+        .title(Span::styled(
+            format!(" {} ", column),
+            styles::column_header_style(false),
+        ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let count_line = Line::from(Span::styled(count.to_string(), styles::dim_style())).centered();
+    frame.render_widget(Paragraph::new(count_line), inner);
 }
 
 fn render_column(
@@ -214,5 +244,69 @@ fn render_column(
         ));
         let indicator_area = Rect::new(inner.x, indicator_y, inner.width, 1);
         frame.render_widget(Paragraph::new(indicator), indicator_area);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    use super::*;
+    use crate::config::AppState;
+    use crate::test_support::{test_config, test_issue_titled};
+
+    fn board_text(app: &App) -> String {
+        let mut terminal = Terminal::new(TestBackend::new(120, 12)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_board(
+                    frame,
+                    app.project(),
+                    app,
+                    frame.area(),
+                    CardSize::Medium,
+                    true,
+                )
+            })
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    fn app_with_done_issue() -> App {
+        let state = AppState {
+            issues: vec![test_issue_titled("bork-1", "Shipped thing", Column::Done)],
+            last_prune_at: None,
+            deleted_issues: Vec::new(),
+        };
+        App::new(test_config(), state)
+    }
+
+    #[test]
+    fn collapsed_done_hides_its_cards() {
+        let mut app = app_with_done_issue();
+        assert!(board_text(&app).contains("Shipped thing"));
+
+        app.toggle_collapse_done();
+
+        let text = board_text(&app);
+        assert!(!text.contains("Shipped thing"));
+        assert!(text.contains(" Done "));
+    }
+
+    #[test]
+    fn search_shows_cards_in_collapsed_done() {
+        let mut app = app_with_done_issue();
+        app.toggle_collapse_done();
+
+        app.search_query = "shipped".to_string();
+
+        assert!(board_text(&app).contains("Shipped thing"));
     }
 }

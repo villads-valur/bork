@@ -181,6 +181,8 @@ pub struct Project {
     pub link_filter: Option<String>,
     /// Show only cards that need their owner (see `attention_for`).
     pub attention_filter: bool,
+    /// Fold the Done column to a narrow strip. See `done_collapsed`.
+    pub collapse_done: bool,
     pub linear_available: bool,
     pub tuicr_available: bool,
     pub github_available: bool,
@@ -249,6 +251,7 @@ impl Project {
             marked_issues: HashSet::new(),
             link_filter: None,
             attention_filter: false,
+            collapse_done: false,
             linear_available: false,
             tuicr_available: false,
             github_available: false,
@@ -583,8 +586,19 @@ impl Project {
         }
     }
 
+    /// Whether Done is folded right now. A search unfolds it, so matches in
+    /// Done still show.
+    pub fn done_collapsed(&self, query: &str) -> bool {
+        self.collapse_done && query.is_empty()
+    }
+
     pub fn jump_column_right(&mut self, query: &str) {
-        if self.selected_column < 3 {
+        let last = if self.done_collapsed(query) {
+            Column::CodeReview.index()
+        } else {
+            Column::Done.index()
+        };
+        if self.selected_column < last {
             self.selected_column += 1;
             self.clamp_row(query);
         }
@@ -1782,6 +1796,11 @@ impl Project {
     }
 
     pub fn clamp_all_rows(&mut self, query: &str) {
+        // The cursor can't stay in a folded column (e.g. after a search that
+        // landed in Done is cleared).
+        if self.done_collapsed(query) && self.selected_column == Column::Done.index() {
+            self.selected_column = Column::CodeReview.index();
+        }
         for col in 0..4 {
             let count = self.column_count(col, query);
             if count == 0 {
@@ -3214,6 +3233,20 @@ impl App {
             if let Some(project) = self.find_project_mut(&id) {
                 project.keep_selected_issue(&query, |project| project.attention_filter = on);
             }
+        }
+    }
+
+    /// Fold or unfold the Done column on every board, so swimlanes stay
+    /// aligned.
+    pub fn toggle_collapse_done(&mut self) {
+        let collapse = !self.active_project().collapse_done;
+        let query = self.search_query.clone();
+        for project in &mut self.projects {
+            project.collapse_done = collapse;
+            project.clamp_all_rows(&query);
+        }
+        if collapse && !query.is_empty() {
+            self.set_message("Done collapses once the search is cleared");
         }
     }
 
@@ -6891,6 +6924,71 @@ mod tests {
         app.search_query = "zzzzz".to_string();
         let q = app.search_query.clone();
         assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 0);
+    }
+
+    #[test]
+    fn collapsed_done_is_skipped_by_column_navigation() {
+        let mut app = test_app(vec![test_issue("bork-1", Column::Done)]);
+        app.project_mut().selected_column = Column::CodeReview.index();
+        app.toggle_collapse_done();
+
+        app.project_mut().jump_column_right("");
+        assert_eq!(app.project().selected_column, Column::CodeReview.index());
+
+        app.toggle_collapse_done();
+        app.project_mut().jump_column_right("");
+        assert_eq!(app.project().selected_column, Column::Done.index());
+    }
+
+    #[test]
+    fn collapsing_done_moves_the_cursor_out_of_it() {
+        let mut app = test_app(vec![test_issue("bork-1", Column::Done)]);
+        app.project_mut().selected_column = Column::Done.index();
+
+        app.toggle_collapse_done();
+
+        assert_eq!(app.project().selected_column, Column::CodeReview.index());
+    }
+
+    #[test]
+    fn search_expands_collapsed_done_and_selects_a_match_there() {
+        let mut app = test_app(vec![
+            test_issue_titled("bork-1", "Add feature", Column::Todo),
+            test_issue_titled("bork-2", "Fix timeout", Column::Done),
+        ]);
+        let ctx = app.action_context();
+        app.toggle_collapse_done();
+        assert!(app.project().done_collapsed(&app.search_query));
+
+        app.start_search();
+        app.search_push_char('f', &ctx);
+        app.search_push_char('i', &ctx);
+        app.search_push_char('x', &ctx);
+        app.confirm_search();
+
+        let q = app.search_query.clone();
+        assert!(!app.project().done_collapsed(&q));
+        assert_eq!(app.project().selected_issue(&q).unwrap().id, "bork-2");
+    }
+
+    #[test]
+    fn clearing_the_search_collapses_done_again() {
+        let mut app = test_app(vec![test_issue_titled(
+            "bork-1",
+            "Fix timeout",
+            Column::Done,
+        )]);
+        let ctx = app.action_context();
+        app.toggle_collapse_done();
+        app.start_search();
+        app.search_push_char('f', &ctx);
+        app.confirm_search();
+        assert_eq!(app.project().selected_column, Column::Done.index());
+
+        app.clear_search(&ctx);
+
+        assert!(app.project().done_collapsed(&app.search_query));
+        assert_eq!(app.project().selected_column, Column::CodeReview.index());
     }
 
     #[test]
