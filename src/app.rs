@@ -332,6 +332,22 @@ impl Project {
         self.state_dirty = true;
     }
 
+    /// Add a card the user just created or imported: put it on the board,
+    /// move the cursor to it (the last row of its column) and mark the state
+    /// dirty. The cursor stays put when the board's filters hide the column's
+    /// cards. Cards added in the background (auto-imports, merges) push to
+    /// `issues` directly, so they don't move the cursor.
+    pub fn add_issue(&mut self, issue: Issue) {
+        let column = issue.column;
+        self.issues.push(issue);
+        let count = self.issues_in_column(column, "").len();
+        if count > 0 {
+            self.selected_column = column.index();
+            self.selected_row[column.index()] = count - 1;
+        }
+        self.mark_dirty();
+    }
+
     pub fn to_state(&self) -> AppState {
         let state = AppState {
             issues: self.issues.clone(),
@@ -2104,9 +2120,7 @@ fn merge_deleted_issues(
         }
         let mut kept = entry.clone();
         for linked_id in &file_entry.issue.linked_issues {
-            if !kept.issue.is_linked_to(linked_id) {
-                kept.issue.linked_issues.push(linked_id.clone());
-            }
+            kept.issue.add_link(linked_id);
         }
         merged.push(kept);
     }
@@ -8674,6 +8688,34 @@ mod tests {
         // since /tmp/test-bork/.bork/state.json doesn't exist. That's fine for tests.
         project.base_issues = issues;
         project
+    }
+
+    #[test]
+    fn add_issue_selects_the_new_card_and_marks_the_state_dirty() {
+        let mut project = test_project(vec![
+            test_issue("a", Column::Todo),
+            test_issue("b", Column::CodeReview),
+        ]);
+
+        project.add_issue(test_issue("c", Column::CodeReview));
+
+        assert_eq!(project.issues.len(), 3);
+        assert_eq!(project.selected_column, Column::CodeReview.index());
+        assert_eq!(project.selected_row[Column::CodeReview.index()], 1);
+        assert_eq!(project.selected_issue("").map(|i| i.id.as_str()), Some("c"));
+        assert!(project.state_dirty);
+    }
+
+    #[test]
+    fn add_issue_keeps_the_cursor_when_a_filter_hides_the_column() {
+        let mut project = test_project(vec![test_issue("a", Column::Todo)]);
+        project.link_filter = Some("a".into());
+
+        project.add_issue(test_issue("b", Column::CodeReview));
+
+        assert_eq!(project.issues.len(), 2);
+        assert_eq!(project.selected_column, Column::Todo.index());
+        assert!(project.state_dirty);
     }
 
     #[test]
