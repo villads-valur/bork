@@ -70,6 +70,10 @@ impl DebugInspectorState {
     pub fn line_count(&self) -> usize {
         self.json.lines().count()
     }
+
+    pub fn last_line(&self) -> usize {
+        self.line_count().saturating_sub(1)
+    }
 }
 
 impl Overlay {
@@ -94,16 +98,39 @@ impl Overlay {
     /// What the keys go back to when this overlay closes.
     fn focus_under(&self) -> Focus {
         match self {
-            Overlay::Sidebar
-            | Overlay::SidebarRename(_)
-            | Overlay::Help {
-                from: Focus::Sidebar,
-            }
-            | Overlay::Confirm(ConfirmState {
-                from: Focus::Sidebar,
+            Overlay::Sidebar | Overlay::SidebarRename(_) => Focus::Sidebar,
+            Overlay::Help { from } | Overlay::Confirm(ConfirmState { from, .. }) => *from,
+            Overlay::None
+            | Overlay::Search
+            | Overlay::Dialog(_)
+            | Overlay::ImportPicker(_)
+            | Overlay::LinkPicker(_)
+            | Overlay::StackDetails(_)
+            | Overlay::PruneDialog(_)
+            | Overlay::DebugInspector(_) => Focus::Board,
+        }
+    }
+
+    /// What is left once this overlay closes: the dialog under an attach
+    /// picker, the sidebar under a rename, help or prompt that started
+    /// there, otherwise the board.
+    fn underneath(self) -> Overlay {
+        match self {
+            Overlay::ImportPicker(LinearPickerState {
+                purpose: PickerPurpose::Attach(dialog),
                 ..
-            }) => Focus::Sidebar,
-            _ => Focus::Board,
+            }) => Overlay::Dialog(dialog),
+            Overlay::SidebarRename(_) => Overlay::Sidebar,
+            Overlay::Help { from } | Overlay::Confirm(ConfirmState { from, .. }) => from.into(),
+            Overlay::None
+            | Overlay::Search
+            | Overlay::Sidebar
+            | Overlay::Dialog(_)
+            | Overlay::ImportPicker(_)
+            | Overlay::LinkPicker(_)
+            | Overlay::StackDetails(_)
+            | Overlay::PruneDialog(_)
+            | Overlay::DebugInspector(_) => Overlay::None,
         }
     }
 }
@@ -128,19 +155,9 @@ impl App {
         self.overlay.focus_under() == Focus::Sidebar
     }
 
-    /// Close what is open and go back to what it opened over: the dialog
-    /// under an attach picker, the sidebar under a rename, help or prompt
-    /// that started there, otherwise the board.
+    /// Close what is open and go back to what it opened over.
     pub fn close_overlay(&mut self) {
-        self.overlay = match std::mem::take(&mut self.overlay) {
-            Overlay::ImportPicker(LinearPickerState {
-                purpose: PickerPurpose::Attach(dialog),
-                ..
-            }) => Overlay::Dialog(dialog),
-            Overlay::SidebarRename(_) => Overlay::Sidebar,
-            Overlay::Help { from } | Overlay::Confirm(ConfirmState { from, .. }) => from.into(),
-            _ => Overlay::None,
-        };
+        self.overlay = std::mem::take(&mut self.overlay).underneath();
     }
 
     /// Close everything, back to the board.
@@ -148,9 +165,31 @@ impl App {
         self.overlay = Overlay::None;
     }
 
-    /// The board or the sidebar, whichever is under what is open now.
-    fn focus(&self) -> Focus {
-        self.overlay.focus_under()
+    /// Give the keys to the sidebar, with the focused project selected.
+    pub fn open_sidebar(&mut self) {
+        let focused = self
+            .projects
+            .iter()
+            .position(|project| project.id() == self.focused_project)
+            .unwrap_or(0);
+        if let Some(sidebar) = self.sidebar.as_mut() {
+            sidebar.selected = focused;
+            self.overlay = Overlay::Sidebar;
+        }
+    }
+
+    pub fn open_sidebar_rename(&mut self, rename: ProjectRename) {
+        self.overlay = Overlay::SidebarRename(rename);
+    }
+
+    pub fn open_stack_details(&mut self, details: StackDetailsState) {
+        self.overlay = Overlay::StackDetails(details);
+    }
+
+    /// Whether the open picker attaches to the issue dialog under it.
+    pub fn is_attaching(&self) -> bool {
+        self.import_picker()
+            .is_some_and(LinearPickerState::is_attach)
     }
 
     /// The issue dialog, also while an attach picker is open over it.
@@ -178,12 +217,12 @@ impl App {
 
     /// Close the issue dialog and hand it over, when it has the keys.
     pub fn take_dialog(&mut self) -> Option<Box<DialogState>> {
-        if !matches!(self.overlay, Overlay::Dialog(_)) {
-            return None;
-        }
         match std::mem::take(&mut self.overlay) {
             Overlay::Dialog(dialog) => Some(dialog),
-            _ => None,
+            other => {
+                self.overlay = other;
+                None
+            }
         }
     }
 
@@ -277,7 +316,9 @@ impl App {
     }
 
     pub fn open_help(&mut self) {
-        self.overlay = Overlay::Help { from: self.focus() };
+        self.overlay = Overlay::Help {
+            from: self.overlay.focus_under(),
+        };
     }
 
     pub fn open_debug_inspector(&mut self, json: String) {
@@ -290,21 +331,21 @@ impl App {
         self.overlay = Overlay::Confirm(ConfirmState {
             message,
             action,
-            from: self.focus(),
+            from: self.overlay.focus_under(),
         });
     }
 
     /// Close the prompt on a yes and hand over what to do.
     pub fn take_confirm_action(&mut self) -> Option<ConfirmAction> {
-        if !matches!(self.overlay, Overlay::Confirm(_)) {
-            return None;
-        }
         match std::mem::take(&mut self.overlay) {
             Overlay::Confirm(confirm) => {
                 self.overlay = confirm.from.into();
                 Some(confirm.action)
             }
-            _ => None,
+            other => {
+                self.overlay = other;
+                None
+            }
         }
     }
 }

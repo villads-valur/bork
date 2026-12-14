@@ -1861,15 +1861,17 @@ impl Project {
 
     pub fn clamp_all_rows(&mut self, query: &str) {
         for column in Column::ALL {
-            let count = self.column_count(column, query);
-            let row = &mut self.cursor.rows[column.index()];
-            *row = (*row).min(count.saturating_sub(1));
+            self.clamp_row_in(column, query);
         }
     }
 
     fn clamp_row(&mut self, query: &str) {
-        let count = self.column_count(self.cursor.column, query);
-        let row = self.cursor.row_mut();
+        self.clamp_row_in(self.cursor.column, query);
+    }
+
+    fn clamp_row_in(&mut self, column: Column, query: &str) {
+        let count = self.column_count(column, query);
+        let row = &mut self.cursor.rows[column.index()];
         *row = (*row).min(count.saturating_sub(1));
     }
 
@@ -3019,35 +3021,45 @@ impl App {
 
     /// Open the picker to create a card from what is picked.
     pub fn open_import_picker(&mut self, ctx: &ActionContext) {
-        self.open_picker(PickerPurpose::Import, ctx);
+        if self.choose_picker_tab(true, ctx) {
+            self.show_picker(PickerPurpose::Import);
+        }
     }
 
     /// Open the picker over the issue dialog, to attach what is picked to it.
     pub fn open_attach_picker(&mut self, ctx: &ActionContext) {
+        let Overlay::Dialog(dialog) = &self.overlay else {
+            return;
+        };
+        let projects_allowed = dialog.kind.links_linear_projects();
+        if !self.choose_picker_tab(projects_allowed, ctx) {
+            return;
+        }
         if let Some(dialog) = self.take_dialog() {
-            self.open_picker(PickerPurpose::Attach(dialog), ctx);
+            self.show_picker(PickerPurpose::Attach(dialog));
         }
     }
 
-    fn open_picker(&mut self, purpose: PickerPurpose, ctx: &ActionContext) {
+    /// Keep the remembered tab when it has something to pick, else move to
+    /// the first that does. False, with a warning, when none does.
+    fn choose_picker_tab(&mut self, projects_allowed: bool, ctx: &ActionContext) -> bool {
         let project = self.context_project(ctx);
-        let tabs = Self::picker_tabs_for(project, &purpose);
+        let tabs = Self::picker_tabs_for(project, projects_allowed);
         let Some(&first_tab) = tabs.first() else {
             if project.linear_available {
                 self.set_warning("No issues loaded yet");
             } else {
                 self.set_warning("No import sources available");
             }
-            if let PickerPurpose::Attach(dialog) = purpose {
-                self.overlay = Overlay::Dialog(dialog);
-            }
-            return;
+            return false;
         };
-
         if !tabs.contains(&self.picker_tab) {
             self.picker_tab = first_tab;
         }
+        true
+    }
 
+    fn show_picker(&mut self, purpose: PickerPurpose) {
         self.message = None;
         self.overlay = Overlay::ImportPicker(LinearPickerState {
             search: String::new(),
@@ -3075,16 +3087,16 @@ impl App {
         let Some(picker) = self.import_picker() else {
             return Vec::new();
         };
-        Self::picker_tabs_for(self.active_project(), &picker.purpose)
+        let projects_allowed = match &picker.purpose {
+            PickerPurpose::Import => true,
+            PickerPurpose::Attach(dialog) => dialog.kind.links_linear_projects(),
+        };
+        Self::picker_tabs_for(self.active_project(), projects_allowed)
     }
 
     /// Sources with something to pick. Projects can only be attached from an
     /// orchestrator's dialog, since only orchestrators carry project links.
-    fn picker_tabs_for(project: &Project, purpose: &PickerPurpose) -> Vec<ImportSource> {
-        let projects_allowed = match purpose {
-            PickerPurpose::Import => true,
-            PickerPurpose::Attach(dialog) => dialog.kind.links_linear_projects(),
-        };
+    fn picker_tabs_for(project: &Project, projects_allowed: bool) -> Vec<ImportSource> {
         let mut tabs = Vec::new();
         if !project.live.linear_issues.is_empty() {
             tabs.push(ImportSource::Linear);
@@ -7175,7 +7187,7 @@ mod tests {
         for c in "add f".chars() {
             app.search_push_char(c, &ctx);
         }
-        assert_eq!(app.project().cursor.column.index(), 0);
+        assert_eq!(app.project().cursor.column, Column::Todo);
 
         // Delete "f" — now "add" matches both columns
         app.search_delete_char(&ctx);
@@ -8711,7 +8723,7 @@ mod tests {
         project.add_issue(test_issue("c", Column::CodeReview));
 
         assert_eq!(project.issues.len(), 3);
-        assert_eq!(project.cursor.column.index(), Column::CodeReview.index());
+        assert_eq!(project.cursor.column, Column::CodeReview);
         assert_eq!(project.cursor.rows[Column::CodeReview.index()], 1);
         assert_eq!(project.selected_issue("").map(|i| i.id.as_str()), Some("c"));
         assert!(project.state_dirty);
@@ -8725,7 +8737,7 @@ mod tests {
         project.add_issue(test_issue("b", Column::CodeReview));
 
         assert_eq!(project.issues.len(), 2);
-        assert_eq!(project.cursor.column.index(), Column::Todo.index());
+        assert_eq!(project.cursor.column, Column::Todo);
         assert!(project.state_dirty);
     }
 
