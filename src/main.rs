@@ -2300,6 +2300,72 @@ fn spawn_project_workers(
     }
 }
 
+/// The workers of every project shown as a board: the focused project and
+/// each swimlane.
+struct BoardWorkers {
+    by_project: HashMap<ProjectId, ProjectWorkers>,
+    suspended: Arc<AtomicBool>,
+    git_pool: GitStatusPool,
+}
+
+impl BoardWorkers {
+    fn new(suspended: Arc<AtomicBool>, git_pool: GitStatusPool) -> Self {
+        BoardWorkers {
+            by_project: HashMap::new(),
+            suspended,
+            git_pool,
+        }
+    }
+
+    /// Starts workers for boards that have none and stops the workers of
+    /// projects that are no longer shown.
+    fn sync(&mut self, app: &App) {
+        let shown = shown_boards(app);
+        self.by_project.retain(|id, _| shown.contains(id));
+        for id in &shown {
+            if self.covers(id) {
+                continue;
+            }
+            if let Some(project) = app.find_project(id) {
+                self.for_project(project);
+            }
+        }
+    }
+
+    /// The project's workers, started now if it has none.
+    fn for_project(&mut self, project: &Project) -> &ProjectWorkers {
+        self.by_project
+            .entry(project.id())
+            .or_insert_with(|| spawn_project_workers(project, &self.suspended, &self.git_pool))
+    }
+
+    fn covers(&self, id: &ProjectId) -> bool {
+        self.by_project.contains_key(id)
+    }
+
+    /// The focused project first, so its messages are set before a
+    /// swimlane's.
+    fn project_ids(&self, focused: &ProjectId) -> Vec<ProjectId> {
+        let mut ids: Vec<ProjectId> = self.by_project.keys().cloned().collect();
+        ids.sort_by_key(|id| id != focused);
+        ids
+    }
+
+    fn wake_session_pollers(&self) {
+        for workers in self.by_project.values() {
+            let _ = workers.session_wake_tx.send(());
+        }
+    }
+}
+
+fn shown_boards(app: &App) -> HashSet<ProjectId> {
+    let mut shown = HashSet::from([app.focused_project.clone()]);
+    if let Some(sidebar) = &app.sidebar {
+        shown.extend(sidebar.swimlanes.iter().cloned());
+    }
+    shown
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrApplied {
     Unchanged,
@@ -2845,8 +2911,8 @@ fn run_tui() -> anyhow::Result<()> {
     // Global bound on concurrent `git status` subprocesses, shared across the
     // focused project and every swimlane worker.
     let git_pool = GitStatusPool::new(GIT_STATUS_CONCURRENCY);
-    let mut workers = spawn_project_workers(app.project(), &shared.poll_suspended, &git_pool);
-    let mut swimlane_workers: HashMap<ProjectId, ProjectWorkers> = HashMap::new();
+    let mut board_workers = BoardWorkers::new(shared.poll_suspended.clone(), git_pool);
+    board_workers.for_project(app.project());
     let mut background_pr_workers: HashMap<ProjectId, BackgroundPrWorker> = HashMap::new();
 
     // --- Agent status poller for the sidebar's needs-you dots ---
@@ -2946,8 +3012,7 @@ fn run_tui() -> anyhow::Result<()> {
                         // Route wakes to the active swimlane's workers, not the
                         // focused project's: refresh actions in a swimlane must
                         // wake that lane's pollers.
-                        let active_workers =
-                            swimlane_workers.get(&ctx.project_id).unwrap_or(&workers);
+                        let active_workers = board_workers.for_project(app.active_project());
                         let ch = handler::ActionChannels {
                             action_tx: &action_tx,
                             pr_wake_tx: &active_workers.pr_wake_tx,
@@ -2994,31 +3059,9 @@ fn run_tui() -> anyhow::Result<()> {
                                 if app.find_project(&id).is_some() && id != app.focused_project {
                                     app.close_overlays();
 
-                                    let old_focused = app.focused_project.clone();
                                     app.focused_project = id.clone();
                                     app.focused_swimlane = 0;
-
-                                    let old_workers =
-                                        if let Some(existing) = swimlane_workers.remove(&id) {
-                                            std::mem::replace(&mut workers, existing)
-                                        } else {
-                                            std::mem::replace(
-                                                &mut workers,
-                                                spawn_project_workers(
-                                                    app.project(),
-                                                    &shared.poll_suspended,
-                                                    &git_pool,
-                                                ),
-                                            )
-                                        };
-
-                                    let still_swimlane = app
-                                        .sidebar
-                                        .as_ref()
-                                        .is_some_and(|s| s.swimlanes.contains(&old_focused));
-                                    if still_swimlane {
-                                        swimlane_workers.insert(old_focused, old_workers);
-                                    }
+                                    board_workers.sync(&app);
                                     let _ = execute!(
                                         terminal.backend_mut(),
                                         SetTitle(format!("bork: {}", app.project().display_name()))
@@ -3119,10 +3162,7 @@ fn run_tui() -> anyhow::Result<()> {
         // a full 2s poll interval.
         if action_results_arrived {
             let _ = shared.tmux_wake_tx.send(());
-            let _ = workers.session_wake_tx.send(());
-            for sw in swimlane_workers.values() {
-                let _ = sw.session_wake_tx.send(());
-            }
+            board_workers.wake_session_pollers();
         }
 
         if let Some((session_name, popup_title)) = pending_popup_session.take() {
@@ -3140,28 +3180,7 @@ fn run_tui() -> anyhow::Result<()> {
             needs_redraw = true;
         }
 
-        // --- Sync swimlane workers ---
-        if let Some(ref sidebar) = app.sidebar {
-            let active_swimlanes: HashSet<ProjectId> = sidebar
-                .swimlanes
-                .iter()
-                .filter(|id| **id != app.focused_project)
-                .cloned()
-                .collect();
-            for id in &active_swimlanes {
-                if !swimlane_workers.contains_key(id) {
-                    if let Some(project) = app.find_project(id) {
-                        swimlane_workers.insert(
-                            id.clone(),
-                            spawn_project_workers(project, &shared.poll_suspended, &git_pool),
-                        );
-                    }
-                }
-            }
-            swimlane_workers.retain(|id, _| active_swimlanes.contains(id));
-        } else {
-            swimlane_workers.clear();
-        }
+        board_workers.sync(&app);
 
         // --- Sync background PR workers (sidebar dots for hidden projects) ---
         if app.sidebar.is_some() {
@@ -3169,7 +3188,7 @@ fn run_tui() -> anyhow::Result<()> {
                 .projects
                 .iter()
                 .map(|project| project.id())
-                .filter(|id| *id != app.focused_project && !swimlane_workers.contains_key(id))
+                .filter(|id| !board_workers.covers(id))
                 .collect();
             let shown: Vec<ProjectId> = background_pr_workers
                 .keys()
@@ -3229,7 +3248,7 @@ fn run_tui() -> anyhow::Result<()> {
             }
         }
 
-        // --- Drain focused-project workers (session, git, pr, done-TTL cleanup) ---
+        // --- Drain each board's workers (session, git, pr, done-TTL cleanup) ---
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -3237,7 +3256,6 @@ fn run_tui() -> anyhow::Result<()> {
         let picker_project = (app.import_picker().is_some()
             && app.picker_tab == app::ImportSource::GitHub)
             .then(|| app.active_project_id());
-        let picker = picker_project.as_ref() == Some(&app.focused_project);
         // Issue ids, not launch keys: the same set serves every project's
         // drain, and protecting a namesake in another project is harmless.
         let mut protected_imports: HashSet<String> = app
@@ -3252,11 +3270,19 @@ fn run_tui() -> anyhow::Result<()> {
             protected_imports.insert(id.clone());
         }
         let query = app.search_query.clone();
-        let outcome = app.project_mut().keep_selection(&query, |project| {
-            drain_project_workers(project, &workers, now, picker, &protected_imports)
-        });
-        let focused = app.focused_project.clone();
-        needs_redraw |= apply_drain_outcome(&mut app, &focused, outcome, &action_tx);
+        for project_id in board_workers.project_ids(&app.focused_project) {
+            let Some(workers) = board_workers.by_project.get(&project_id) else {
+                continue;
+            };
+            let Some(project) = app.find_project_mut(&project_id) else {
+                continue;
+            };
+            let picker = picker_project.as_ref() == Some(&project_id);
+            let outcome = project.keep_selection(&query, |project| {
+                drain_project_workers(project, workers, now, picker, &protected_imports)
+            });
+            needs_redraw |= apply_drain_outcome(&mut app, &project_id, outcome, &action_tx);
+        }
 
         // --- Update check (periodic worker results) ---
         // The `bork update --check` cache-mtime poll lives in the 2s state
@@ -3369,28 +3395,6 @@ fn run_tui() -> anyhow::Result<()> {
             }
         }
 
-        // --- Drain swimlane workers (per-project: session, git, pr only) ---
-        let sw_ids: Vec<ProjectId> = swimlane_workers.keys().cloned().collect();
-        for proj_id in &sw_ids {
-            let Some(sw) = swimlane_workers.get(proj_id) else {
-                continue;
-            };
-            let Some(proj_pos) = app.projects.iter().position(|p| p.id() == *proj_id) else {
-                continue;
-            };
-            let query = app.search_query.clone();
-            let outcome = app.projects[proj_pos].keep_selection(&query, |project| {
-                drain_project_workers(
-                    project,
-                    sw,
-                    now,
-                    picker_project.as_ref() == Some(proj_id),
-                    &protected_imports,
-                )
-            });
-            needs_redraw |= apply_drain_outcome(&mut app, proj_id, outcome, &action_tx);
-        }
-
         // Rebuild shared port sessions, but only when session data actually
         // changed; no need to take the lock 20x/sec against the port worker.
         if sessions_changed {
@@ -3416,7 +3420,7 @@ fn run_tui() -> anyhow::Result<()> {
             while let Ok(mut statuses) = rx.try_recv() {
                 for project in &mut app.projects {
                     let id = project.id();
-                    if id == app.focused_project || swimlane_workers.contains_key(&id) {
+                    if board_workers.covers(&id) {
                         continue;
                     }
                     let Some(project_statuses) = statuses.remove(&id) else {
@@ -3901,6 +3905,28 @@ mod tests {
             HashMap::from([("bork-1-clone".to_string(), "bork-1/clone".to_string())])
         );
         assert!(project.live.pr_poll_done);
+    }
+
+    #[test]
+    fn the_focused_project_and_every_swimlane_are_shown_boards() {
+        let mut app = App::new(test_support::test_config(), config::AppState::default());
+        for name in ["api", "web"] {
+            app.add_background_project(
+                test_support::test_config_named(name),
+                config::AppState::default(),
+            );
+        }
+        let [bork, api, web] = [0, 1, 2].map(|index| app.projects[index].id());
+        assert_eq!(shown_boards(&app), HashSet::from([bork.clone()]));
+
+        app.enable_sidebar();
+        app.sidebar.as_mut().unwrap().swimlanes = vec![bork.clone(), api.clone()];
+        assert_eq!(shown_boards(&app), HashSet::from([bork, api.clone()]));
+
+        // Focusing a hidden project keeps the lanes and adds its board.
+        app.focused_project = web.clone();
+        assert!(shown_boards(&app).contains(&web));
+        assert!(shown_boards(&app).contains(&api));
     }
 
     #[test]
