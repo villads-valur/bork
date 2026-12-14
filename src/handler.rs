@@ -1,10 +1,12 @@
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::app::{
-    ActionContext, App, ConfirmAction, ImportSource, MessageKind, Overlay, Project, ProjectId,
-    ProjectRename,
+    ActionContext, App, ConfirmAction, DialogState, ImportSource, Launch, LaunchKey, MessageKind,
+    Overlay, Project, ProjectId, ProjectRename,
 };
 use crate::config::AppConfig;
 use crate::external::linear::LinearProject;
@@ -28,14 +30,36 @@ pub struct ActionChannels<'a> {
     pub reload_tx: &'a mpsc::Sender<ReloadResult>,
 }
 
-/// A detected agent session id for the issue named by `launched_issue_id`.
-/// Agent and kind are captured at launch time: the id is stored under the
-/// agent that minted it, and a kind change while detection was still polling
-/// means the session was invalidated and must not be recorded.
+/// A detected agent session id for a launched issue. Agent and kind are
+/// captured at launch time: the id is stored under the agent that minted it,
+/// and a kind change while detection was still polling means the session was
+/// invalidated and must not be recorded.
 pub struct LaunchedSession {
     pub agent: AgentKind,
     pub kind: IssueKind,
     pub session_id: String,
+}
+
+pub struct LaunchReport {
+    pub key: LaunchKey,
+    pub session: Option<LaunchedSession>,
+    /// Set when the launch replaced a lost session but captured no new id, so
+    /// the dead id is dropped instead of being retried on every launch.
+    pub forget_lost_session: Option<AgentKind>,
+    /// The one-time worktree setup ran, so the issue's `setup_ran` flag must
+    /// be saved even if session-id detection failed.
+    pub setup_ran: bool,
+}
+
+impl LaunchReport {
+    fn failed(key: LaunchKey) -> Self {
+        LaunchReport {
+            key,
+            session: None,
+            forget_lost_session: None,
+            setup_ran: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -44,17 +68,7 @@ pub struct ActionResult {
     pub message_kind: MessageKind,
     pub session_to_open: Option<String>,
     pub popup_title: Option<String>,
-    pub launched_session: Option<LaunchedSession>,
-    /// Set when a launch replaced a lost session but captured no new id, so
-    /// the dead id is dropped instead of being retried on every launch.
-    pub forget_lost_session: Option<AgentKind>,
-    /// True when this launch's command included the one-time worktree setup
-    /// prefix, so the issue's `setup_ran` flag must be persisted even if
-    /// session-id detection failed.
-    pub launched_setup_ran: bool,
-    /// Set (on success *and* failure) when this result completes a session
-    /// launch, so the main loop can clear the in-flight guard for the issue.
-    pub launched_issue_id: Option<String>,
+    pub launch: Option<LaunchReport>,
     /// If set, apply this prune outcome to the issues of `project_id`.
     pub prune_outcome: Option<(crate::app::ProjectId, crate::prune::PruneOutcome)>,
     /// Statuses for the prune dialog. Carries no message.
@@ -72,6 +86,50 @@ pub struct ActionResult {
     /// Archives that stopped short of removing the worktree but would go
     /// through with `--force`. The main loop asks before forcing them.
     pub force_archive_offers: Vec<(ProjectId, String, ForceRequired)>,
+    pub lost_sessions: Option<LostSessions>,
+    pub session_reset: Option<SessionReset>,
+}
+
+pub struct LostSessions {
+    pub project_id: ProjectId,
+    pub issue_id: String,
+    pub sessions: BTreeMap<AgentKind, String>,
+}
+
+pub struct IssueEdit {
+    pub project_id: ProjectId,
+    pub dialog: DialogState,
+    pub title: String,
+    pub prompt: Option<String>,
+}
+
+const SESSION_RESETTING: &str = "Session is being reset, try again in a moment";
+
+/// At quit: a reset whose kill already started would otherwise lose its edit.
+pub fn finish_pending_session_resets(
+    app: &mut App,
+    action_rx: &mpsc::Receiver<ActionResult>,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    while !app.session_resets.is_empty() {
+        let wait = deadline.saturating_duration_since(Instant::now());
+        let Ok(result) = action_rx.recv_timeout(wait) else {
+            return;
+        };
+        if let Some(reset) = result.session_reset {
+            finish_session_reset(app, reset);
+        }
+    }
+}
+
+pub struct SessionReset {
+    pub key: LaunchKey,
+    pub session_name: String,
+    /// The edit to apply now that the session is gone. `None` when the kill
+    /// failed: the edit is dropped, so the old agent is never left running
+    /// under an issue that says something else.
+    pub edit: Option<Box<IssueEdit>>,
 }
 
 pub enum PostAction {
@@ -79,12 +137,6 @@ pub enum PostAction {
     OpenTmuxPopup {
         session_name: String,
         popup_title: String,
-    },
-    /// Background session launches, one `(issue_id, popup_title)` per issue.
-    /// `open_popup` is only set for a single-issue Open.
-    Launch {
-        launches: Vec<(String, String)>,
-        open_popup: bool,
     },
     OpenEditor {
         initial_content: String,
@@ -105,7 +157,7 @@ pub fn handle_action(
             handle_confirm(app, action, ch.action_tx);
             PostAction::None
         }
-        Overlay::Dialog(_) => handle_dialog(app, action, ctx),
+        Overlay::Dialog(_) => handle_dialog(app, action, ctx, ch.action_tx),
         Overlay::Search => {
             handle_search(app, action, ctx);
             PostAction::None
@@ -276,23 +328,20 @@ fn start_marked_sessions(
         .collect();
     let config = project.config.clone();
 
-    let launches = spawn_launches(app, ch, startable, config);
-    let skipped = marked.len() - launches.len();
+    let started = spawn_launches(app, ch, &ctx.project_id, startable, config, false);
+    let skipped = marked.len() - started;
     app.context_project_mut(ctx).clear_marks();
 
-    if launches.is_empty() {
+    if started == 0 {
         app.set_warning("No marked issues could be started");
         return PostAction::None;
     }
-    let mut message = format!("Starting {} marked sessions", launches.len());
+    let mut message = format!("Starting {}", count_of(started, "marked session"));
     if skipped > 0 {
         message.push_str(&format!(" ({} skipped)", skipped));
     }
     app.set_message(message);
-    PostAction::Launch {
-        launches,
-        open_popup: false,
-    }
+    PostAction::None
 }
 
 /// Append " (N marked issues had no X)" when some marked issues were skipped.
@@ -451,7 +500,7 @@ fn run_confirmed(
         return;
     }
     for issue in &issues {
-        app.invalidate_inflight_launch(&issue.id);
+        app.invalidate_launch(&project_id, &issue.id);
     }
     app.begin_busy();
     let tx = action_tx.clone();
@@ -472,53 +521,95 @@ fn run_confirmed(
 /// sending a result per issue. Running them in sequence matters: agents that
 /// detect their session id by diffing a global session list would otherwise
 /// pick up a sibling launch's id. Issues already launching are skipped.
-/// Returns `(issue_id, popup_title)` for each launch that was started.
+/// `open_popup` shows the session once it's up. Returns how many launches
+/// were started.
 fn spawn_launches(
     app: &mut App,
     ch: &ActionChannels<'_>,
+    project_id: &ProjectId,
     issues: Vec<Issue>,
     config: AppConfig,
-) -> Vec<(String, String)> {
+    open_popup: bool,
+) -> usize {
     // Guard against double-launch: mux::session_exists inside the
     // launch thread is check-then-act, so a second keypress before
     // the first launch completes would race it.
-    let issues: Vec<Issue> = issues
+    let launches: Vec<(LaunchKey, Issue)> = issues
         .into_iter()
-        .filter(|issue| app.launches_in_flight.insert(issue.id.clone()))
+        .map(|issue| (LaunchKey::new(project_id, &issue.id), issue))
+        .filter(|(key, issue)| app.begin_launch(key.clone(), issue.popup_title(), open_popup))
         .collect();
-    if issues.is_empty() {
-        return Vec::new();
+    let started = launches.len();
+    if started == 0 {
+        return 0;
     }
-
-    let launches = issues
-        .iter()
-        .map(|issue| {
-            app.begin_busy();
-            (issue.id.clone(), issue.popup_title())
-        })
-        .collect();
 
     let tx = ch.action_tx.clone();
     thread::spawn(move || {
-        for issue in issues {
-            let panic_issue_id = issue.id.clone();
+        for (key, issue) in launches {
+            let panic_key = key.clone();
             // A panic in the launch path must still deliver a result,
-            // otherwise the in-flight guard for this issue leaks and
-            // blocks every future launch attempt until restart.
+            // otherwise the launch never ends: the spinner stays up and
+            // every later launch of this issue is refused until restart.
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                launch_and_report(issue, config.clone())
+                launch_and_report(key, issue, config.clone())
             }))
             .unwrap_or_else(|_| ActionResult {
                 message: "Launch failed unexpectedly (internal panic)".to_string(),
                 message_kind: MessageKind::Error,
-                launched_issue_id: Some(panic_issue_id),
+                launch: Some(LaunchReport::failed(panic_key)),
                 ..Default::default()
             });
             let _ = tx.send(result);
         }
     });
 
-    launches
+    started
+}
+
+/// A launch that was invalidated records nothing. Returns the popup title
+/// when the session should be shown now.
+pub fn finish_launch(app: &mut App, report: LaunchReport, started: bool) -> Option<String> {
+    let Some(Launch::Running {
+        popup_title,
+        open_popup,
+    }) = app.finish_launch(&report.key)
+    else {
+        return None;
+    };
+    let project = app.find_project_mut(&report.key.project_id)?;
+    let issue = project
+        .issues
+        .iter_mut()
+        .find(|issue| issue.id == report.key.issue_id)?;
+
+    let mut changed = false;
+    // Recorded independently of session detection: the setup script ran even
+    // when the id was never captured, and it must not run a second time.
+    if report.setup_ran && !issue.setup_ran {
+        issue.setup_ran = true;
+        changed = true;
+    }
+    if let Some(launched) = report.session {
+        if issue.accepts_launch_result(launched.kind, launched.agent) {
+            issue.sessions.insert(launched.agent, launched.session_id);
+            changed = true;
+        }
+    }
+    if let Some(agent) = report.forget_lost_session {
+        if issue.agent_kind == agent {
+            issue.forget_session(agent);
+            changed = true;
+        }
+    }
+    if started && issue.column == Column::Todo {
+        issue.column = Column::InProgress;
+        changed = true;
+    }
+    if changed {
+        project.mark_dirty();
+    }
+    (started && open_popup).then_some(popup_title)
 }
 
 fn handle_normal(
@@ -708,7 +799,7 @@ fn handle_normal(
                 return PostAction::None;
             };
             let issue = app.context_project(ctx).issues[idx].clone();
-            app.open_edit_dialog(&issue, idx, ctx);
+            open_edit_dialog(app, ch.action_tx, &issue, idx, ctx);
             PostAction::None
         }
 
@@ -882,7 +973,17 @@ fn handle_normal(
             }
 
             if !issue.kind.is_agentic() {
-                app.open_edit_dialog(&issue, idx, ctx);
+                open_edit_dialog(app, ch.action_tx, &issue, idx, ctx);
+                return PostAction::None;
+            }
+
+            // Before the live-session check: the session being killed still
+            // counts as alive until the next poll.
+            if app
+                .session_resets
+                .contains(&LaunchKey::new(&ctx.project_id, &issue.id))
+            {
+                app.set_message(SESSION_RESETTING);
                 return PostAction::None;
             }
 
@@ -901,8 +1002,8 @@ fn handle_normal(
             }
 
             let config = app.context_project(ctx).config.clone();
-            let launches = spawn_launches(app, ch, vec![issue], config);
-            if launches.is_empty() {
+            let started = spawn_launches(app, ch, &ctx.project_id, vec![issue], config, open_popup);
+            if started == 0 {
                 app.set_message("Session launch already in progress");
                 return PostAction::None;
             }
@@ -913,10 +1014,7 @@ fn handle_normal(
                 "Starting session..."
             });
 
-            PostAction::Launch {
-                launches,
-                open_popup,
-            }
+            PostAction::None
         }
 
         Action::OpenReview | Action::OpenReviewPR => {
@@ -1200,7 +1298,12 @@ fn handle_debug_inspector(app: &mut App, action: Action) {
     }
 }
 
-fn handle_dialog(app: &mut App, action: Action, ctx: &ActionContext) -> PostAction {
+fn handle_dialog(
+    app: &mut App,
+    action: Action,
+    ctx: &ActionContext,
+    action_tx: &mpsc::Sender<ActionResult>,
+) -> PostAction {
     let on_linear = app.dialog().is_some_and(|d| d.is_on_linear_field());
     let on_linear_project = app.dialog().is_some_and(|d| d.is_on_linear_project_field());
     let on_github = app.dialog().is_some_and(|d| d.is_on_github_field());
@@ -1297,7 +1400,7 @@ fn handle_dialog(app: &mut App, action: Action, ctx: &ActionContext) -> PostActi
 
     match action {
         Action::DialogSubmit => {
-            submit_dialog(app, ctx);
+            submit_dialog(app, ctx, action_tx);
             return PostAction::None;
         }
         Action::DialogCancel => {
@@ -1345,7 +1448,256 @@ fn handle_dialog(app: &mut App, action: Action, ctx: &ActionContext) -> PostActi
     PostAction::None
 }
 
-fn submit_dialog(app: &mut App, ctx: &ActionContext) {
+/// The issue an edit is for, by id rather than the index captured when the
+/// dialog opened: background merges can reorder or remove issues while it is
+/// up, and a stale index would edit (and kill the session of) another issue.
+fn edited_issue_index(project: &Project, edit: &IssueEdit) -> Option<usize> {
+    let id = edit.dialog.editing_issue_id.as_deref()?;
+    crate::ops::find_issue_index(&project.issues, id).ok()
+}
+
+/// How an edit changes the issue's session, from the issue as it is now.
+struct SessionChange {
+    crossed_orchestrator_boundary: bool,
+    agent_changed: bool,
+    /// Sessions to forget that are still stored, so the message doesn't
+    /// claim a reset a background change already made.
+    forgotten: Vec<AgentKind>,
+    /// A live session would otherwise be re-attached with the old kind's
+    /// prompt and cwd, or the old agent's process.
+    kills_session: bool,
+}
+
+impl SessionChange {
+    fn of(issue: &Issue, dialog: &DialogState) -> Self {
+        let crossed_orchestrator_boundary = issue.kind_change_resets_session(dialog.kind);
+        let agent_changed = picker_moved(dialog) && dialog.agent_kind != issue.agent_kind;
+        let forgotten: Vec<AgentKind> = dialog
+            .forgotten_sessions
+            .iter()
+            .copied()
+            .filter(|agent| issue.sessions.contains_key(agent))
+            .collect();
+        // An agent switch already kills; otherwise only forgetting the
+        // current agent's session does.
+        let current_session_forgotten = forgotten
+            .iter()
+            .any(|agent| issue.forgetting_kills_session(*agent));
+        SessionChange {
+            kills_session: crossed_orchestrator_boundary
+                || agent_changed
+                || current_session_forgotten,
+            crossed_orchestrator_boundary,
+            agent_changed,
+            forgotten,
+        }
+    }
+}
+
+/// Only apply the dialog's agent when the user actually moved the picker. An
+/// untouched picker's value can be wrong two ways: a normalized fallback for
+/// an unavailable stored agent, or stale against a concurrent CLI agent
+/// change. Silently writing it back would flip the issue while the live
+/// session keeps running the real agent's process.
+fn picker_moved(dialog: &DialogState) -> bool {
+    dialog.agent_kind != dialog.initial_agent_kind
+}
+
+/// Save an edit of an existing issue. One that changes the issue's session
+/// first kills the live session on a background thread, and is applied when
+/// that succeeded (`finish_session_reset`): a failed kill must not leave an
+/// untracked old agent running under the edited issue.
+fn submit_edit(app: &mut App, action_tx: &mpsc::Sender<ActionResult>, edit: IssueEdit) {
+    let Some(project) = app.find_project(&edit.project_id) else {
+        app.set_warning("Project no longer available");
+        return;
+    };
+    let Some(idx) = edited_issue_index(project, &edit) else {
+        app.set_warning("Issue no longer exists");
+        return;
+    };
+    let issue = &project.issues[idx];
+    if !SessionChange::of(issue, &edit.dialog).kills_session {
+        apply_edit(app, edit);
+        return;
+    }
+
+    let key = LaunchKey::new(&edit.project_id, &issue.id);
+    // An in-flight launch is still detecting its session id; killing the
+    // session out from under it wastes the launch and leaves its result
+    // describing a dead pane. Block the destructive edits until the
+    // launch settles.
+    if app.is_launching(&key) {
+        app.set_warning(
+            "Launch in progress; wait for it before switching agent or kind, or starting a new session",
+        );
+        return;
+    }
+
+    let session_name = issue.session_name(&project.config.project_name);
+    let project_root = project.config.project_root.clone();
+    app.session_resets.insert(key.clone());
+    app.begin_busy();
+    app.set_message(format!("Resetting the session of {}...", key.issue_id));
+    let tx = action_tx.clone();
+    thread::spawn(move || {
+        let (message, message_kind, edit) =
+            match agent::terminate_session(&project_root, &session_name) {
+                Ok(_) => (String::new(), MessageKind::Info, Some(Box::new(edit))),
+                Err(e) => (
+                    format!("Failed to reset session: {e}"),
+                    MessageKind::Error,
+                    None,
+                ),
+            };
+        let _ = tx.send(ActionResult {
+            message,
+            message_kind,
+            session_reset: Some(SessionReset {
+                key,
+                session_name,
+                edit,
+            }),
+            ..Default::default()
+        });
+    });
+}
+
+pub fn finish_session_reset(app: &mut App, reset: SessionReset) {
+    app.session_resets.remove(&reset.key);
+    let Some(edit) = reset.edit else {
+        return;
+    };
+    // Drop the cached liveness so a relaunch works before the next tmux poll.
+    if let Some(project) = app.find_project_mut(&reset.key.project_id) {
+        project.live.active_sessions.remove(&reset.session_name);
+    }
+    apply_edit(app, *edit);
+}
+
+fn apply_edit(app: &mut App, edit: IssueEdit) {
+    let IssueEdit {
+        project_id,
+        dialog,
+        title,
+        prompt,
+    } = &edit;
+    let Some(project) = app.find_project_mut(project_id) else {
+        app.set_warning("Project no longer available");
+        return;
+    };
+    let Some(idx) = edited_issue_index(project, &edit) else {
+        app.set_warning("Issue no longer exists");
+        return;
+    };
+    let issue = &mut project.issues[idx];
+    let detached_worktree = issue.worktree.clone();
+    let change = SessionChange::of(issue, dialog);
+
+    issue.title = title.clone();
+    issue.prompt = prompt.clone();
+    if picker_moved(dialog) {
+        let _ = issue.set_agent_kind(dialog.agent_kind);
+    }
+    issue.agent_mode = dialog.agent_mode;
+    let _ = issue.set_kind(dialog.kind);
+
+    apply_linear_fields(issue, dialog);
+    apply_linear_project_fields(issue, dialog);
+    apply_pr_fields(issue, dialog);
+    for agent in &change.forgotten {
+        issue.forget_session(*agent);
+    }
+
+    let updated_id = issue.id.clone();
+    project.mark_dirty();
+
+    if change.crossed_orchestrator_boundary {
+        match detached_worktree.filter(|_| dialog.kind == IssueKind::Orchestrator) {
+            Some(wt) => app.set_message(format!(
+                "Updated {} (session reset; worktree {} detached, remove it manually)",
+                updated_id, wt
+            )),
+            None => app.set_message(format!("Updated {} (session reset)", updated_id)),
+        }
+    } else if change.agent_changed && change.forgotten.contains(&dialog.agent_kind) {
+        app.set_message(format!(
+            "Updated {} (switched to {}, starts a new session)",
+            updated_id, dialog.agent_kind
+        ));
+    } else if change.agent_changed {
+        app.set_message(format!(
+            "Updated {} (switched to {}, other sessions kept)",
+            updated_id, dialog.agent_kind
+        ));
+    } else if !change.forgotten.is_empty() {
+        app.set_message(format!(
+            "Updated {} (next launch starts a new session)",
+            updated_id
+        ));
+    } else {
+        app.set_message(format!("Updated {}", updated_id));
+    }
+}
+
+/// Open the edit dialog for `issue` right away, and look up which of its
+/// stored sessions are gone in the background: that searches the agents'
+/// session files, which can be many.
+fn open_edit_dialog(
+    app: &mut App,
+    action_tx: &mpsc::Sender<ActionResult>,
+    issue: &Issue,
+    index: usize,
+    ctx: &ActionContext,
+) {
+    // The pending edit is applied whole when the kill ends, so a second edit
+    // saved meanwhile would be overwritten.
+    if app
+        .session_resets
+        .contains(&LaunchKey::new(&ctx.project_id, &issue.id))
+    {
+        app.set_message(SESSION_RESETTING);
+        return;
+    }
+    app.open_edit_dialog(issue, index, ctx);
+    if issue.sessions.is_empty() {
+        return;
+    }
+    let project_root = app.context_project(ctx).config.project_root.clone();
+    let project_id = ctx.project_id.clone();
+    let issue_id = issue.id.clone();
+    let sessions = issue.sessions.clone();
+    app.begin_busy();
+    let tx = action_tx.clone();
+    thread::spawn(move || {
+        let lost = sessions
+            .into_iter()
+            .filter(|(kind, id)| !agent::provider(*kind).has_session(&project_root, id))
+            .collect();
+        let _ = tx.send(ActionResult {
+            lost_sessions: Some(LostSessions {
+                project_id,
+                issue_id,
+                sessions: lost,
+            }),
+            ..Default::default()
+        });
+    });
+}
+
+pub fn apply_lost_sessions(app: &mut App, lost: LostSessions) {
+    if app.active_project_id() != lost.project_id {
+        return;
+    }
+    let Some(dialog) = app.dialog_mut() else {
+        return;
+    };
+    if dialog.editing_issue_id.as_deref() == Some(lost.issue_id.as_str()) {
+        dialog.lost_sessions = lost.sessions;
+    }
+}
+
+fn submit_dialog(app: &mut App, ctx: &ActionContext, action_tx: &mpsc::Sender<ActionResult>) {
     let Some(dialog) = app.take_dialog() else {
         return;
     };
@@ -1367,133 +1719,13 @@ fn submit_dialog(app: &mut App, ctx: &ActionContext) {
     let proj_id = ctx.project_id.clone();
 
     if dialog.is_editing() {
-        // Only apply the dialog's agent when the user actually moved the
-        // picker. An untouched picker's value can be wrong two ways: a
-        // normalized fallback for an unavailable stored agent, or stale
-        // against a concurrent CLI agent change — silently writing it back
-        // would flip the issue while the live session keeps running the real
-        // agent's process.
-        let picker_moved = dialog.agent_kind != dialog.initial_agent_kind;
-
-        let Some(p) = app.find_project(&proj_id) else {
-            app.set_warning("Project no longer available");
-            return;
+        let edit = IssueEdit {
+            project_id: proj_id,
+            dialog,
+            title,
+            prompt,
         };
-        // Resolve by ID, not the index captured at dialog-open: background
-        // merges can reorder or remove issues while the dialog is up, and a
-        // stale index would edit (and kill the session of) the wrong issue.
-        let idx = dialog.editing_issue_id.as_deref().and_then(|id| {
-            let lower = id.to_lowercase();
-            p.issues.iter().position(|i| i.id.to_lowercase() == lower)
-        });
-
-        // An in-flight launch is still detecting its session id; killing the
-        // session out from under it wastes the launch and leaves its result
-        // describing a dead pane. Block the destructive edits until the
-        // launch settles.
-        if let Some(idx) = idx {
-            let issue = &p.issues[idx];
-            let switches_agent = picker_moved && dialog.agent_kind != issue.agent_kind;
-            let crosses_boundary =
-                (issue.kind == IssueKind::Orchestrator) != (dialog.kind == IssueKind::Orchestrator);
-            let forgets_live_session = dialog
-                .forgotten_sessions
-                .iter()
-                .any(|agent| issue.forgetting_kills_session(*agent));
-            if (switches_agent || crosses_boundary || forgets_live_session)
-                && app.launches_in_flight.contains(&issue.id)
-            {
-                app.set_warning(
-                    "Launch in progress; wait for it before switching agent or kind, or starting a new session",
-                );
-                return;
-            }
-        }
-
-        let Some(p) = app.find_project_mut(&proj_id) else {
-            app.set_warning("Project no longer available");
-            return;
-        };
-        if let Some(idx) = idx {
-            let session_name = p.issues[idx].session_name(&p.config.project_name);
-            let detached_worktree = p.issues[idx].worktree.clone();
-            let crossed_orchestrator_boundary =
-                p.issues[idx].kind_change_resets_session(dialog.kind);
-            let agent_changed = picker_moved && dialog.agent_kind != p.issues[idx].agent_kind;
-            // Only forget sessions that are still stored, so the message
-            // doesn't claim a reset a background change already made.
-            let forgotten: Vec<AgentKind> = dialog
-                .forgotten_sessions
-                .iter()
-                .copied()
-                .filter(|agent| p.issues[idx].sessions.contains_key(agent))
-                .collect();
-            // An agent switch already kills; otherwise only forgetting the
-            // current agent's session does.
-            let current_session_forgotten = forgotten
-                .iter()
-                .any(|agent| p.issues[idx].forgetting_kills_session(*agent));
-
-            if crossed_orchestrator_boundary || agent_changed || current_session_forgotten {
-                // A live session would otherwise be re-attached with the old
-                // kind's prompt and cwd, or the old agent's process. Kill it
-                // before committing the edit so a failed cleanup can't leave
-                // an untracked old agent running, and drop the cached
-                // liveness so relaunch works before the next 2s tmux poll.
-                if let Err(e) = agent::terminate_session(&p.config.project_root, &session_name) {
-                    app.set_error(format!("Failed to reset session: {e}"));
-                    return;
-                }
-                p.live.active_sessions.remove(&session_name);
-            }
-
-            p.issues[idx].title = title;
-            p.issues[idx].prompt = prompt;
-            if picker_moved {
-                let _ = p.issues[idx].set_agent_kind(dialog.agent_kind);
-            }
-            p.issues[idx].agent_mode = dialog.agent_mode;
-            let _ = p.issues[idx].set_kind(dialog.kind);
-
-            apply_linear_fields(&mut p.issues[idx], &dialog);
-            apply_linear_project_fields(&mut p.issues[idx], &dialog);
-            apply_pr_fields(&mut p.issues[idx], &dialog);
-            for agent in &forgotten {
-                p.issues[idx].forget_session(*agent);
-            }
-
-            let updated_id = p.issues[idx].id.clone();
-            p.mark_dirty();
-
-            if crossed_orchestrator_boundary {
-                match detached_worktree.filter(|_| dialog.kind == IssueKind::Orchestrator) {
-                    Some(wt) => app.set_message(format!(
-                        "Updated {} (session reset; worktree {} detached, remove it manually)",
-                        updated_id, wt
-                    )),
-                    None => app.set_message(format!("Updated {} (session reset)", updated_id)),
-                }
-            } else if agent_changed && forgotten.contains(&dialog.agent_kind) {
-                app.set_message(format!(
-                    "Updated {} (switched to {}, starts a new session)",
-                    updated_id, dialog.agent_kind
-                ));
-            } else if agent_changed {
-                app.set_message(format!(
-                    "Updated {} (switched to {}, other sessions kept)",
-                    updated_id, dialog.agent_kind
-                ));
-            } else if !forgotten.is_empty() {
-                app.set_message(format!(
-                    "Updated {} (next launch starts a new session)",
-                    updated_id
-                ));
-            } else {
-                app.set_message(format!("Updated {}", updated_id));
-            }
-        } else {
-            app.set_warning("Issue no longer exists");
-        }
+        submit_edit(app, action_tx, edit);
         return;
     }
 
@@ -2856,19 +3088,19 @@ fn launch_session(
     agent::launch_session(issue, config)
 }
 
-fn launch_and_report(issue: Issue, config: AppConfig) -> ActionResult {
+fn launch_and_report(key: LaunchKey, issue: Issue, config: AppConfig) -> ActionResult {
     match launch_session(&issue, &config) {
-        Ok(outcome) => launch_result(issue, outcome),
+        Ok(outcome) => launch_result(key, issue, outcome),
         Err(e) => ActionResult {
             message: format!("Failed to launch: {e}"),
             message_kind: MessageKind::Error,
-            launched_issue_id: Some(issue.id),
+            launch: Some(LaunchReport::failed(key)),
             ..Default::default()
         },
     }
 }
 
-fn launch_result(issue: Issue, outcome: agent::LaunchOutcome) -> ActionResult {
+fn launch_result(key: LaunchKey, issue: Issue, outcome: agent::LaunchOutcome) -> ActionResult {
     let lost = outcome.replaced_lost_session;
     let (message, message_kind) = if lost {
         (
@@ -2895,18 +3127,20 @@ fn launch_result(issue: Issue, outcome: agent::LaunchOutcome) -> ActionResult {
     let forget_lost_session =
         (lost && outcome.agent_session_id.is_none()).then_some(issue.agent_kind);
     ActionResult {
-        launched_setup_ran: outcome.setup_ran,
         message,
         message_kind,
         popup_title,
-        forget_lost_session,
         session_to_open: Some(outcome.session_name),
-        launched_session: outcome.agent_session_id.map(|sid| LaunchedSession {
-            agent: issue.agent_kind,
-            kind: issue.kind,
-            session_id: sid,
+        launch: Some(LaunchReport {
+            key,
+            session: outcome.agent_session_id.map(|sid| LaunchedSession {
+                agent: issue.agent_kind,
+                kind: issue.kind,
+                session_id: sid,
+            }),
+            forget_lost_session,
+            setup_ran: outcome.setup_ran,
         }),
-        launched_issue_id: Some(issue.id),
         ..Default::default()
     }
 }
@@ -3995,7 +4229,7 @@ mod tests {
     }
 
     #[test]
-    fn start_session_on_agentic_returns_launch_without_popup() {
+    fn start_session_on_agentic_starts_a_launch_without_popup() {
         let mut app = test_app();
         app.project_mut().issues.push(crate::types::Issue {
             worktree: Some("main".to_string()),
@@ -4005,14 +4239,172 @@ mod tests {
         let ctx = app.action_context();
         let post = handle_action(&mut app, Action::StartSession, &ctx, &test_channels());
 
+        assert!(matches!(post, PostAction::None));
         assert!(matches!(
-            post,
-            PostAction::Launch {
+            app.launches.get(&launch_key(&app, "bork-1")),
+            Some(Launch::Running {
                 open_popup: false,
                 ..
-            }
+            })
         ));
-        assert_eq!(app.busy_count, 1);
+        assert!(app.is_busy_visible());
+    }
+
+    fn launch_key(app: &App, issue_id: &str) -> LaunchKey {
+        LaunchKey::new(&app.focused_project, issue_id)
+    }
+
+    fn begin_open_launch(app: &mut App, issue_id: &str) -> LaunchKey {
+        let key = launch_key(app, issue_id);
+        assert!(app.begin_launch(key.clone(), "Title".to_string(), true));
+        key
+    }
+
+    fn launch_report(key: &LaunchKey, session_id: &str) -> LaunchReport {
+        LaunchReport {
+            key: key.clone(),
+            session: Some(LaunchedSession {
+                agent: AgentKind::OpenCode,
+                kind: IssueKind::Agentic,
+                session_id: session_id.to_string(),
+            }),
+            forget_lost_session: None,
+            setup_ran: true,
+        }
+    }
+
+    #[test]
+    fn finished_launch_records_the_session_and_shows_it() {
+        let mut app = test_app();
+        app.project_mut()
+            .issues
+            .push(test_issue("bork-1", Column::Todo));
+        let key = begin_open_launch(&mut app, "bork-1");
+
+        let shown = finish_launch(&mut app, launch_report(&key, "ses_new"), true);
+
+        assert_eq!(shown.as_deref(), Some("Title"));
+        let issue = &app.project().issues[0];
+        assert_eq!(issue.current_session_id(), Some("ses_new"));
+        assert!(issue.setup_ran);
+        assert_eq!(issue.column, Column::InProgress);
+        assert!(app.project().state_dirty);
+        assert!(app.launches.is_empty());
+    }
+
+    #[test]
+    fn failed_launch_ends_without_moving_or_showing_the_issue() {
+        let mut app = test_app();
+        app.project_mut()
+            .issues
+            .push(test_issue("bork-1", Column::Todo));
+        let key = begin_open_launch(&mut app, "bork-1");
+
+        let shown = finish_launch(&mut app, LaunchReport::failed(key), false);
+
+        assert_eq!(shown, None);
+        assert_eq!(app.project().issues[0].column, Column::Todo);
+        assert!(app.launches.is_empty());
+    }
+
+    #[test]
+    fn launch_killed_midway_discards_its_result() {
+        let mut app = test_app();
+        app.project_mut()
+            .issues
+            .push(test_issue("bork-1", Column::Todo));
+        let key = begin_open_launch(&mut app, "bork-1");
+        let project_id = app.focused_project.clone();
+        app.invalidate_launch(&project_id, "bork-1");
+
+        let shown = finish_launch(&mut app, launch_report(&key, "ses_dead"), true);
+
+        assert_eq!(shown, None);
+        let issue = &app.project().issues[0];
+        assert_eq!(issue.current_session_id(), None);
+        assert!(!issue.setup_ran);
+        assert_eq!(issue.column, Column::Todo);
+        assert!(app.launches.is_empty());
+    }
+
+    #[test]
+    fn killing_an_idle_issue_does_not_poison_its_next_launch() {
+        let mut app = test_app();
+        app.project_mut()
+            .issues
+            .push(test_issue("bork-1", Column::Todo));
+        let project_id = app.focused_project.clone();
+        app.invalidate_launch(&project_id, "bork-1");
+        let key = begin_open_launch(&mut app, "bork-1");
+
+        finish_launch(&mut app, launch_report(&key, "ses_new"), true);
+
+        assert_eq!(
+            app.project().issues[0].current_session_id(),
+            Some("ses_new")
+        );
+    }
+
+    #[test]
+    fn an_issue_launches_once_at_a_time() {
+        let mut app = test_app();
+        let key = begin_open_launch(&mut app, "bork-1");
+
+        assert!(!app.begin_launch(key.clone(), "Again".to_string(), false));
+
+        app.finish_launch(&key);
+        assert!(app.begin_launch(key, "Again".to_string(), false));
+    }
+
+    #[test]
+    fn launches_of_the_same_issue_id_in_two_projects_stay_apart() {
+        let mut app = test_app();
+        app.project_mut()
+            .issues
+            .push(test_issue("bork-1", Column::Todo));
+        // A second checkout of the same project: same name, same issue ids.
+        app.add_background_project(
+            AppConfig {
+                project_root: std::path::PathBuf::from("/tmp/test-bork-copy"),
+                ..test_config()
+            },
+            crate::config::AppState {
+                issues: vec![test_issue("bork-1", Column::Todo)],
+                ..Default::default()
+            },
+        );
+        let other_id = app.projects[1].id();
+        let other_key = LaunchKey::new(&other_id, "bork-1");
+
+        begin_open_launch(&mut app, "bork-1");
+        assert!(app.begin_launch(other_key.clone(), "Other".to_string(), false));
+        finish_launch(&mut app, launch_report(&other_key, "ses_other"), true);
+
+        assert_eq!(app.projects[0].issues[0].current_session_id(), None);
+        assert_eq!(
+            app.projects[1].issues[0].current_session_id(),
+            Some("ses_other")
+        );
+        assert!(app.is_launching(&launch_key(&app, "bork-1")));
+        assert!(!app.is_launching(&other_key));
+    }
+
+    #[test]
+    fn spinner_shows_while_a_launch_is_running() {
+        let mut app = test_app();
+        assert!(!app.is_busy_visible());
+
+        let key = begin_open_launch(&mut app, "bork-1");
+        assert!(app.is_busy_visible());
+
+        app.busy_visible_since =
+            Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+        assert!(!app.tick_busy_visibility());
+        assert!(app.is_busy_visible());
+
+        app.finish_launch(&key);
+        assert!(app.tick_busy_visibility());
+        assert!(!app.is_busy_visible());
     }
 
     #[test]
@@ -4473,9 +4865,227 @@ mod tests {
         let ctx = open_dialog_on_agent_field(&mut app);
 
         handle_action(&mut app, Action::DialogBackspace, &ctx, &test_channels());
-        handle_action(&mut app, Action::DialogSubmit, &ctx, &test_channels());
+        save_dialog_and_finish_reset(&mut app, &ctx);
 
         assert!(!app.project().live.active_sessions.contains(&session_name));
+    }
+
+    fn save_dialog_and_finish_reset(app: &mut App, ctx: &ActionContext) {
+        let (action_tx, action_rx) = mpsc::channel();
+        let ch = ActionChannels {
+            action_tx: &action_tx,
+            ..test_channels()
+        };
+        handle_action(app, Action::DialogSubmit, ctx, &ch);
+        let result = action_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the session kill reports back");
+        app.end_busy();
+        app.show_message(result.message, result.message_kind);
+        finish_session_reset(app, result.session_reset.expect("a session reset"));
+    }
+
+    #[test]
+    fn saving_an_edit_that_resets_the_session_does_not_wait_for_the_kill() {
+        let mut app = test_app();
+        app.project_mut().issues.push(issue_with_two_sessions());
+        let ctx = open_dialog_on_agent_field(&mut app);
+        handle_action(&mut app, Action::DialogBackspace, &ctx, &test_channels());
+        let (action_tx, action_rx) = mpsc::channel();
+        let ch = ActionChannels {
+            action_tx: &action_tx,
+            ..test_channels()
+        };
+
+        handle_action(&mut app, Action::DialogSubmit, &ctx, &ch);
+
+        assert_eq!(app.input_mode(), InputMode::Normal);
+        assert_eq!(app.busy_count, 1);
+        assert_eq!(
+            app.message,
+            Some((
+                "Resetting the session of bork-1...".to_string(),
+                MessageKind::Info
+            ))
+        );
+        assert_eq!(
+            app.project().issues[0].current_session_id(),
+            Some("ses_old")
+        );
+
+        // The issue can't launch onto the session that is being killed.
+        handle_action(&mut app, Action::StartSession, &ctx, &ch);
+        assert!(app.launches.is_empty());
+        assert_eq!(
+            app.message.as_ref().unwrap().0,
+            "Session is being reset, try again in a moment"
+        );
+
+        app.message = None;
+        handle_action(&mut app, Action::EditIssue, &ctx, &ch);
+        assert_eq!(app.input_mode(), InputMode::Normal);
+        assert_eq!(
+            app.message.as_ref().unwrap().0,
+            "Session is being reset, try again in a moment"
+        );
+
+        let result = action_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        finish_session_reset(&mut app, result.session_reset.unwrap());
+
+        assert_eq!(app.project().issues[0].current_session_id(), None);
+        assert_eq!(
+            app.message.as_ref().unwrap().0,
+            "Updated bork-1 (next launch starts a new session)"
+        );
+        assert!(app.session_resets.is_empty());
+    }
+
+    #[test]
+    fn quitting_during_a_session_reset_still_applies_the_edit() {
+        let mut app = test_app();
+        app.project_mut().issues.push(issue_with_two_sessions());
+        let ctx = open_dialog_on_agent_field(&mut app);
+        handle_action(&mut app, Action::DialogBackspace, &ctx, &test_channels());
+        let (action_tx, action_rx) = mpsc::channel();
+        let ch = ActionChannels {
+            action_tx: &action_tx,
+            ..test_channels()
+        };
+        handle_action(&mut app, Action::DialogSubmit, &ctx, &ch);
+
+        finish_pending_session_resets(&mut app, &action_rx, Duration::from_secs(5));
+
+        assert!(app.session_resets.is_empty());
+        assert_eq!(app.project().issues[0].current_session_id(), None);
+    }
+
+    #[test]
+    fn enter_during_a_session_reset_does_not_open_the_dying_session() {
+        let mut app = test_app();
+        app.project_mut().issues.push(issue_with_two_sessions());
+        let session_name = app.project().issues[0].session_name("bork");
+        app.project_mut().live.active_sessions.insert(session_name);
+        let key = launch_key(&app, "bork-1");
+        app.session_resets.insert(key);
+        let ctx = app.action_context();
+
+        let post = handle_action(&mut app, Action::OpenSession, &ctx, &test_channels());
+
+        assert!(matches!(post, PostAction::None));
+        assert_eq!(
+            app.message.as_ref().unwrap().0,
+            "Session is being reset, try again in a moment"
+        );
+    }
+
+    #[test]
+    fn a_failed_session_kill_drops_the_edit_and_frees_the_issue() {
+        let mut app = test_app();
+        app.project_mut().issues.push(issue_with_two_sessions());
+        let key = launch_key(&app, "bork-1");
+        app.session_resets.insert(key.clone());
+
+        finish_session_reset(
+            &mut app,
+            SessionReset {
+                key: key.clone(),
+                session_name: "bork-bork-1".to_string(),
+                edit: None,
+            },
+        );
+
+        assert_eq!(
+            app.project().issues[0].current_session_id(),
+            Some("ses_old")
+        );
+        assert!(!app.project().state_dirty);
+        assert!(app.begin_launch(key, "Title".to_string(), false));
+    }
+
+    #[test]
+    fn edit_dialog_opens_before_the_lost_session_search_is_done() {
+        let mut app = test_app();
+        app.project_mut().issues.push(issue_with_two_sessions());
+        let (action_tx, action_rx) = mpsc::channel();
+        let ch = ActionChannels {
+            action_tx: &action_tx,
+            ..test_channels()
+        };
+        let ctx = app.action_context();
+
+        handle_action(&mut app, Action::EditIssue, &ctx, &ch);
+
+        assert_eq!(app.input_mode(), InputMode::Dialog);
+        assert!(app.dialog().unwrap().lost_sessions.is_empty());
+        assert_eq!(app.busy_count, 1);
+        let lost = action_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap()
+            .lost_sessions
+            .expect("the search reports back");
+        assert_eq!(lost.project_id, app.focused_project);
+        assert_eq!(lost.issue_id, "bork-1");
+        // OpenCode can't tell, so its session is never reported lost.
+        assert!(!lost.sessions.contains_key(&AgentKind::OpenCode));
+    }
+
+    #[test]
+    fn edit_dialog_without_sessions_starts_no_search() {
+        let mut app = test_app();
+        app.project_mut()
+            .issues
+            .push(test_issue("bork-1", Column::Todo));
+
+        act(&mut app, Action::EditIssue);
+
+        assert_eq!(app.input_mode(), InputMode::Dialog);
+        assert_eq!(app.busy_count, 0);
+    }
+
+    fn lost_codex_session(app: &App, issue_id: &str) -> LostSessions {
+        LostSessions {
+            project_id: app.focused_project.clone(),
+            issue_id: issue_id.to_string(),
+            sessions: BTreeMap::from([(AgentKind::Codex, "ses_other".to_string())]),
+        }
+    }
+
+    #[test]
+    fn lost_sessions_lose_their_resume_marker_in_the_open_dialog() {
+        let mut app = test_app();
+        app.project_mut().issues.push(issue_with_two_sessions());
+        open_dialog_on_agent_field(&mut app);
+        let sessions = app.project().issues[0].sessions.clone();
+        assert!(app
+            .dialog()
+            .unwrap()
+            .shows_session(AgentKind::Codex, &sessions));
+
+        let lost = lost_codex_session(&app, "bork-1");
+        apply_lost_sessions(&mut app, lost);
+
+        assert!(!app
+            .dialog()
+            .unwrap()
+            .shows_session(AgentKind::Codex, &sessions));
+    }
+
+    #[test]
+    fn lost_sessions_of_another_issue_are_ignored() {
+        let mut app = test_app();
+        app.project_mut().issues.push(issue_with_two_sessions());
+        open_dialog_on_agent_field(&mut app);
+
+        let lost = lost_codex_session(&app, "bork-2");
+        apply_lost_sessions(&mut app, lost);
+        assert!(app.dialog().unwrap().lost_sessions.is_empty());
+
+        app.close_overlay();
+        let lost = lost_codex_session(&app, "bork-1");
+        apply_lost_sessions(&mut app, lost);
+        assert!(app.dialog().is_none());
     }
 
     #[test]
@@ -4505,7 +5115,7 @@ mod tests {
     fn forgetting_live_session_waits_for_in_flight_launch() {
         let mut app = test_app();
         app.project_mut().issues.push(issue_with_two_sessions());
-        app.launches_in_flight.insert("bork-1".to_string());
+        begin_open_launch(&mut app, "bork-1");
         let ctx = open_dialog_on_agent_field(&mut app);
 
         handle_action(&mut app, Action::DialogBackspace, &ctx, &test_channels());
@@ -4519,7 +5129,7 @@ mod tests {
     fn forgetting_agent_without_session_saves_during_launch() {
         let mut app = test_app();
         app.project_mut().issues.push(issue_with_two_sessions());
-        app.launches_in_flight.insert("bork-1".to_string());
+        begin_open_launch(&mut app, "bork-1");
         let ctx = open_dialog_on_agent_field(&mut app);
 
         focus_agent(&mut app, AgentKind::Pi);
@@ -4531,19 +5141,21 @@ mod tests {
         assert_eq!(app.project().issues[0].sessions.len(), 2);
     }
 
-    fn launch_outcome(agent_session_id: Option<&str>, lost: bool) -> agent::LaunchOutcome {
-        agent::LaunchOutcome {
+    fn launch_result_for(agent_session_id: Option<&str>, lost: bool) -> ActionResult {
+        let issue = test_issue("bork-1", Column::InProgress);
+        let key = LaunchKey::new(&test_config().project_root, "bork-1");
+        let outcome = agent::LaunchOutcome {
             session_name: "bork-bork-1".to_string(),
             agent_session_id: agent_session_id.map(str::to_string),
             setup_ran: false,
             replaced_lost_session: lost,
-        }
+        };
+        launch_result(key, issue, outcome)
     }
 
     #[test]
     fn launch_result_reports_replaced_lost_session() {
-        let issue = test_issue("bork-1", Column::InProgress);
-        let result = launch_result(issue, launch_outcome(Some("new-id"), true));
+        let result = launch_result_for(Some("new-id"), true);
 
         assert_eq!(result.message_kind, MessageKind::Warning);
         assert!(result.message.contains("was gone"));
@@ -4551,26 +5163,25 @@ mod tests {
             .popup_title
             .as_deref()
             .is_some_and(|title| title.contains("previous one was gone")));
-        assert_eq!(result.forget_lost_session, None);
-        assert_eq!(result.launched_session.unwrap().session_id, "new-id");
+        let report = result.launch.unwrap();
+        assert_eq!(report.forget_lost_session, None);
+        assert_eq!(report.session.unwrap().session_id, "new-id");
     }
 
     #[test]
     fn launch_result_forgets_lost_session_without_new_id() {
-        let issue = test_issue("bork-1", Column::InProgress);
-        let result = launch_result(issue, launch_outcome(None, true));
+        let report = launch_result_for(None, true).launch.unwrap();
 
-        assert_eq!(result.forget_lost_session, Some(AgentKind::OpenCode));
+        assert_eq!(report.forget_lost_session, Some(AgentKind::OpenCode));
     }
 
     #[test]
     fn launch_result_normal_launch_is_quiet() {
-        let issue = test_issue("bork-1", Column::InProgress);
-        let result = launch_result(issue, launch_outcome(Some("id"), false));
+        let result = launch_result_for(Some("id"), false);
 
         assert_eq!(result.message_kind, MessageKind::Info);
         assert_eq!(result.popup_title, None);
-        assert_eq!(result.forget_lost_session, None);
+        assert_eq!(result.launch.unwrap().forget_lost_session, None);
     }
 
     #[test]
@@ -4591,7 +5202,7 @@ mod tests {
             Some("ses_old")
         );
 
-        handle_action(&mut app, Action::DialogSubmit, &ctx, &test_channels());
+        save_dialog_and_finish_reset(&mut app, &ctx);
         let issue = &app.project().issues[0];
         assert_eq!(issue.current_session_id(), None);
         assert_eq!(issue.sessions.len(), 1);
@@ -5629,7 +6240,7 @@ mod tests {
         if let Some(dialog) = app.dialog_mut() {
             dialog.title.insert_str("Born done");
         }
-        submit_dialog(&mut app, &ctx);
+        submit_dialog(&mut app, &ctx, test_channels().action_tx);
 
         let issue = app.project().issues.last().unwrap();
         assert_eq!(issue.column, Column::Done);
@@ -6463,7 +7074,7 @@ mod tests {
             dialog.title.insert_str("Beta issue");
         }
 
-        submit_dialog(&mut app, &ctx);
+        submit_dialog(&mut app, &ctx, test_channels().action_tx);
 
         // Verify issue is in beta (projects[1]), not alpha (projects[0])
         assert_eq!(
@@ -6841,7 +7452,7 @@ mod tests {
             app.project_mut().issues.push(cloud_issue("bork-1", None));
             let post = act(&mut app, action);
             assert!(matches!(post, PostAction::None));
-            assert!(app.launches_in_flight.is_empty());
+            assert!(app.launches.is_empty());
             assert!(app.dialog().is_none());
             let (msg, kind) = app.message.as_ref().unwrap();
             assert_eq!(msg, "cloud agent is still being created");
@@ -6867,7 +7478,7 @@ mod tests {
         app.project_mut().marked_issues.insert("bork-1".to_string());
         let post = act(&mut app, Action::StartSession);
         assert!(matches!(post, PostAction::None));
-        assert!(app.launches_in_flight.is_empty());
+        assert!(app.launches.is_empty());
         let (msg, _) = app.message.as_ref().unwrap();
         assert_eq!(msg, "No marked issues could be started");
     }
