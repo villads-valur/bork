@@ -19,6 +19,8 @@ mod prune;
 mod review_import;
 mod rex_sync;
 mod stack;
+#[cfg(test)]
+mod test_support;
 mod toml_lite;
 mod types;
 mod ui;

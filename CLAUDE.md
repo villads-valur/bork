@@ -49,7 +49,7 @@ KeyEvent → map_key_to_action() → Action → handle_action() → App mutation
 
 All rendering is pure: UI functions take `&App` and produce widgets, never mutate state.
 
-All user-facing actions route through `active_project()` / `active_project_mut()` which returns the project in the currently focused swimlane (not necessarily the primary focused project).
+All user-facing actions act on the project in the currently focused swimlane (not necessarily the primary focused project). `handle_action()` gets it as an `ActionContext` (`app.action_context()`), read with `active_project()` and mutated with `context_project_mut(ctx)`.
 
 ### File Structure
 
@@ -65,6 +65,7 @@ src/
 ├── config.rs         # Config/state persistence (atomic writes)
 ├── global_config.rs  # Global project registry (~/.config/bork/projects.json)
 ├── types.rs          # Domain types (Issue, Column, AgentKind, IssueKind, PrStatus, etc.)
+├── test_support.rs   # Test-only fixtures (test_config, test_config_named, test_issue, test_issue_titled); use these instead of new copies
 ├── error.rs          # Error types
 ├── init.rs           # `bork init` subcommand (clone repo, scaffold .bork/ directory)
 ├── lock.rs           # Single-instance PID file lock + signal handlers (SIGTERM, SIGHUP)
@@ -104,7 +105,7 @@ src/
 └── ui/
     ├── mod.rs         # Root render, layout composition, swimlane splitting
     ├── board.rs       # 4-column kanban board with adaptive card sizes
-    ├── card.rs        # Issue card widget (Full/Medium/Compact sizes)
+    ├── card.rs        # Issue card widget (Full/Medium sizes)
     ├── sidebar.rs     # Project sidebar with needs-you markers
     ├── dialog.rs      # New/edit issue dialog overlay
     ├── help.rs        # Help overlay (keybinding reference popup)
@@ -118,10 +119,11 @@ src/
 ```
 App
 ├── projects: Vec<Project>          # All registered projects
-├── focused_project: usize          # Primary project (has main workers)
-├── focused_swimlane: usize         # Which swimlane receives keyboard input
+├── focused_project: ProjectId      # Primary project (has main workers); a ProjectId is the canonical project root
+├── focused_swimlane: usize         # Which swimlane receives keyboard input (index into the visible swimlanes)
 ├── sidebar: Option<SidebarState>   # None if single project
-│   └── swimlane_indices: Vec<usize>  # Source of truth for visible swimlanes
+│   ├── visible: bool                 # Open, and then always holding keyboard focus
+│   └── swimlanes: Vec<ProjectId>     # Source of truth for visible swimlanes
 └── (global UI state: input_mode, dialog, picker, message, etc.)
 
 Project
