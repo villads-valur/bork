@@ -20,14 +20,16 @@ pub const POINTER_WIDTH: u16 = 2;
 
 /// Renders `rows` as a list that scrolls to keep `selected` visible and marks
 /// it with the pointer. Use it for every overlay list with a cursor. Rows are
-/// built for a width of `area.width - POINTER_WIDTH`.
+/// built for a width of `area.width - POINTER_WIDTH`. A `selected` past the
+/// end marks no row, so the pointer never sits on a row the keys won't act on.
 pub fn render_list(frame: &mut Frame, area: Rect, rows: Vec<Line>, selected: usize) {
+    let selected = (selected < rows.len()).then_some(selected);
     let list = List::new(rows)
         .highlight_symbol(Line::styled(POINTER, styles::accent_bold()))
         .highlight_spacing(HighlightSpacing::Always);
     // The offset is not kept between frames: starting from the top each
     // time puts the selected row at the bottom once it is past the viewport.
-    let mut state = ListState::default().with_selected(Some(selected));
+    let mut state = ListState::default().with_selected(selected);
     frame.render_stateful_widget(list, area, &mut state);
 }
 
@@ -198,11 +200,12 @@ mod tests {
     }
 
     #[test]
-    fn list_clamps_a_selection_past_the_end() {
+    fn a_selection_past_the_end_points_at_no_row() {
         let rows = screen(12, 3, |frame| {
             render_list(frame, frame.area(), numbered_rows(2), 7)
         });
-        assert!(rows[1].starts_with("\u{25b8} row 2"), "{rows:?}");
+        assert!(rows[0].starts_with("  row 1"), "{rows:?}");
+        assert!(rows[1].starts_with("  row 2"), "{rows:?}");
     }
 
     #[test]

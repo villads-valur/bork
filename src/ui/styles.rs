@@ -7,15 +7,26 @@ use ratatui::Frame;
 use crate::attention::Attention;
 use crate::types::{AgentStatus, ChecksStatus, MergeQueueState, PrState, ReviewDecision};
 
+/// Shortens `s` to at most `max` terminal columns, ending in `...` when
+/// there is room for it. Wide characters count as the columns they take.
 pub fn truncate(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else if max > 3 {
-        let end: String = s.chars().take(max - 3).collect();
-        format!("{}...", end)
-    } else {
-        s.chars().take(max).collect()
+    if Span::raw(s).width() <= max {
+        return s.to_string();
     }
+    let (ellipsis, budget) = if max > 3 { ("...", max - 3) } else { ("", max) };
+    let mut shortened = String::new();
+    let mut used = 0;
+    let mut utf8 = [0u8; 4];
+    for ch in s.chars() {
+        let width = Span::raw(&*ch.encode_utf8(&mut utf8)).width();
+        if used + width > budget {
+            break;
+        }
+        used += width;
+        shortened.push(ch);
+    }
+    shortened.push_str(ellipsis);
+    shortened
 }
 
 // All colors use ANSI 16 palette so they adapt to the user's terminal theme.
@@ -346,6 +357,12 @@ mod tests {
     #[test]
     fn truncate_max_0() {
         assert_eq!(truncate("abcdef", 0), "");
+    }
+
+    #[test]
+    fn truncate_counts_wide_characters_as_two_columns() {
+        assert_eq!(truncate("日本語日本語", 7), "日本...");
+        assert_eq!(truncate("日本語", 6), "日本語");
     }
 
     #[test]
