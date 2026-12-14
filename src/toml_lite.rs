@@ -175,12 +175,17 @@ fn strip_comment(line: &str) -> &str {
     line
 }
 
-/// Parse one value as it would appear after `key =`.
+/// Parse one value as it would appear after `key =`. A quoted value is
+/// always a string, so text such as `"true"` or `"42"` stays text (the
+/// `as_bool` and `as_int` accessors still read it).
 pub fn parse_value(raw: &str) -> Value {
     if let Some(list) = parse_list(raw) {
         return Value::List(list);
     }
     let token = parse_token(raw);
+    if is_quoted(raw.trim()) {
+        return Value::String(token);
+    }
     if token == "true" {
         return Value::Bool(true);
     }
@@ -229,16 +234,23 @@ fn push_list_item(items: &mut Vec<String>, raw: &str) {
 
 fn parse_token(value: &str) -> String {
     let trimmed = value.trim();
-    if let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
-        return unescape_double_quoted(inner);
+    match unquoted(trimmed) {
+        Some((inner, '"')) => unescape_double_quoted(inner),
+        Some((inner, _)) => inner.to_string(),
+        None => trimmed.to_string(),
     }
-    if let Some(inner) = trimmed
-        .strip_prefix('\'')
-        .and_then(|s| s.strip_suffix('\''))
-    {
-        return inner.to_string();
-    }
-    trimmed.to_string()
+}
+
+/// The text between a matching pair of quotes, with the quote character.
+fn unquoted(trimmed: &str) -> Option<(&str, char)> {
+    ['"', '\''].into_iter().find_map(|quote| {
+        let inner = trimmed.strip_prefix(quote)?.strip_suffix(quote)?;
+        Some((inner, quote))
+    })
+}
+
+fn is_quoted(trimmed: &str) -> bool {
+    unquoted(trimmed).is_some()
 }
 
 fn unescape_double_quoted(value: &str) -> String {
@@ -264,8 +276,6 @@ fn unescape_double_quoted(value: &str) -> String {
     }
     out
 }
-
-// --- Write half ---
 
 /// Render `value` as a quoted TOML string that [`parse`] reads back unchanged.
 /// Use it for every string written into a TOML file. The reader is line-based,
@@ -376,6 +386,16 @@ mod tests {
             table["prompt"].as_str(),
             Some("line one\nline two\twith \"quotes\" and \\ and \r")
         );
+    }
+
+    #[test]
+    fn quoted_values_that_look_like_bools_or_numbers_stay_text() {
+        for text in ["true", "false", "42", "-1"] {
+            let table = parse(&format!("setup_script = {}", quote(text)));
+            assert_eq!(table["setup_script"].as_str(), Some(text));
+        }
+        assert_eq!(parse("name = '2024'")["name"].as_str(), Some("2024"));
+        assert_eq!(parse("debug = true")["debug"].as_str(), None);
     }
 
     #[test]

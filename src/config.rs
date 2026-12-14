@@ -255,8 +255,6 @@ pub fn legacy_agents_config_path() -> PathBuf {
     global_config_dir().join("agents.toml")
 }
 
-// --- Config keys ---
-
 /// Which config file a key may be set in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scope {

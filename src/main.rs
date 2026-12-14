@@ -1606,12 +1606,12 @@ fn run_config_command(command: ConfigCommand) -> anyhow::Result<()> {
             Ok(())
         }
         ConfigCommand::Get { key } => {
-            let key = find_config_key(&key)?;
+            let key = require_config_key(&key)?;
             println!("{}", key.display(&config));
             Ok(())
         }
         ConfigCommand::Set { key, value, global } => {
-            let key = find_config_key(&key)?;
+            let key = require_config_key(&key)?;
             let (path, literal) = config::set_config_value(&project_root, global, key, &value)?;
             println!("Set {} = {} in {}", key.name, literal, path.display());
             Ok(())
@@ -1619,7 +1619,7 @@ fn run_config_command(command: ConfigCommand) -> anyhow::Result<()> {
     }
 }
 
-fn find_config_key(name: &str) -> anyhow::Result<&'static config::ConfigKey> {
+fn require_config_key(name: &str) -> anyhow::Result<&'static config::ConfigKey> {
     config::find_config_key(name).ok_or_else(|| {
         let names: Vec<&str> = config::CONFIG_KEYS.iter().map(|key| key.name).collect();
         anyhow::anyhow!("unknown config key '{name}'. Keys: {}", names.join(", "))
