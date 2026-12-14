@@ -3,12 +3,11 @@ use std::io::{Read, Seek, Write};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 static SIGNAL_RECEIVED: AtomicBool = AtomicBool::new(false);
-static SHUTDOWN_STARTED: AtomicBool = AtomicBool::new(false);
 
 /// Held for the lifetime of the process; dropping it releases the flock.
 static LOCK_FILE: Mutex<Option<File>> = Mutex::new(None);
@@ -35,58 +34,50 @@ extern "C" fn signal_handler(_sig: libc::c_int) {
     SIGNAL_RECEIVED.store(true, Ordering::Relaxed);
 }
 
-/// The event loop calls this once it has stopped and is shutting down.
-pub fn mark_shutdown_started() {
-    SHUTDOWN_STARTED.store(true, Ordering::Relaxed);
-}
-
-/// How long the event loop gets to react to a signal. It checks the flag
-/// every 50ms tick, so a miss this long means it's stuck.
+/// The event loop checks the signal flag every 50ms tick, so a miss this
+/// long means it's stuck.
 const SIGNAL_GRACE: Duration = Duration::from_secs(2);
 const WATCHDOG_POLL: Duration = Duration::from_millis(250);
 
-/// Run `on_stuck` if a signal arrives and the event loop never reacts to it.
-///
-/// When the terminal goes away (tmux session killed, window closed),
-/// crossterm's `event::poll` spins forever on the hung-up tty and never
-/// returns to the loop. The process would then keep a core busy and keep its
-/// workers polling, with nobody draining their results.
-pub fn spawn_signal_watchdog(on_stuck: impl FnOnce() + Send + 'static) {
+/// Run `on_stuck` if a signal arrives and the event loop never sets
+/// `shutdown`. When the terminal goes away (tmux session killed, window
+/// closed), crossterm's `event::poll` spins forever on the hung-up tty and
+/// never returns to the loop.
+pub fn spawn_signal_watchdog(shutdown: Arc<AtomicBool>, on_stuck: impl FnOnce() + Send + 'static) {
     thread::spawn(move || {
-        let stuck = wait_for_stuck_loop(
+        let shutdown_started = || shutdown.load(Ordering::Relaxed);
+        if loop_ignores_signal(
             signal_received,
-            || SHUTDOWN_STARTED.load(Ordering::Relaxed),
+            shutdown_started,
             SIGNAL_GRACE,
             WATCHDOG_POLL,
-        );
-        if stuck {
+        ) {
             on_stuck();
         }
     });
 }
 
-/// Blocks until a signal arrived. Returns true when the loop then failed to
-/// start its shutdown within `grace`, false when it did.
-fn wait_for_stuck_loop(
+/// Blocks until the loop shuts down (false) or leaves a signal unanswered
+/// for `grace` (true).
+fn loop_ignores_signal(
     signalled: impl Fn() -> bool,
     shutdown_started: impl Fn() -> bool,
     grace: Duration,
     poll: Duration,
 ) -> bool {
-    while !signalled() {
+    let mut deadline: Option<Instant> = None;
+    loop {
         if shutdown_started() {
             return false;
+        }
+        if deadline.is_none() && signalled() {
+            deadline = Some(Instant::now() + grace);
+        }
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return true;
         }
         thread::sleep(poll);
     }
-    let signalled_at = Instant::now();
-    while signalled_at.elapsed() < grace {
-        if shutdown_started() {
-            return false;
-        }
-        thread::sleep(poll.min(grace));
-    }
-    !shutdown_started()
 }
 
 fn lock_path(lock_dir: &Path) -> PathBuf {
@@ -165,18 +156,18 @@ mod tests {
 
     #[test]
     fn loop_that_ignores_a_signal_is_reported_stuck() {
-        assert!(wait_for_stuck_loop(|| true, || false, GRACE, POLL));
+        assert!(loop_ignores_signal(|| true, || false, GRACE, POLL));
     }
 
     #[test]
     fn loop_that_shuts_down_after_a_signal_is_not_stuck() {
         let signalled_at = Instant::now();
         let shutting_down = || signalled_at.elapsed() >= Duration::from_millis(10);
-        assert!(!wait_for_stuck_loop(|| true, shutting_down, GRACE, POLL));
+        assert!(!loop_ignores_signal(|| true, shutting_down, GRACE, POLL));
     }
 
     #[test]
     fn normal_quit_without_a_signal_is_not_stuck() {
-        assert!(!wait_for_stuck_loop(|| false, || true, GRACE, POLL));
+        assert!(!loop_ignores_signal(|| false, || true, GRACE, POLL));
     }
 }

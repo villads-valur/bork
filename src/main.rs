@@ -2806,7 +2806,6 @@ fn finish_backup_before_quit(terminal: &mut Terminal<CrosstermBackend<io::Stdout
     });
 }
 
-/// The wait itself, calling `on_wait` every tick while a backup is in flight.
 fn wait_for_backup_before_quit(mut on_wait: impl FnMut()) {
     use backup::schedule::{quit_step, QuitStep};
 
@@ -2829,10 +2828,8 @@ fn wait_for_backup_before_quit(mut on_wait: impl FnMut()) {
     }
 }
 
-/// Last resort when the terminal is gone and the event loop is stuck inside
-/// crossterm (see `lock::spawn_signal_watchdog`). The loop flushes state
-/// every tick, so nothing is lost by leaving without it. Exiting releases
-/// the instance lock.
+/// For `lock::spawn_signal_watchdog`. Skips the state flush: the event loop
+/// owns the app and already flushes every tick.
 fn exit_stuck_tui(lock_root: &Path) -> ! {
     wait_for_backup_before_quit(|| {});
     external::rex::forget_board_session(lock_root);
@@ -2898,8 +2895,6 @@ fn run_tui() -> anyhow::Result<()> {
 
     // --- Signal handlers (SIGTERM, SIGHUP) ---
     lock::install_signal_handlers();
-    let watchdog_lock_root = lock_root.clone();
-    lock::spawn_signal_watchdog(move || exit_stuck_tui(&watchdog_lock_root));
 
     // --- Terminal setup ---
     enable_raw_mode()?;
@@ -2950,6 +2945,10 @@ fn run_tui() -> anyhow::Result<()> {
     let (action_tx, action_rx) = mpsc::channel::<ActionResult>();
     let (reload_tx, reload_rx) = mpsc::channel::<ReloadResult>();
     let mut shared = spawn_shared_workers();
+    let watchdog_lock_root = lock_root.clone();
+    lock::spawn_signal_watchdog(shared.shutdown.clone(), move || {
+        exit_stuck_tui(&watchdog_lock_root)
+    });
     // Global bound on concurrent `git status` subprocesses, shared across the
     // focused project and every swimlane worker.
     let git_pool = GitStatusPool::new(GIT_STATUS_CONCURRENCY);
@@ -3711,7 +3710,6 @@ fn run_tui() -> anyhow::Result<()> {
         }
     }
 
-    lock::mark_shutdown_started();
     shared.shutdown.store(true, Ordering::Relaxed);
     finish_backup_before_quit(&mut terminal, &mut app);
 
