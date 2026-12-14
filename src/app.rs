@@ -2400,6 +2400,10 @@ pub struct App {
     /// Change it through `begin_launch`, `invalidate_launch` and
     /// `finish_launch`.
     pub launches: HashMap<LaunchKey, Launch>,
+    /// Issues whose session is being killed so a saved edit can switch
+    /// agent or kind. They can't launch until the kill's result arrives, or
+    /// the launch would reattach to the session that is going away.
+    pub session_resets: HashSet<LaunchKey>,
     pub linear_picker: Option<LinearPickerState>,
     pub stack_details: Option<StackDetailsState>,
     pub linear_picker_context: LinearPickerContext,
@@ -2451,6 +2455,7 @@ impl App {
             busy_visible_since: None,
             spinner_tick: 0,
             launches: HashMap::new(),
+            session_resets: HashSet::new(),
             linear_picker: None,
             stack_details: None,
             linear_picker_context: LinearPickerContext::Import,
@@ -2864,9 +2869,10 @@ impl App {
     }
 
     /// Record a launch about to start. False when the issue is already
-    /// launching, and the caller must not start a second one.
+    /// launching or its session is being reset, and the caller must not
+    /// start one.
     pub fn begin_launch(&mut self, key: LaunchKey, popup_title: String, open_popup: bool) -> bool {
-        if self.launches.contains_key(&key) {
+        if self.launches.contains_key(&key) || self.session_resets.contains(&key) {
             return false;
         }
         self.show_spinner();
@@ -2890,9 +2896,8 @@ impl App {
         self.launches.remove(key)
     }
 
-    pub fn is_launching(&self, project_id: &ProjectId, issue_id: &str) -> bool {
-        self.launches
-            .contains_key(&LaunchKey::new(project_id, issue_id))
+    pub fn is_launching(&self, key: &LaunchKey) -> bool {
+        self.launches.contains_key(key)
     }
 
     pub fn github_loading_visible(&self) -> bool {
@@ -2969,11 +2974,12 @@ impl App {
         self.input_mode = InputMode::Dialog;
     }
 
+    /// `lost_sessions` is filled in afterwards by `handler::open_edit_dialog`.
     pub fn open_edit_dialog(&mut self, issue: &Issue, index: usize, ctx: &ActionContext) {
         let p = self.context_project(ctx);
         let github_available = p.can_browse_github() || issue.has_pr();
         let live = &p.live;
-        let mut dialog = DialogState::from_issue(
+        let dialog = DialogState::from_issue(
             issue,
             index,
             p.available_agents.clone(),
@@ -2981,14 +2987,6 @@ impl App {
             github_available,
             live,
         );
-        dialog.lost_sessions = issue
-            .sessions
-            .iter()
-            .filter(|(agent, sid)| {
-                !crate::external::agent::provider(**agent).has_session(&p.config.project_root, sid)
-            })
-            .map(|(agent, sid)| (*agent, sid.clone()))
-            .collect();
         self.dialog = Some(dialog);
         self.input_mode = InputMode::Dialog;
     }

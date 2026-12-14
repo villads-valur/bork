@@ -3219,8 +3219,15 @@ fn run_tui() -> anyhow::Result<()> {
                 }
                 continue;
             }
+            if let Some(lost) = result.lost_sessions {
+                handler::apply_lost_sessions(&mut app, lost);
+                continue;
+            }
 
             app.show_message(result.message, result.message_kind);
+            if let Some(reset) = result.session_reset {
+                handler::finish_session_reset(&mut app, reset);
+            }
 
             if let Some((project_id, outcome)) = result.prune_outcome {
                 if let Some(project) = app.find_project_mut(&project_id) {
