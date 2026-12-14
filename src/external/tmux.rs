@@ -20,6 +20,19 @@ const EXTENDED_KEYS: [(&str, &str); 2] = [
     ("extended-keys-format", "csi-u"),
 ];
 
+/// The tmux `-t`/`-s` value for a session name or `session:window[.pane]`.
+///
+/// tmux matches a plain name by prefix when no session has that exact name,
+/// so `bork-5` would act on `bork-51`. `=` asks for an exact match. The colon
+/// is needed too: window and pane commands read `=name` as a window name and
+/// fall back to another session (tmux 3.8).
+fn exact_target(target: &str) -> String {
+    match target.split_once(':') {
+        Some((session, window)) => format!("={session}:{window}"),
+        None => format!("={target}:"),
+    }
+}
+
 pub fn is_inside_tmux() -> bool {
     std::env::var("TMUX").is_ok()
 }
@@ -69,8 +82,9 @@ pub fn ensure_bork_session(project_name: &str) -> Result<EnsureResult, AppError>
         // Ctrl+q (scoped to this tmux server, not the user's outer tmux)
         // detaches an agent session, but the board handles the key itself.
         let on_board = format!("#{{==:#{{session_name}},{session_name}}}");
+        let target = exact_target(session_name);
         let mut commands = set_option_commands(
-            session_name,
+            &target,
             &[
                 // Hide the tmux status bar so our ratatui footer is the only chrome
                 ("status", "off"),
@@ -89,7 +103,7 @@ pub fn ensure_bork_session(project_name: &str) -> Result<EnsureResult, AppError>
             "send-keys C-q",
             "detach-client",
         ]);
-        commands.extend(set_option_commands(session_name, &EXTENDED_KEYS));
+        commands.extend(set_option_commands(&target, &EXTENDED_KEYS));
         tmux_batch(&commands);
     }
 
@@ -105,7 +119,7 @@ pub fn ensure_bork_session(project_name: &str) -> Result<EnsureResult, AppError>
     // Attach to the session (blocks until user detaches). Not through
     // `tmux_run`: the exit code is passed on.
     let status = tmux()
-        .args(["attach", "-t", session_name])
+        .args(["attach", "-t", &exact_target(session_name)])
         .status()
         .map_err(|e| {
             AppError::Tmux(format!("failed to attach to session '{session_name}': {e}"))
@@ -122,7 +136,10 @@ pub fn runs_in_wrapper_session() -> bool {
 }
 
 pub fn detach_wrapper_clients() {
-    let _ = tmux_run(&["detach-client", "-s", BORK_TUI_SESSION], BORK_TUI_SESSION);
+    let _ = tmux_run(
+        &["detach-client", "-s", &exact_target(BORK_TUI_SESSION)],
+        BORK_TUI_SESSION,
+    );
 }
 
 fn current_session_name() -> Option<String> {
@@ -133,14 +150,14 @@ fn current_session_name() -> Option<String> {
 }
 
 pub fn session_exists(name: &str) -> bool {
-    tmux_stdout(&["has-session", "-t", name]).is_ok()
+    tmux_stdout(&["has-session", "-t", &exact_target(name)]).is_ok()
 }
 
 /// Check whether the first pane's process is still alive.
 /// After a crash or battery death, the tmux session may survive but the
 /// process inside it (bork) is dead. tmux marks this with `pane_dead`.
 pub fn is_pane_alive(session: &str) -> bool {
-    let target = format!("{session}:0.0");
+    let target = exact_target(&format!("{session}:0.0"));
     // pane_dead is "1" when the process has exited, "0" when alive
     tmux_stdout(&["display-message", "-t", &target, "-p", "#{pane_dead}"])
         .is_ok_and(|value| value.trim() != "1")
@@ -202,16 +219,16 @@ pub fn create_session_with_env(
 /// but tmux stops at the first option it rejects, so anything an older tmux
 /// may not know goes last.
 pub(super) fn set_options(session_name: &str, options: &[(&str, &str)]) {
-    tmux_batch(&set_option_commands(session_name, options));
+    tmux_batch(&set_option_commands(&exact_target(session_name), options));
 }
 
 fn set_option_commands<'a>(
-    session_name: &'a str,
+    exact_session: &'a str,
     options: &[(&'a str, &'a str)],
 ) -> Vec<Vec<&'a str>> {
     options
         .iter()
-        .map(|(option, value)| vec!["set-option", "-t", session_name, option, value])
+        .map(|(option, value)| vec!["set-option", "-t", exact_session, option, value])
         .collect()
 }
 
@@ -222,7 +239,7 @@ fn set_option_commands<'a>(
 /// which also sweeps processes the agent leaked — calling this directly for
 /// an issue session reintroduces orphan leaks.
 pub fn kill_session(name: &str) -> Result<bool, AppError> {
-    match tmux_stdout(&["kill-session", "-t", name]) {
+    match tmux_stdout(&["kill-session", "-t", &exact_target(name)]) {
         Ok(_) => Ok(true),
         Err(error) if is_missing_target(&error) => Ok(false),
         Err(error) => Err(tmux_error(error, "kill-session", name)),
@@ -233,7 +250,8 @@ pub fn kill_session(name: &str) -> Result<bool, AppError> {
 /// empty set so termination remains idempotent.
 #[cfg_attr(test, allow(dead_code))]
 pub fn pane_pids(name: &str) -> Result<Vec<i32>, AppError> {
-    match tmux_stdout(&["list-panes", "-s", "-t", name, "-F", "#{pane_pid}"]) {
+    let target = exact_target(name);
+    match tmux_stdout(&["list-panes", "-s", "-t", &target, "-F", "#{pane_pid}"]) {
         Ok(stdout) => Ok(stdout
             .lines()
             .filter_map(|line| line.trim().parse().ok())
@@ -288,7 +306,10 @@ fn is_missing_session_error(stderr: &str) -> bool {
 }
 
 pub fn send_keys(session: &str, keys: &str) -> Result<(), AppError> {
-    tmux_run(&["send-keys", "-t", session, keys, "Enter"], session)
+    tmux_run(
+        &["send-keys", "-t", &exact_target(session), keys, "Enter"],
+        session,
+    )
 }
 
 pub fn create_command_window(
@@ -301,7 +322,7 @@ pub fn create_command_window(
         &[
             "new-window",
             "-t",
-            session,
+            &exact_target(session),
             "-n",
             name,
             "-c",
@@ -318,7 +339,7 @@ pub fn create_window(session: &str, window_name: &str, cwd: &Path) -> Result<(),
             "new-window",
             "-d",
             "-t",
-            session,
+            &exact_target(session),
             "-n",
             window_name,
             "-c",
@@ -334,7 +355,7 @@ pub fn window_ids(session: &str, name: &str) -> Result<Vec<String>, AppError> {
     let stdout = tmux_stdout(&[
         "list-windows",
         "-t",
-        session,
+        &exact_target(session),
         "-F",
         "#{window_id} #{window_name}",
     ])
@@ -350,13 +371,15 @@ pub fn window_ids(session: &str, name: &str) -> Result<Vec<String>, AppError> {
 
 /// A window's user option (`@name`), or `None` when unset.
 pub fn window_option(target: &str, option: &str) -> Option<String> {
-    let value = tmux_stdout(&["show-options", "-w", "-q", "-v", "-t", target, option]).ok()?;
+    let exact = exact_target(target);
+    let value = tmux_stdout(&["show-options", "-w", "-q", "-v", "-t", &exact, option]).ok()?;
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_string())
 }
 
 pub fn set_window_option(target: &str, option: &str, value: &str) -> Result<(), AppError> {
-    tmux_run(&["set-option", "-w", "-t", target, option, value], target)
+    let exact = exact_target(target);
+    tmux_run(&["set-option", "-w", "-t", &exact, option, value], target)
 }
 
 /// Kill whatever runs in `target`'s pane and start a fresh shell in `cwd`.
@@ -366,7 +389,7 @@ pub fn respawn_pane(target: &str, cwd: &Path) -> Result<(), AppError> {
             "respawn-pane",
             "-k",
             "-t",
-            target,
+            &exact_target(target),
             "-c",
             cwd.to_str().unwrap_or("."),
         ],
@@ -380,7 +403,7 @@ pub fn pane_current_command(target: &str) -> Option<String> {
         "display-message",
         "-p",
         "-t",
-        target,
+        &exact_target(target),
         "#{pane_current_command}",
     ])
     .ok()
@@ -391,24 +414,28 @@ pub fn pane_current_command(target: &str) -> Option<String> {
 /// tmux's `automatic-rename` for that window, so the name survives the
 /// command inside it exiting.
 pub fn rename_window(session: &str, window_name: &str) -> Result<(), AppError> {
-    tmux_run(&["rename-window", "-t", session, window_name], session)
+    tmux_run(
+        &["rename-window", "-t", &exact_target(session), window_name],
+        session,
+    )
 }
 
 pub fn select_window(session: &str, window_name: &str) -> Result<(), AppError> {
     let target = format!("{session}:{window_name}");
-    tmux_run(&["select-window", "-t", &target], &target)
+    tmux_run(&["select-window", "-t", &exact_target(&target)], &target)
 }
 
 /// Open a session as a tmux popup overlay (95% of the screen).
 /// This blocks until the user detaches or the popup closes.
 pub fn open_popup(session: &str, title: &str) -> Result<(), AppError> {
+    let target = exact_target(session);
     if !is_inside_tmux() {
         // Fallback: just attach directly
-        let _ = tmux_run(&["attach", "-t", session], session);
+        let _ = tmux_run(&["attach", "-t", &target], session);
         return Ok(());
     }
 
-    let attach_cmd = format!("tmux attach -t {}", shell_escape(session));
+    let attach_cmd = format!("tmux attach -t {}", shell_escape(&target));
     let popup_title = format!(" {} ", title);
 
     tmux_run(
@@ -554,14 +581,16 @@ mod test_server {
 
 #[cfg(test)]
 pub(super) fn active_window_name(session: &str) -> Option<String> {
-    tmux_stdout(&["display-message", "-p", "-t", session, "#{window_name}"])
+    let target = exact_target(session);
+    tmux_stdout(&["display-message", "-p", "-t", &target, "#{window_name}"])
         .ok()
         .map(|stdout| stdout.trim().to_string())
 }
 
 #[cfg(test)]
 pub(super) fn window_names(session: &str) -> Vec<String> {
-    tmux_stdout(&["list-windows", "-t", session, "-F", "#{window_name}"])
+    let target = exact_target(session);
+    tmux_stdout(&["list-windows", "-t", &target, "-F", "#{window_name}"])
         .map(|stdout| stdout.lines().map(str::to_string).collect())
         .unwrap_or_default()
 }
@@ -571,19 +600,136 @@ pub(super) fn window_names(session: &str) -> Vec<String> {
 /// when the pane can't be read.
 pub fn capture_pane_history(target: &str, lines: usize) -> String {
     let start = format!("-{lines}");
-    tmux_stdout(&["capture-pane", "-p", "-J", "-S", &start, "-t", target])
+    let target = exact_target(target);
+    tmux_stdout(&["capture-pane", "-p", "-J", "-S", &start, "-t", &target])
         .map(|stdout| stdout.trim_end().to_string())
         .unwrap_or_default()
 }
 
 #[cfg(test)]
 pub(super) fn capture_pane(target: &str) -> String {
-    tmux_stdout(&["capture-pane", "-p", "-t", target]).unwrap_or_default()
+    tmux_stdout(&["capture-pane", "-p", "-t", &exact_target(target)]).unwrap_or_default()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct KillOnDrop<'a>(&'a str);
+
+    impl Drop for KillOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = kill_session(self.0);
+        }
+    }
+
+    fn wait_for_history(
+        session: &str,
+        lines: usize,
+        what: &str,
+        found: impl Fn(&str) -> bool,
+    ) -> String {
+        let mut history = String::new();
+        for _ in 0..50 {
+            history = capture_pane_history(session, lines);
+            if found(&history) {
+                return history;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        panic!("timed out waiting for {what} in session '{session}', pane shows:\n{history}");
+    }
+
+    /// Like issue 51's session next to a missing one for issue 5.
+    fn only_a_longer_named_session(name: &str) -> String {
+        let longer = format!("{name}1");
+        create_session(&longer, &std::env::temp_dir()).unwrap();
+        longer
+    }
+
+    #[test]
+    fn a_missing_session_is_not_found_through_a_longer_name() {
+        if !tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let name = format!("bork-exact-find-{}-5", std::process::id());
+        let longer = only_a_longer_named_session(&name);
+        let _cleanup = KillOnDrop(&longer);
+
+        assert!(session_exists(&longer));
+        assert!(!session_exists(&name));
+        assert_eq!(pane_pids(&name).unwrap(), Vec::<i32>::new());
+        assert!(window_ids(&name, "tuicr").is_err());
+    }
+
+    #[test]
+    fn killing_a_missing_session_leaves_a_longer_named_one_alone() {
+        if !tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let name = format!("bork-exact-kill-{}-5", std::process::id());
+        let longer = only_a_longer_named_session(&name);
+        let _cleanup = KillOnDrop(&longer);
+
+        assert!(!kill_session(&name).unwrap());
+        assert!(session_exists(&longer));
+    }
+
+    #[test]
+    fn commands_for_a_missing_session_do_not_reach_a_longer_named_one() {
+        if !tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let name = format!("bork-exact-act-{}-5", std::process::id());
+        let longer = only_a_longer_named_session(&name);
+        let _cleanup = KillOnDrop(&longer);
+        let cwd = std::env::temp_dir();
+
+        assert!(send_keys(&name, "echo typed-into-the-wrong-session").is_err());
+        assert!(create_window(&name, "stray", &cwd).is_err());
+        assert!(rename_window(&name, "stray").is_err());
+        assert!(select_window(&name, "0").is_err());
+        assert!(set_window_option(&format!("{name}:0"), "@stray", "1").is_err());
+        assert!(respawn_pane(&format!("{name}:0"), &cwd).is_err());
+        set_options(&name, &[("status-left", "stray")]);
+
+        assert_eq!(capture_pane_history(&name, 50), "");
+        assert_eq!(session_option(&longer, "status-left"), "");
+        assert_eq!(window_option(&format!("{longer}:0"), "@stray"), None);
+        let windows = window_names(&longer);
+        assert_eq!(windows.len(), 1, "{windows:?}");
+        assert_ne!(windows[0], "stray");
+        assert!(!capture_pane_history(&longer, 50).contains("typed-into-the-wrong-session"));
+    }
+
+    #[test]
+    fn windows_of_a_session_are_reached_by_name_and_by_id() {
+        if !tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let session = format!("bork-exact-windows-{}", std::process::id());
+        let cwd = std::env::temp_dir();
+        create_session(&session, &cwd).unwrap();
+        let _cleanup = KillOnDrop(&session);
+        rename_window(&session, "first").unwrap();
+        create_window(&session, "second", &cwd).unwrap();
+        let ids = window_ids(&session, "second").unwrap();
+        assert_eq!(ids.len(), 1, "{ids:?}");
+
+        set_window_option(&format!("{session}:{}", ids[0]), "@mark", "by-id").unwrap();
+        assert_eq!(
+            window_option(&format!("{session}:second"), "@mark").as_deref(),
+            Some("by-id")
+        );
+        assert_eq!(active_window_name(&session).as_deref(), Some("first"));
+        select_window(&session, &ids[0]).unwrap();
+        assert_eq!(active_window_name(&session).as_deref(), Some("second"));
+        assert!(is_pane_alive(&session));
+    }
 
     #[test]
     fn missing_session_errors_are_harmless() {
@@ -613,16 +759,11 @@ mod tests {
         let session = format!("bork-env-{}", std::process::id());
         let cwd = std::env::temp_dir();
         create_session_with_env(&session, &cwd, &[("BORK_SESSION", "bork-bork-7")]).unwrap();
+        let _cleanup = KillOnDrop(&session);
         send_keys(&session, "sh -c 'echo seen-$BORK_SESSION'").unwrap();
-        let mut history = String::new();
-        for _ in 0..50 {
-            history = capture_pane_history(&session, 50);
-            if history.lines().any(|line| line.starts_with("seen-")) {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        let _ = kill_session(&session);
+        let history = wait_for_history(&session, 50, "the echoed BORK_SESSION", |history| {
+            history.lines().any(|line| line.starts_with("seen-"))
+        });
 
         assert!(
             history.lines().any(|line| line == "seen-bork-bork-7"),
@@ -639,21 +780,16 @@ mod tests {
         let session = format!("bork-history-{}", std::process::id());
         let cwd = std::env::temp_dir();
         create_session(&session, &cwd).unwrap();
+        let _cleanup = KillOnDrop(&session);
         // More lines than the pane is tall, so the first ones are in scrollback.
         send_keys(
             &session,
             "for i in $(seq 1 120); do echo line-$i; done; echo all-done",
         )
         .unwrap();
-        let mut history = String::new();
-        for _ in 0..50 {
-            history = capture_pane_history(&session, 200);
-            if history.lines().any(|line| line == "all-done") {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        let _ = kill_session(&session);
+        let history = wait_for_history(&session, 200, "the loop's 'all-done' line", |history| {
+            history.lines().any(|line| line == "all-done")
+        });
 
         assert!(history.lines().any(|line| line == "line-1"), "{history}");
         assert!(history.lines().any(|line| line == "line-120"), "{history}");
@@ -666,7 +802,7 @@ mod tests {
     }
 
     fn session_option(session: &str, option: &str) -> String {
-        tmux_stdout(&["show-options", "-v", "-t", session, option])
+        tmux_stdout(&["show-options", "-v", "-t", &exact_target(session), option])
             .unwrap_or_default()
             .trim_end_matches('\n')
             .to_string()
@@ -680,6 +816,7 @@ mod tests {
         }
         let session = format!("bork-options-{}", std::process::id());
         create_session(&session, &std::env::temp_dir()).unwrap();
+        let _cleanup = KillOnDrop(&session);
         let options: Vec<String> = [
             "status",
             "status-style",
@@ -691,7 +828,6 @@ mod tests {
         .iter()
         .map(|option| session_option(&session, option))
         .collect();
-        let _ = kill_session(&session);
 
         assert_eq!(
             options,
@@ -714,6 +850,7 @@ mod tests {
         }
         let session = format!("bork-partial-{}", std::process::id());
         create_session(&session, &std::env::temp_dir()).unwrap();
+        let _cleanup = KillOnDrop(&session);
         set_options(
             &session,
             &[
@@ -724,7 +861,6 @@ mod tests {
         );
         let left = session_option(&session, "status-left");
         let right = session_option(&session, "status-right");
-        let _ = kill_session(&session);
 
         assert_eq!(left, "kept");
         assert_eq!(right, " Ctrl+q: back to board ");
@@ -746,9 +882,9 @@ mod tests {
         }
         let session = format!("bork-allpanes-{}", std::process::id());
         create_session(&session, &std::env::temp_dir()).unwrap();
+        let _cleanup = KillOnDrop(&session);
         let all = all_pane_pids();
         let own = pane_pids(&session).unwrap();
-        let _ = kill_session(&session);
 
         let own: Vec<u32> = own.into_iter().map(|pid| pid as u32).collect();
         assert!(!own.is_empty());

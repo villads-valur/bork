@@ -225,12 +225,6 @@ pub struct LaunchOutcome {
 /// so bulk launches, which run one after another, can't pick up each
 /// other's ids.
 pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome, AppError> {
-    // The pane would run the test binary, and with it part of the suite.
-    if cfg!(test) {
-        return Err(AppError::Launch(
-            "agents are not launched in tests".to_string(),
-        ));
-    }
 
     let session_name = issue.session_name(&config.project_name);
     let cwd = &config.project_root;
