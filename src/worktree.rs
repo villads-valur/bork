@@ -8,6 +8,7 @@ use anyhow::{bail, Context};
 
 use crate::agent_config;
 use crate::config;
+use crate::external::{git_stdout, run};
 use crate::types::{Column, Issue, IssueKind};
 
 /// Create a git worktree and register it with bork's state.json.
@@ -75,27 +76,14 @@ fn fetch_origin(main_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Run a git command in `dir` and return its trimmed stdout, or `None` if
-/// the command failed.
-fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = crate::external::git_command()
-        .args(args)
-        .current_dir(dir)
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
 /// Count commits the current branch is behind its upstream. Returns the
 /// upstream name and count, or `None` if there is no upstream or git fails.
 fn commits_behind_upstream(main_dir: &Path) -> Option<(String, u32)> {
     let upstream = git_stdout(main_dir, &["rev-parse", "--abbrev-ref", "@{upstream}"])
+        .ok()
         .filter(|name| !name.is_empty())?;
-    let behind = git_stdout(main_dir, &["rev-list", "HEAD..@{upstream}", "--count"])?
+    let behind = git_stdout(main_dir, &["rev-list", "HEAD..@{upstream}", "--count"])
+        .ok()?
         .parse()
         .ok()?;
     Some((upstream, behind))
@@ -129,12 +117,10 @@ pub fn create_worktree_in(
     title: Option<&str>,
     base_branch: Option<&str>,
 ) -> anyhow::Result<WorktreeResult> {
-    let mut state = config::load_state(&config.project_root);
+    let state = config::load_state(&config.project_root);
 
-    if state
-        .issues
-        .iter()
-        .any(|i| i.id.eq_ignore_ascii_case(issue_id) && i.kind == IssueKind::Orchestrator)
+    if crate::ops::find_issue(&state.issues, issue_id)
+        .is_ok_and(|issue| issue.kind == IssueKind::Orchestrator)
     {
         bail!(
             "'{}' is an orchestrator issue; orchestrators run at the project root and have no worktree",
@@ -194,32 +180,42 @@ pub fn create_worktree_in(
         bail!("git worktree add failed");
     }
 
-    // Match case-insensitively: stored ids are lowercase but users may type
-    // e.g. `bork worktree BORK-1` or a Linear identifier like `VIL-123`.
-    if let Some(issue) = state
-        .issues
-        .iter_mut()
-        .find(|i| i.id.eq_ignore_ascii_case(issue_id))
-    {
-        issue.attach_worktree(worktree_dir.to_string());
-    } else if let Some(title) = title {
-        let agent_kind = agent_config::default_agent_for(config);
-        let issue = Issue {
-            worktree: Some(worktree_dir.to_string()),
-            agent_mode: crate::ops::default_agent_mode(config, agent_kind),
-            ..Issue::new(issue_id, title, Column::Todo, agent_kind)
-        };
-        state.issues.push(issue);
-    } else {
-        println!(
-            "Note: Issue '{}' not found in state.json. \
-             The worktree was created but not linked to an issue. \
-             Use --title to create the issue, or create it in the bork TUI.",
-            issue_id
-        );
-    }
-
-    config::save_state(&state, &config.project_root)?;
+    // On the state as it is now, not the copy loaded before the fetch and
+    // `git worktree add`, so writes made meanwhile aren't lost. `find_issue`
+    // ignores case: stored ids are lowercase but users may type e.g.
+    // `bork worktree BORK-1` or a Linear identifier like `VIL-123`.
+    crate::ops::with_state(&config.project_root, |state| {
+        if let Ok(issue) = crate::ops::find_issue_mut(&mut state.issues, issue_id) {
+            issue.attach_worktree(worktree_dir.to_string());
+        } else if state
+            .deleted_issues
+            .iter()
+            .any(|entry| crate::ops::same_issue_id(&entry.issue.id, issue_id))
+        {
+            // A second card with a deleted card's id would block its restore.
+            println!(
+                "Note: Issue '{}' is deleted. The worktree was created but not linked to an issue. \
+                 Restore it with `bork issue restore {}`.",
+                issue_id, issue_id
+            );
+        } else if let Some(title) = title {
+            let agent_kind = agent_config::default_agent_for(config);
+            let issue = Issue {
+                worktree: Some(worktree_dir.to_string()),
+                agent_mode: crate::ops::default_agent_mode(config, agent_kind),
+                ..Issue::new(issue_id, title, Column::Todo, agent_kind)
+            };
+            state.issues.push(issue);
+        } else {
+            println!(
+                "Note: Issue '{}' not found in state.json. \
+                 The worktree was created but not linked to an issue. \
+                 Use --title to create the issue, or create it in the bork TUI.",
+                issue_id
+            );
+        }
+        Ok(())
+    })?;
 
     Ok(WorktreeResult {
         worktree_dir,
@@ -481,7 +477,7 @@ fn delete_tree(path: &Path) -> std::io::Result<()> {
     let deleted = if std::fs::symlink_metadata(path)?.is_dir() {
         std::fs::remove_dir_all(path).or_else(|_| {
             // Read-only directories (Go's module cache) block their own removal.
-            let _ = Command::new("chmod").args(["-R", "u+w"]).arg(path).output();
+            let _ = run::stdout(Command::new("chmod").args(["-R", "u+w"]).arg(path));
             std::fs::remove_dir_all(path)
         })
     } else {
@@ -496,15 +492,12 @@ fn delete_tree(path: &Path) -> std::io::Result<()> {
 
 /// The same check `git worktree remove` makes.
 fn uncommitted_changes(worktree_path: &Path) -> Result<bool, String> {
-    let output = crate::external::git_command()
-        .args(["status", "--porcelain", "--ignore-submodules=none"])
-        .current_dir(worktree_path)
-        .output()
-        .map_err(|e| format!("failed to spawn git: {e}"))?;
-    if !output.status.success() {
-        return Err(first_stderr_line(&output.stderr));
-    }
-    Ok(!output.stdout.is_empty())
+    git_stdout(
+        worktree_path,
+        &["status", "--porcelain", "--ignore-submodules=none"],
+    )
+    .map(|changes| !changes.is_empty())
+    .map_err(|error| error.one_line())
 }
 
 /// `git worktree remove` refuses these too: a submodule's own commits live
@@ -541,25 +534,10 @@ fn worktree_record(main_dir: &Path, worktree_path: &Path) -> Result<PathBuf, Str
 }
 
 fn repair_worktree(main_dir: &Path, worktree_path: &Path) -> Result<(), String> {
-    let output = crate::external::git_command()
-        .args(["worktree", "repair"])
-        .arg(worktree_path)
-        .current_dir(main_dir)
-        .output()
-        .map_err(|e| format!("failed to spawn git: {e}"))?;
-    if !output.status.success() {
-        return Err(first_stderr_line(&output.stderr));
-    }
-    Ok(())
-}
-
-fn first_stderr_line(stderr: &[u8]) -> String {
-    String::from_utf8_lossy(stderr)
-        .lines()
-        .next()
-        .unwrap_or("git failed")
-        .trim()
-        .to_string()
+    let worktree = worktree_path.to_string_lossy();
+    git_stdout(main_dir, &["worktree", "repair", &worktree])
+        .map(drop)
+        .map_err(|error| error.one_line())
 }
 
 const MAX_PARALLEL: usize = 8;
@@ -725,6 +703,22 @@ mod tests {
         assert_eq!(issue.title, "New feature");
         assert_eq!(issue.worktree, Some("bork-2-new-feature".to_string()));
         assert_eq!(issue.column, Column::Todo);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_worktree_with_title_does_not_reuse_a_deleted_issues_id() {
+        let (tmp, project, cfg) = setup_test_project();
+        crate::ops::delete_issue(&project, "bork-1").unwrap();
+
+        let result = create_worktree_in(&cfg, "bork-1", Some("again"), Some("Again"), None);
+        assert!(result.is_ok(), "run_worktree failed: {:?}", result.err());
+
+        let state = config::load_state(&cfg.project_root);
+        assert!(state.issues.iter().all(|i| i.id != "bork-1"));
+        assert_eq!(state.deleted_issues.len(), 1);
+        crate::ops::restore_issue(&project, "bork-1").unwrap();
 
         let _ = fs::remove_dir_all(&tmp);
     }

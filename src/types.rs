@@ -1,13 +1,45 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Parse the CLI name of a `ValueEnum` (`Column`, `AgentMode`, `IssueKind`)
+/// outside a clap flag, e.g. a config value or a positional argument. Takes
+/// the same names and aliases as the flags, ignoring case and surrounding
+/// whitespace. The error lists the accepted names.
+pub fn parse_value_enum<T: ValueEnum>(value: &str) -> Result<T, String> {
+    T::from_str(value.trim(), true).map_err(|_| {
+        let names: Vec<String> = T::value_variants()
+            .iter()
+            .filter_map(ValueEnum::to_possible_value)
+            .map(|possible| possible.get_name().to_string())
+            .collect();
+        format!("unknown value '{value}' (expected {})", names.join(", "))
+    })
+}
+
+/// [`AgentKind::parse`] with an error that lists the agents, for `--agent`
+/// flags and `bork config set`. Agent names come from the provider registry,
+/// so `AgentKind` is not a `ValueEnum`.
+pub fn parse_agent_kind(value: &str) -> Result<AgentKind, String> {
+    AgentKind::parse(value).ok_or_else(|| {
+        format!(
+            "Unknown agent '{}'. Options: {}",
+            value,
+            crate::external::agent::display_names_csv()
+        )
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 pub enum Column {
     #[serde(alias = "Planning")]
+    #[value(aliases = ["to-do", "to_do"])]
     Todo,
+    #[value(aliases = ["in_progress", "inprogress"])]
     InProgress,
+    #[value(aliases = ["code_review", "codereview", "review"])]
     CodeReview,
     Done,
 }
@@ -108,7 +140,7 @@ impl fmt::Display for AgentKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, ValueEnum)]
 pub enum AgentMode {
     Plan,
     Build,
@@ -117,16 +149,6 @@ pub enum AgentMode {
 }
 
 impl AgentMode {
-    /// Parse a mode name from config (case-insensitive).
-    pub fn parse(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "plan" => Some(AgentMode::Plan),
-            "build" => Some(AgentMode::Build),
-            "yolo" => Some(AgentMode::Yolo),
-            _ => None,
-        }
-    }
-
     /// Cycles Plan → Build → Plan (for OpenCode, which has no yolo mode).
     pub fn toggle(self) -> Self {
         match self {
@@ -170,18 +192,21 @@ impl fmt::Display for PrImportSource {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 pub enum IssueKind {
     #[default]
     Agentic,
+    #[value(name = "todo", aliases = ["non-agentic", "nonagentic"])]
     NonAgentic,
     /// Coordinates work across multiple bork issues: maintains a plan file,
     /// spawns issues via `bork issue start`, and monitors their agents.
+    #[value(aliases = ["orch", "planner"])]
     Orchestrator,
     /// A Cursor cloud agent. Runs on Cursor's VMs, so it has no tmux session
     /// and no worktree; its state lives in `Issue.cloud`. Not agentic in the
     /// `is_agentic` sense, so no local launch path (including bulk start)
     /// ever picks it up.
+    #[value(skip)]
     Cloud,
 }
 
@@ -761,6 +786,13 @@ impl Issue {
         }
     }
 
+    /// Record a finished archive: the worktree is gone and the issue is Done.
+    /// Call once the teardown (`ops::archive_teardown`) has succeeded.
+    pub fn mark_archived(&mut self, now: u64) {
+        self.worktree = None;
+        self.move_to_column(Column::Done, now);
+    }
+
     /// Attach a worktree to this issue. Clears the `pruned_at` marker so the
     /// "pruned" card indicator disappears, and `setup_ran` because the setup
     /// script is scoped to a worktree — a fresh checkout (re-attach after a
@@ -942,6 +974,19 @@ impl Issue {
             .iter()
             .any(|l| l.eq_ignore_ascii_case(id))
     }
+
+    /// Record a link to `id` on this side only, unless it's already there.
+    /// `ops::set_linked` links two live issues on both sides.
+    pub fn add_link(&mut self, id: &str) {
+        if !self.is_linked_to(id) {
+            self.linked_issues.push(id.to_string());
+        }
+    }
+
+    /// Drop the link to `id` on this side only.
+    pub fn remove_link(&mut self, id: &str) {
+        self.linked_issues.retain(|l| !l.eq_ignore_ascii_case(id));
+    }
 }
 
 // --- GitHub status and cache types ---
@@ -1070,6 +1115,32 @@ pub struct GithubStackPullRequest {
 mod tests {
     use super::*;
     use crate::test_support::test_issue;
+
+    // --- CLI enum names ---
+
+    #[test]
+    fn parse_value_enum_takes_names_and_aliases_ignoring_case_and_spaces() {
+        assert_eq!(parse_value_enum(" In_Progress "), Ok(Column::InProgress));
+        assert_eq!(parse_value_enum("review"), Ok(Column::CodeReview));
+        assert_eq!(parse_value_enum("to-do"), Ok(Column::Todo));
+        assert_eq!(parse_value_enum("YOLO"), Ok(AgentMode::Yolo));
+        assert_eq!(parse_value_enum("non-agentic"), Ok(IssueKind::NonAgentic));
+        assert_eq!(parse_value_enum("planner"), Ok(IssueKind::Orchestrator));
+    }
+
+    #[test]
+    fn parse_value_enum_error_lists_the_names_and_leaves_out_cloud() {
+        assert_eq!(
+            parse_value_enum::<IssueKind>("cloud"),
+            Err("unknown value 'cloud' (expected agentic, todo, orchestrator)".to_string())
+        );
+        assert_eq!(
+            parse_value_enum::<Column>("later"),
+            Err(
+                "unknown value 'later' (expected todo, in-progress, code-review, done)".to_string()
+            )
+        );
+    }
 
     // --- PR types ---
 
@@ -1369,6 +1440,18 @@ mod tests {
         let mut issue = test_issue("bork-1", Column::Todo);
         issue.move_to_column(Column::InProgress, 1700000000);
         assert_eq!(issue.done_at, None);
+    }
+
+    #[test]
+    fn mark_archived_drops_the_worktree_and_moves_to_done() {
+        let mut issue = test_issue("bork-1", Column::InProgress);
+        issue.worktree = Some("bork-1-fix".into());
+
+        issue.mark_archived(1700000000);
+
+        assert_eq!(issue.worktree, None);
+        assert_eq!(issue.column, Column::Done);
+        assert_eq!(issue.done_at, Some(1700000000));
     }
 
     fn draft(column: Column, prompt: Option<&str>) -> IssueDraft {

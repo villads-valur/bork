@@ -1517,7 +1517,6 @@ fn submit_dialog(app: &mut App, ctx: &ActionContext) {
     };
     let id = p.next_issue_id();
     let column = dialog.target_column.unwrap_or(Column::Todo);
-    let column_index = column.index();
     // Share the CLI's create invariant so a Done-column creation stamps
     // `done_at` here too, instead of relying on the `Project::new` backfill.
     let mut issue = Issue::build(
@@ -1542,13 +1541,7 @@ fn submit_dialog(app: &mut App, ctx: &ActionContext) {
         app.set_warning("Project no longer available");
         return;
     };
-    p.issues.push(issue);
-    p.selected_column = column_index;
-    let count = p.issues_in_column(column, "").len();
-    if count > 0 {
-        p.selected_row[column_index] = count - 1;
-    }
-    p.mark_dirty();
+    p.add_issue(issue);
 
     app.set_message(format!("Created {}", id));
 }
@@ -1703,28 +1696,13 @@ fn toggle_selected_link(app: &mut App, ctx: &ActionContext) {
     let candidate_id = candidate_id.clone();
 
     let project = app.context_project_mut(ctx);
-    let already_linked = project
-        .issues
-        .iter()
-        .find(|i| i.id.eq_ignore_ascii_case(&anchor_id))
-        .is_some_and(|a| a.is_linked_to(&candidate_id));
-
-    for issue in &mut project.issues {
-        let other = if issue.id.eq_ignore_ascii_case(&anchor_id) {
-            &candidate_id
-        } else if issue.id.eq_ignore_ascii_case(&candidate_id) {
-            &anchor_id
-        } else {
-            continue;
-        };
-        issue
-            .linked_issues
-            .retain(|l| !l.eq_ignore_ascii_case(other));
-        if !already_linked {
-            issue.linked_issues.push(other.clone());
-        }
+    let Ok(anchor) = crate::ops::find_issue(&project.issues, &anchor_id) else {
+        return;
+    };
+    let link = !anchor.is_linked_to(&candidate_id);
+    if crate::ops::set_linked(&mut project.issues, &anchor_id, &candidate_id, link).is_ok() {
+        project.mark_dirty();
     }
-    project.mark_dirty();
 }
 
 fn attach_linear_to_dialog(app: &mut App) {
@@ -1800,13 +1778,7 @@ fn push_imported_todo(app: &mut App, proj_id: &ProjectId, issue: Issue, message:
     let Some(p) = app.find_project_mut(proj_id) else {
         return;
     };
-    p.issues.push(issue);
-    let count = p.issues_in_column(Column::Todo, "").len();
-    if count > 0 {
-        p.selected_column = 0;
-        p.selected_row[0] = count - 1;
-    }
-    p.mark_dirty();
+    p.add_issue(issue);
 
     app.set_message(message);
     app.close_linear_picker();
@@ -1923,13 +1895,7 @@ fn import_github_pr(app: &mut App, ctx: &ActionContext) {
     let Some(p) = app.find_project_mut(&proj_id) else {
         return;
     };
-    p.issues.push(issue);
-    let count = p.issues_in_column(Column::CodeReview, "").len();
-    if count > 0 {
-        p.selected_column = Column::CodeReview.index();
-        p.selected_row[Column::CodeReview.index()] = count - 1;
-    }
-    p.mark_dirty();
+    p.add_issue(issue);
 
     app.set_message(format!("Imported PR #{}", pr.number));
     app.close_linear_picker();
@@ -2106,13 +2072,7 @@ fn attach_selected_stack(app: &mut App, ctx: &ActionContext) {
         )
     };
     let project = app.context_project_mut(ctx);
-    project.issues.push(issue);
-    project.selected_column = Column::CodeReview.index();
-    project.selected_row[Column::CodeReview.index()] = project
-        .issues_in_column(Column::CodeReview, "")
-        .len()
-        .saturating_sub(1);
-    project.mark_dirty();
+    project.add_issue(issue);
     app.close_linear_picker();
     app.set_message(format!("Imported stack #{number}"));
 }
@@ -2621,83 +2581,49 @@ fn archive_removal(force: bool, teardown_due: &[String], issue_id: &str) -> Remo
     }
 }
 
-/// Run the off-thread half of a TUI archive: kill the agent session, save the
-/// plan, run the teardown script, and remove the worktree. A safe `removal`
-/// stops at an unsaved plan, a failing teardown or a dirty worktree and
-/// comes back as a force offer for the main loop to confirm; a forced one
-/// goes past them and discards uncommitted changes. On success it sets `issues_to_archive`
-/// so the main thread applies the move-to-Done and worktree drop against the
-/// live in-memory board, instead of writing state.json directly and racing
-/// concurrent merges.
+/// Run the off-thread half of a TUI archive (`ops::archive_teardown`). A
+/// safe `removal` that stops short comes back as a force offer for the main
+/// loop to confirm. On success it sets `issues_to_archive` so the main thread
+/// applies the move-to-Done and worktree drop against the live in-memory
+/// board, instead of writing state.json directly and racing concurrent merges.
 fn archive_issue_off_thread(
     config: &AppConfig,
     project_id: &ProjectId,
     issue: &Issue,
     removal: Removal,
 ) -> ActionResult {
-    archive_to_result(
-        config,
-        project_id.clone(),
-        issue.id.clone(),
-        &issue.session_name(&config.project_name),
-        issue.worktree.as_deref(),
-        removal,
-    )
-}
-
-fn archive_to_result(
-    config: &AppConfig,
-    project_id: ProjectId,
-    issue_id: String,
-    session_name: &str,
-    worktree: Option<&str>,
-    removal: Removal,
-) -> ActionResult {
-    let session_killed = match agent::terminate_session(&config.project_root, session_name) {
-        Ok(killed) => killed,
+    let issue_id = &issue.id;
+    let teardown = match crate::ops::archive_teardown(config, issue, removal) {
+        Ok(teardown) => teardown,
         Err(e) => {
+            let force_archive_offers = e
+                .downcast_ref::<ForceRequired>()
+                .map(|reason| vec![(project_id.clone(), issue_id.clone(), reason.clone())])
+                .unwrap_or_default();
             return ActionResult {
                 message: format!("Failed to archive {issue_id}: {e}"),
                 message_kind: MessageKind::Error,
+                force_archive_offers,
                 ..Default::default()
             };
         }
     };
 
-    let mut teardown_failed = None;
-    if let Some(dir) = worktree {
-        match crate::worktree::remove_worktree_in(config, &issue_id, dir, removal) {
-            Ok(removed) => teardown_failed = removed.teardown_failed,
-            Err(e) => {
-                let force_archive_offers = e
-                    .downcast_ref::<ForceRequired>()
-                    .map(|reason| vec![(project_id, issue_id.clone(), reason.clone())])
-                    .unwrap_or_default();
-                return ActionResult {
-                    message: format!("Failed to archive {issue_id}: {e}"),
-                    message_kind: MessageKind::Error,
-                    force_archive_offers,
-                    ..Default::default()
-                };
-            }
-        }
-    }
-
-    let mut message = match (worktree.is_some(), session_killed) {
+    let mut message = match (issue.worktree.is_some(), teardown.session_killed) {
         (true, true) => format!("Archived {issue_id} (session killed, worktree removed)"),
         (true, false) => format!("Archived {issue_id} (worktree removed)"),
         (false, true) => format!("Archived {issue_id} (session killed)"),
         (false, false) => format!("Archived {issue_id}"),
     };
     let mut message_kind = MessageKind::Info;
-    if let Some(code) = teardown_failed {
+    if let Some(code) = teardown.teardown_failed {
         message.push_str(&format!(", but its teardown script failed (exit {code})"));
         message_kind = MessageKind::Warning;
     }
     ActionResult {
         message,
         message_kind,
-        issues_to_archive: vec![(project_id, issue_id)],
+        issues_to_archive: vec![(project_id.clone(), issue_id.clone())],
         ..Default::default()
     }
 }
@@ -2829,15 +2755,10 @@ pub fn archive_issue_in_app(app: &mut App, project_id: &ProjectId, issue_id: &st
     let Some(project) = app.find_project_mut(project_id) else {
         return false;
     };
-    let Some(issue) = project
-        .issues
-        .iter_mut()
-        .find(|i| i.id.eq_ignore_ascii_case(issue_id))
-    else {
+    let Ok(issue) = crate::ops::find_issue_mut(&mut project.issues, issue_id) else {
         return false;
     };
-    issue.worktree = None;
-    issue.move_to_column(Column::Done, crate::app::unix_now());
+    issue.mark_archived(crate::app::unix_now());
     project.clamp_all_rows(&query);
     project.mark_dirty();
     true
@@ -4215,7 +4136,6 @@ mod tests {
             identifier: identifier.to_string(),
             title: title.to_string(),
             url: format!("https://linear.app/test/issue/{}", identifier),
-            branch_name: format!("{}-slug", identifier.to_lowercase()),
             priority: 2,
             state_name: "In Progress".to_string(),
             team_key: "TEST".to_string(),
@@ -5252,8 +5172,10 @@ mod tests {
     }
 
     /// A project root with a real `main/` checkout and one worktree,
-    /// `bork-1-slug`, holding an uncommitted file.
-    fn project_with_dirty_worktree() -> (tempfile::TempDir, AppConfig) {
+    /// `bork-1-slug`, holding an uncommitted file, plus the issue that owns
+    /// it. The project name is unique, so the archive's session kill can't
+    /// hit a real session.
+    fn project_with_dirty_worktree() -> (tempfile::TempDir, AppConfig, Issue) {
         let root = tempfile::tempdir().unwrap();
         let main = root.path().join("main");
         std::fs::create_dir_all(&main).unwrap();
@@ -5280,26 +5202,18 @@ mod tests {
 
         let mut config = test_config();
         config.project_root = root.path().to_path_buf();
-        (root, config)
-    }
-
-    fn unique_session() -> String {
-        format!("bork-force-archive-test-{}", std::process::id())
+        config.project_name = format!("bork-force-archive-test-{}", std::process::id());
+        let mut issue = test_issue("bork-1", Column::InProgress);
+        issue.worktree = Some("bork-1-slug".into());
+        (root, config, issue)
     }
 
     #[test]
     fn archiving_a_dirty_worktree_offers_to_force_it() {
-        let (root, config) = project_with_dirty_worktree();
+        let (root, config, issue) = project_with_dirty_worktree();
         let project_id = root.path().to_path_buf();
 
-        let result = archive_to_result(
-            &config,
-            project_id.clone(),
-            "bork-1".into(),
-            &unique_session(),
-            Some("bork-1-slug"),
-            Removal::Safe,
-        );
+        let result = archive_issue_off_thread(&config, &project_id, &issue, Removal::Safe);
 
         assert!(result.issues_to_archive.is_empty());
         assert_eq!(result.force_archive_offers.len(), 1);
@@ -5312,17 +5226,11 @@ mod tests {
 
     #[test]
     fn a_forced_archive_discards_the_uncommitted_changes() {
-        let (root, config) = project_with_dirty_worktree();
+        let (root, config, issue) = project_with_dirty_worktree();
         let project_id = root.path().to_path_buf();
 
-        let result = archive_to_result(
-            &config,
-            project_id.clone(),
-            "bork-1".into(),
-            &unique_session(),
-            Some("bork-1-slug"),
-            Removal::ForceSkipTeardown,
-        );
+        let result =
+            archive_issue_off_thread(&config, &project_id, &issue, Removal::ForceSkipTeardown);
 
         assert_eq!(
             result.issues_to_archive,
@@ -5334,18 +5242,11 @@ mod tests {
 
     #[test]
     fn a_forced_archive_warns_about_a_teardown_it_went_past() {
-        let (root, mut config) = project_with_dirty_worktree();
+        let (root, mut config, issue) = project_with_dirty_worktree();
         config.teardown_script = Some("exit 3".into());
         let project_id = root.path().to_path_buf();
 
-        let result = archive_to_result(
-            &config,
-            project_id.clone(),
-            "bork-1".into(),
-            &unique_session(),
-            Some("bork-1-slug"),
-            Removal::Force,
-        );
+        let result = archive_issue_off_thread(&config, &project_id, &issue, Removal::Force);
 
         assert_eq!(result.message_kind, MessageKind::Warning);
         assert!(

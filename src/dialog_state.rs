@@ -139,7 +139,6 @@ impl DialogState {
                 identifier: link.identifier.clone(),
                 title: issue.title.clone(),
                 url: link.url.clone(),
-                branch_name: String::new(),
                 priority: 0,
                 state_name: String::new(),
                 team_key: String::new(),
