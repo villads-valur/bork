@@ -3955,7 +3955,7 @@ mod tests {
         assert!(app.apply_backup_report(backup_report(backup_failure("a"), None, false)));
         assert_eq!(
             app.message(),
-            Some(("Backup failed: a".into(), MessageKind::Error))
+            Some(("Backup failed: a", MessageKind::Error))
         );
         app.clear_message();
 
@@ -3987,7 +3987,7 @@ mod tests {
         assert_eq!(
             app.message(),
             Some((
-                "Backup written. Could not record backup status: disk full".into(),
+                "Backup written. Could not record backup status: disk full",
                 MessageKind::Warning
             ))
         );
@@ -4019,7 +4019,7 @@ mod tests {
         assert_eq!(
             app.message(),
             Some((
-                "Backup done, but could not record backup status: read-only".into(),
+                "Backup done, but could not record backup status: read-only",
                 MessageKind::Warning
             ))
         );
@@ -4077,7 +4077,7 @@ mod tests {
         assert_eq!(
             app.message(),
             Some((
-                "Backup skips 1 git repo with no remote: /p/plans/scratch".into(),
+                "Backup skips 1 git repo with no remote: /p/plans/scratch",
                 MessageKind::Warning
             ))
         );
@@ -4117,7 +4117,7 @@ mod tests {
         assert_eq!(
             app.message(),
             Some((
-                "Backup written. Backup skips 1 git repo with no remote: /p/plans/scratch".into(),
+                "Backup written. Backup skips 1 git repo with no remote: /p/plans/scratch",
                 MessageKind::Warning
             ))
         );
@@ -4153,10 +4153,7 @@ mod tests {
         ));
         assert!(!app.backup_manual_pending);
         assert_eq!(app.busy_count, 0);
-        assert_eq!(
-            app.message(),
-            Some(("Backup written".into(), MessageKind::Info))
-        );
+        assert_eq!(app.message(), Some(("Backup written", MessageKind::Info)));
 
         // A manual failure shows the manual message, not a second flash.
         app.apply_backup_report(backup_report(
@@ -4167,7 +4164,7 @@ mod tests {
         assert_eq!(app.busy_count, 0);
         assert_eq!(
             app.message(),
-            Some(("Backup failed: tar failed".into(), MessageKind::Error))
+            Some(("Backup failed: tar failed", MessageKind::Error))
         );
     }
 
