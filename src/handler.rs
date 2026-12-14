@@ -6842,7 +6842,7 @@ mod tests {
         let dialog = app.prune_dialog.as_mut().unwrap();
         dialog.apply_statuses(
             [
-                ("wt-1".to_string(), clean.clone()),
+                ("wt-1".to_string(), clean),
                 ("wt-2".to_string(), clean),
                 ("wt-3".to_string(), dirty),
             ]
