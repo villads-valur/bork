@@ -135,6 +135,7 @@ fn wait_while_suspended(suspended: &AtomicBool) {
 }
 
 const SAVE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
+const SESSION_RESET_QUIT_WAIT: Duration = Duration::from_secs(10);
 
 /// Merges and saves under the state lock, so a CLI write can't land in
 /// between and be overwritten.
@@ -3212,8 +3213,15 @@ fn run_tui() -> anyhow::Result<()> {
                 }
                 continue;
             }
+            if let Some(lost) = result.lost_sessions {
+                handler::apply_lost_sessions(&mut app, lost);
+                continue;
+            }
 
             app.show_message(result.message, result.message_kind);
+            if let Some(reset) = result.session_reset {
+                handler::finish_session_reset(&mut app, reset);
+            }
 
             if let Some((project_id, outcome)) = result.prune_outcome {
                 if let Some(project) = app.find_project_mut(&project_id) {
@@ -3666,6 +3674,7 @@ fn run_tui() -> anyhow::Result<()> {
     }
 
     shared.shutdown.store(true, Ordering::Relaxed);
+    handler::finish_pending_session_resets(&mut app, &action_rx, SESSION_RESET_QUIT_WAIT);
     finish_backup_before_quit(&mut terminal, &mut app);
     let saved = flush_before_exit(&mut app);
     external::rex::stop_watching_sessions();
