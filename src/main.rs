@@ -1291,7 +1291,7 @@ fn run_prune_command(
     use std::io::Write;
 
     let config = config::load_config();
-    let mut state = config::load_state(&config.project_root);
+    let state = config::load_state(&config.project_root);
 
     let poll = external::git::poll_all_worktrees(&config.project_root, &HashSet::new());
 
@@ -1387,9 +1387,13 @@ fn run_prune_command(
     }
 
     let now = app::unix_now();
-    apply_outcome_to_issues(&mut state.issues, &outcome, now);
-    state.last_prune_at = Some(now);
-    config::save_state(&state, &config.project_root)?;
+    // On the state as it is now, not the copy loaded before the prompt and
+    // the removals, so writes made meanwhile aren't lost.
+    ops::with_state(&config.project_root, |state, _| {
+        apply_outcome_to_issues(&mut state.issues, &outcome, now);
+        state.last_prune_at = Some(now);
+        Ok(())
+    })?;
 
     println!("\nDone. Pruned {} worktree(s).", outcome.removed_count());
     let plan_not_saved = outcome.plan_not_saved();
@@ -2158,7 +2162,7 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
     let link_target = opts
         .link
         .or_else(session_issue_id)
-        .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case(&issue.id));
+        .filter(|id| !id.is_empty() && !ops::same_issue_id(id, &issue.id));
 
     let state = ops::record_start(
         project_root,
@@ -2168,11 +2172,7 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
     )?;
 
     let linked_to = link_target.and_then(|target| {
-        let target_exists = state
-            .issues
-            .iter()
-            .any(|i| i.id.eq_ignore_ascii_case(&target));
-        if !target_exists {
+        if ops::find_issue(&state.issues, &target).is_err() {
             // An env-derived target missing here means a cross-project spawn:
             // skip quietly. An explicit --link miss is a user error worth noting.
             if explicit_link {

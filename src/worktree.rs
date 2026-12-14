@@ -126,12 +126,10 @@ pub fn create_worktree_in(
     title: Option<&str>,
     base_branch: Option<&str>,
 ) -> anyhow::Result<WorktreeResult> {
-    let mut state = config::load_state(&config.project_root);
+    let state = config::load_state(&config.project_root);
 
-    if state
-        .issues
-        .iter()
-        .any(|i| i.id.eq_ignore_ascii_case(issue_id) && i.kind == IssueKind::Orchestrator)
+    if crate::ops::find_issue(&state.issues, issue_id)
+        .is_ok_and(|issue| issue.kind == IssueKind::Orchestrator)
     {
         bail!(
             "'{}' is an orchestrator issue; orchestrators run at the project root and have no worktree",
@@ -191,32 +189,31 @@ pub fn create_worktree_in(
         bail!("git worktree add failed");
     }
 
-    // Match case-insensitively: stored ids are lowercase but users may type
-    // e.g. `bork worktree BORK-1` or a Linear identifier like `VIL-123`.
-    if let Some(issue) = state
-        .issues
-        .iter_mut()
-        .find(|i| i.id.eq_ignore_ascii_case(issue_id))
-    {
-        issue.attach_worktree(worktree_dir.to_string());
-    } else if let Some(title) = title {
-        let agent_kind = agent_config::default_agent_for(config);
-        let issue = Issue {
-            worktree: Some(worktree_dir.to_string()),
-            agent_mode: crate::ops::default_agent_mode(config, agent_kind),
-            ..Issue::new(issue_id, title, Column::Todo, agent_kind)
-        };
-        state.issues.push(issue);
-    } else {
-        println!(
-            "Note: Issue '{}' not found in state.json. \
-             The worktree was created but not linked to an issue. \
-             Use --title to create the issue, or create it in the bork TUI.",
-            issue_id
-        );
-    }
-
-    config::save_state(&state, &config.project_root)?;
+    // On the state as it is now, not the copy loaded before the fetch and
+    // `git worktree add`, so writes made meanwhile aren't lost. `find_issue`
+    // ignores case: stored ids are lowercase but users may type e.g.
+    // `bork worktree BORK-1` or a Linear identifier like `VIL-123`.
+    crate::ops::with_state(&config.project_root, |state, _| {
+        if let Ok(issue) = crate::ops::find_issue_mut(&mut state.issues, issue_id) {
+            issue.attach_worktree(worktree_dir.to_string());
+        } else if let Some(title) = title {
+            let agent_kind = agent_config::default_agent_for(config);
+            let issue = Issue {
+                worktree: Some(worktree_dir.to_string()),
+                agent_mode: crate::ops::default_agent_mode(config, agent_kind),
+                ..Issue::new(issue_id, title, Column::Todo, agent_kind)
+            };
+            state.issues.push(issue);
+        } else {
+            println!(
+                "Note: Issue '{}' not found in state.json. \
+                 The worktree was created but not linked to an issue. \
+                 Use --title to create the issue, or create it in the bork TUI.",
+                issue_id
+            );
+        }
+        Ok(())
+    })?;
 
     Ok(WorktreeResult {
         worktree_dir,
