@@ -179,8 +179,8 @@ fn render_members(
     picker::render_list(frame, list_area, rows, selected);
     let footer_area = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
     let content_area = status_bar::footer_with_spinner(frame, app, footer_area, loading);
-    let footer = if let Some((message, _)) = &app.message {
-        Line::styled(message.clone(), styles::dim_style())
+    let footer = if let Some((message, _)) = app.message() {
+        Line::styled(message, styles::dim_style())
     } else {
         picker::footer_line(
             &[

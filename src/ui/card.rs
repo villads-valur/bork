@@ -275,7 +275,7 @@ fn pruned_indicator_text(issue: &Issue) -> Option<String> {
         return None;
     }
     let pruned_at = issue.pruned_at?;
-    let now = crate::app::unix_now();
+    let now = crate::clock::unix_now();
     Some(format!(
         "pruned {}",
         humanize_age(now.saturating_sub(pruned_at))

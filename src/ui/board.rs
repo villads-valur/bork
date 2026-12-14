@@ -95,7 +95,7 @@ fn render_columns(
     .split(area);
 
     for (col_idx, column) in Column::ALL.iter().enumerate() {
-        let is_selected_col = is_focused_lane && col_idx == project.selected_column;
+        let is_selected_col = is_focused_lane && *column == project.cursor.column;
         render_column(
             frame,
             project,
@@ -119,7 +119,7 @@ fn render_column(
 ) {
     let issues = project.issues_in_column(column, search_query);
     let count = issues.len();
-    let selected_row = project.selected_row[column.index()];
+    let selected_row = project.cursor.rows[column.index()];
     let card_h = effective_card_height(card_size);
 
     let border_style = styles::card_border_style(is_selected_col, false, false);
@@ -236,7 +236,7 @@ mod tests {
             ..AppState::default()
         };
         let mut project = Project::new(test_config(), state);
-        project.selected_row[Column::Todo.index()] = selected_row;
+        project.cursor.rows[Column::Todo.index()] = selected_row;
 
         crate::ui::test_screen(width, height, |frame| {
             render_column(

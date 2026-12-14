@@ -430,7 +430,7 @@ pub(crate) fn detach_worktree(
     static TRASH_SEQ: AtomicUsize = AtomicUsize::new(0);
     let trashed = trash.join(format!(
         "{worktree}.{}.{}.{}",
-        crate::app::unix_now(),
+        crate::clock::unix_now(),
         std::process::id(),
         TRASH_SEQ.fetch_add(1, Ordering::Relaxed)
     ));
@@ -1080,7 +1080,7 @@ mod tests {
         write_plan(&cfg.project_root, "bork-1-fix-bug", "the plan");
     }
 
-    use crate::issue_plan::test_support::{
+    use crate::issue_plan::plan_fixtures::{
         enable_backups, enable_broken_backups, saved_plan, write_plan,
     };
 

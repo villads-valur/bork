@@ -540,7 +540,7 @@ fn spawn_backup_worker(
                     let last = backup::full_backup_record();
                     schedule::retry_or_due(
                         last.as_ref(),
-                        backup::is_due(app::unix_now()),
+                        backup::is_due(clock::unix_now()),
                         last_attempt_failed,
                     )
                 },
@@ -606,7 +606,7 @@ fn spawn_pr_poll_worker(
                 github_poll::poll(
                     &mut cache,
                     &snapshot,
-                    app::unix_now(),
+                    clock::unix_now(),
                     force,
                     |request| {
                         if disconnected.get() {
@@ -1427,7 +1427,7 @@ fn run_prune_command(
         }
     }
 
-    let now = app::unix_now();
+    let now = clock::unix_now();
     // On the state as it is now, not the copy loaded before the prompt and
     // the removals, so writes made meanwhile aren't lost.
     ops::with_state(&config.project_root, |state| {
@@ -1573,7 +1573,7 @@ fn run_backup_status() -> anyhow::Result<()> {
         println!("no backups yet");
         return Ok(());
     }
-    let now = app::unix_now();
+    let now = clock::unix_now();
     println!("files:");
     for (file, s) in records {
         let ago = ops::format_age(now.saturating_sub(s.last_run_at));
@@ -3220,7 +3220,7 @@ fn run_tui() -> anyhow::Result<()> {
 
             if let Some((project_id, outcome)) = result.prune_outcome {
                 if let Some(project) = app.find_project_mut(&project_id) {
-                    project.apply_prune_outcome(&outcome, app::unix_now());
+                    project.apply_prune_outcome(&outcome, clock::unix_now());
                     // Reset cooldown so we don't immediately re-prompt.
                     project.last_auto_prune_check = Some(std::time::Instant::now());
                 }
@@ -3591,7 +3591,7 @@ fn run_tui() -> anyhow::Result<()> {
 
             // The 48h backup warning depends on the clock, not on a worker
             // report (the worker may be blocked on the backup lock).
-            needs_redraw |= app.refresh_backup_warning(app::unix_now());
+            needs_redraw |= app.refresh_backup_warning(clock::unix_now());
 
             // Pick up `bork backup` runs from the CLI without waiting for
             // the hourly check.
@@ -3702,7 +3702,7 @@ fn pop_kitty_flags<W: io::Write>(out: &mut W) {
 /// throttles both the counting work and the toast to once per gap.
 fn maybe_auto_prune_message(app: &mut app::App) -> Option<String> {
     let now_inst = std::time::Instant::now();
-    let now_secs = app::unix_now();
+    let now_secs = clock::unix_now();
 
     for project in &mut app.projects {
         if project.config.prune_threshold == 0 {
@@ -3762,7 +3762,7 @@ fn show_agent_session(
     suspended: &AtomicBool,
     action_tx: &mpsc::Sender<ActionResult>,
 ) -> anyhow::Result<()> {
-    app.message = None;
+    app.clear_message();
     // The popup can stay open for a long time. After the clear, so a failed
     // save is still shown when the board is back.
     flush_dirty_projects(app, Instant::now());
@@ -4102,7 +4102,7 @@ mod tests {
 
         assert!(!flush_dirty_projects(&mut app, Instant::now()));
         assert!(app.project().state_dirty);
-        assert_eq!(app.message, None);
+        assert_eq!(app.message(), None);
 
         finish_tx.send(()).unwrap();
         cli.join().unwrap();
@@ -4139,7 +4139,7 @@ mod tests {
 
         assert!(flush_dirty_projects(&mut app, start));
 
-        let (message, kind) = app.message.clone().unwrap();
+        let (message, kind) = app.message().unwrap();
         assert_eq!(kind, app::MessageKind::Error);
         assert!(
             message.starts_with("Couldn't save the bork board: "),
@@ -4148,7 +4148,7 @@ mod tests {
         assert!(app.project().state_dirty);
 
         make_writable(&app);
-        app.message = None;
+        app.clear_message();
         assert!(!flush_dirty_projects(
             &mut app,
             start + Duration::from_millis(50)
@@ -4157,8 +4157,8 @@ mod tests {
 
         assert!(flush_dirty_projects(&mut app, start + SAVE_RETRY_INTERVAL));
         assert_eq!(
-            app.message.clone().unwrap(),
-            ("Board saved".to_string(), app::MessageKind::Info)
+            app.message().unwrap(),
+            ("Board saved", app::MessageKind::Info)
         );
         assert!(!app.project().state_dirty);
         assert_eq!(
@@ -4176,7 +4176,7 @@ mod tests {
 
         assert!(!flush_dirty_projects(&mut app, Instant::now()));
 
-        assert_eq!(app.message, None);
+        assert_eq!(app.message(), None);
         assert_eq!(saved_issue_ids(dir.path()), ["bork-1"]);
     }
 
@@ -4236,9 +4236,9 @@ mod tests {
         let mut app = App::new(config_rooted_at(dir.path()), config::AppState::default());
         assert!(report_worker_panics(&mut app));
         assert_eq!(
-            app.message.clone().unwrap(),
+            app.message().unwrap(),
             (
-                "A background task crashed, see .bork/errors.log".to_string(),
+                "A background task crashed, see .bork/errors.log",
                 app::MessageKind::Error
             )
         );

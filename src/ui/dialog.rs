@@ -230,29 +230,30 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
 
     // The app footer is hidden behind the dialog, so warnings raised from
     // here (e.g. nothing to attach) take the hint row until they expire.
-    let footer =
-        if let Some((message, kind @ (MessageKind::Warning | MessageKind::Error))) = &app.message {
-            let color = if *kind == MessageKind::Error {
-                Color::Red
-            } else {
-                Color::Yellow
-            };
-            Line::from(Span::styled(message.as_str(), Style::default().fg(color)))
+    let footer = if let Some((message, kind @ (MessageKind::Warning | MessageKind::Error))) =
+        app.message()
+    {
+        let color = if kind == MessageKind::Error {
+            Color::Red
         } else {
-            let mut hints = Vec::new();
-            if on_external_field {
-                hints.extend([("Space", "attach"), ("Bksp", "detach")]);
-            } else if is_prompt_focused {
-                hints.extend([("Tab", "next"), ("Ctrl+e", "editor")]);
-            } else {
-                hints.push(("Enter", "next"));
-            }
-            if focused == DialogField::Agent && dialog.shows_session(dialog.agent_kind, sessions) {
-                hints.push(("Bksp", "new session"));
-            }
-            hints.extend([("Ctrl+S", submit_hint), ("Esc", "cancel")]);
-            styles::key_hints(&hints)
+            Color::Yellow
         };
+        Line::from(Span::styled(message, Style::default().fg(color)))
+    } else {
+        let mut hints = Vec::new();
+        if on_external_field {
+            hints.extend([("Space", "attach"), ("Bksp", "detach")]);
+        } else if is_prompt_focused {
+            hints.extend([("Tab", "next"), ("Ctrl+e", "editor")]);
+        } else {
+            hints.push(("Enter", "next"));
+        }
+        if focused == DialogField::Agent && dialog.shows_session(dialog.agent_kind, sessions) {
+            hints.push(("Bksp", "new session"));
+        }
+        hints.extend([("Ctrl+S", submit_hint), ("Esc", "cancel")]);
+        styles::key_hints(&hints)
+    };
     let footer_area = Rect::new(content.x, content.bottom() - 2, content.width, 1);
     frame.render_widget(Paragraph::new(footer), footer_area);
 }

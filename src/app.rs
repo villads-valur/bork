@@ -63,7 +63,7 @@ pub enum Launch {
     Invalidated,
 }
 
-pub(crate) use crate::clock::unix_now;
+use crate::clock::unix_now;
 
 /// Order-independent fingerprint of a collection: hash each item on its own and
 /// XOR the results, so iteration order (e.g. `HashMap` traversal) doesn't affect
@@ -94,6 +94,40 @@ pub enum InputMode {
     Sidebar,
     SidebarRename,
     PruneDialog,
+}
+
+/// The board cursor: the selected column and the row each column was left
+/// on. The column is a real `Column`, so it always has a row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BoardCursor {
+    pub column: Column,
+    /// One row per column, indexed by `Column::index`.
+    pub rows: [usize; 4],
+}
+
+impl Default for BoardCursor {
+    fn default() -> Self {
+        Self {
+            column: Column::Todo,
+            rows: [0; 4],
+        }
+    }
+}
+
+impl BoardCursor {
+    /// The row in the selected column.
+    pub fn row(&self) -> usize {
+        self.rows[self.column.index()]
+    }
+
+    fn row_mut(&mut self) -> &mut usize {
+        &mut self.rows[self.column.index()]
+    }
+
+    fn place(&mut self, column: Column, row: usize) {
+        self.column = column;
+        *self.row_mut() = row;
+    }
 }
 
 #[derive(Default)]
@@ -198,8 +232,7 @@ pub struct Project {
     pub issues: Vec<Issue>,
     pub config: AppConfig,
     pub available_agents: Vec<AgentKind>,
-    pub selected_column: usize,
-    pub selected_row: [usize; 4],
+    pub cursor: BoardCursor,
     pub marked_issues: HashSet<String>,
     /// When set, the board shows only the connected component of links that
     /// contains this issue id (the anchor itself plus everything reachable
@@ -271,8 +304,7 @@ impl Project {
             issues,
             config,
             available_agents: Vec::new(),
-            selected_column: 0,
-            selected_row: [0; 4],
+            cursor: BoardCursor::default(),
             marked_issues: HashSet::new(),
             link_filter: None,
             attention_filter: false,
@@ -370,8 +402,7 @@ impl Project {
         self.issues.push(issue);
         let count = self.issues_in_column(column, "").len();
         if count > 0 {
-            self.selected_column = column.index();
-            self.selected_row[column.index()] = count - 1;
+            self.cursor.place(column, count - 1);
         }
         self.mark_dirty();
     }
@@ -589,69 +620,56 @@ impl Project {
     }
 
     pub fn selected_issue(&self, query: &str) -> Option<&Issue> {
-        let column = Column::from_index(self.selected_column)?;
-        let items = self.issues_in_column(column, query);
-        let row = self.selected_row[self.selected_column];
-        items.get(row).map(|(_, issue)| *issue)
+        let items = self.issues_in_column(self.cursor.column, query);
+        items.get(self.cursor.row()).map(|(_, issue)| *issue)
     }
 
     pub fn selected_issue_index(&self, query: &str) -> Option<usize> {
-        let column = Column::from_index(self.selected_column)?;
-        let items = self.issues_in_column(column, query);
-        let row = self.selected_row[self.selected_column];
-        items.get(row).map(|(idx, _)| *idx)
+        let items = self.issues_in_column(self.cursor.column, query);
+        items.get(self.cursor.row()).map(|(idx, _)| *idx)
     }
 
     pub fn move_selection_up(&mut self) {
-        let row = &mut self.selected_row[self.selected_column];
+        let row = self.cursor.row_mut();
         if *row > 0 {
             *row -= 1;
         }
     }
 
     pub fn move_selection_down(&mut self, query: &str) {
-        let Some(column) = Column::from_index(self.selected_column) else {
-            return;
-        };
-        let count = self.issues_in_column(column, query).len();
-        let row = &mut self.selected_row[self.selected_column];
+        let count = self.column_count(self.cursor.column, query);
+        let row = self.cursor.row_mut();
         if count > 0 && *row < count - 1 {
             *row += 1;
         }
     }
 
     pub fn jump_column_left(&mut self, query: &str) {
-        if self.selected_column > 0 {
-            self.selected_column -= 1;
+        if let Some(column) = self.cursor.column.prev() {
+            self.cursor.column = column;
             self.clamp_row(query);
         }
     }
 
     pub fn jump_column_right(&mut self, query: &str) {
-        if self.selected_column < 3 {
-            self.selected_column += 1;
+        if let Some(column) = self.cursor.column.next() {
+            self.cursor.column = column;
             self.clamp_row(query);
         }
     }
 
-    fn column_count(&self, col_index: usize, query: &str) -> usize {
-        match Column::from_index(col_index) {
-            Some(c) => self.issues_in_column(c, query).len(),
-            None => 0,
-        }
+    fn column_count(&self, column: Column, query: &str) -> usize {
+        self.issues_in_column(column, query).len()
     }
 
     pub fn scroll_to_top(&mut self) {
-        self.selected_row[self.selected_column] = 0;
+        *self.cursor.row_mut() = 0;
     }
 
     pub fn scroll_to_bottom(&mut self, query: &str) {
-        let Some(column) = Column::from_index(self.selected_column) else {
-            return;
-        };
-        let count = self.issues_in_column(column, query).len();
+        let count = self.column_count(self.cursor.column, query);
         if count > 0 {
-            self.selected_row[self.selected_column] = count - 1;
+            *self.cursor.row_mut() = count - 1;
         }
     }
 
@@ -764,11 +782,8 @@ impl Project {
     }
 
     fn reorder_issue(&mut self, query: &str, direction: isize) {
-        let Some(column) = Column::from_index(self.selected_column) else {
-            return;
-        };
-        let items = self.issues_in_column(column, query);
-        let row = self.selected_row[self.selected_column];
+        let items = self.issues_in_column(self.cursor.column, query);
+        let row = self.cursor.row();
         if row >= items.len() {
             return;
         }
@@ -780,7 +795,7 @@ impl Project {
         }
         let (a, b) = (items[row].0, items[target_row].0);
         self.issues.swap(a, b);
-        self.selected_row[self.selected_column] = target_row;
+        *self.cursor.row_mut() = target_row;
     }
 
     /// Move an issue back to `from` and restore its `done_at`, but only if it
@@ -1833,47 +1848,35 @@ impl Project {
         let selected = self.selected_issue(query).map(|issue| issue.id.clone());
         let result = change(self);
 
-        let row = Column::from_index(self.selected_column).and_then(|column| {
-            self.issues_in_column(column, query)
-                .iter()
-                .position(|(_, issue)| Some(&issue.id) == selected.as_ref())
-        });
+        let row = self
+            .issues_in_column(self.cursor.column, query)
+            .iter()
+            .position(|(_, issue)| Some(&issue.id) == selected.as_ref());
         if let Some(row) = row {
-            self.selected_row[self.selected_column] = row;
+            *self.cursor.row_mut() = row;
         }
         self.clamp_all_rows(query);
         result
     }
 
     pub fn clamp_all_rows(&mut self, query: &str) {
-        for col in 0..4 {
-            let count = self.column_count(col, query);
-            if count == 0 {
-                self.selected_row[col] = 0;
-            } else if self.selected_row[col] >= count {
-                self.selected_row[col] = count - 1;
-            }
+        for column in Column::ALL {
+            let count = self.column_count(column, query);
+            let row = &mut self.cursor.rows[column.index()];
+            *row = (*row).min(count.saturating_sub(1));
         }
     }
 
     fn clamp_row(&mut self, query: &str) {
-        let Some(column) = Column::from_index(self.selected_column) else {
-            return;
-        };
-        let count = self.issues_in_column(column, query).len();
-        let row = &mut self.selected_row[self.selected_column];
-        if count == 0 {
-            *row = 0;
-        } else if *row >= count {
-            *row = count - 1;
-        }
+        let count = self.column_count(self.cursor.column, query);
+        let row = self.cursor.row_mut();
+        *row = (*row).min(count.saturating_sub(1));
     }
 
     fn focus_first_match(&mut self, query: &str) {
-        for col in 0..4 {
-            if self.column_count(col, query) > 0 {
-                self.selected_column = col;
-                self.selected_row[col] = 0;
+        for column in Column::ALL {
+            if self.column_count(column, query) > 0 {
+                self.cursor.place(column, 0);
                 return;
             }
         }
@@ -2090,13 +2093,7 @@ pub enum ConfirmAction {
     ArchiveIssue {
         issue_ids: Vec<String>,
         project_id: ProjectId,
-        /// Go past what stopped the first attempt and discard uncommitted
-        /// changes. The teardown is skipped, since it already ran, except
-        /// for `teardown_due`.
-        force: bool,
-        /// Forced issues whose first attempt stopped before the teardown (an
-        /// unsaved plan), so the forced archive still runs it.
-        teardown_due: Vec<String>,
+        attempt: ArchiveAttempt,
     },
     /// Remove worktrees a prune kept because their issue plan couldn't be
     /// saved, losing the plans.
@@ -2108,6 +2105,18 @@ pub enum ConfirmAction {
     RemoveProject { project_id: ProjectId },
     /// Close the bork window. bork keeps running in its tmux session.
     CloseWindow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ArchiveAttempt {
+    /// Stops short when the worktree can't be removed without losing
+    /// something.
+    First,
+    /// Retry of an attempt that stopped short: go past what stopped it and
+    /// discard uncommitted changes. The teardown is skipped, since it
+    /// already ran, except for the issues in `teardown_due`, whose first
+    /// attempt stopped before it (an unsaved plan).
+    Forced { teardown_due: Vec<String> },
 }
 
 impl ConfirmAction {
@@ -2369,6 +2378,14 @@ pub enum MessageKind {
     Error,
 }
 
+/// The status bar message together with when it goes away, so a message
+/// can't be shown without its timer or keep a stale one.
+struct StatusMessage {
+    text: String,
+    kind: MessageKind,
+    expires_at: Instant,
+}
+
 pub struct App {
     pub projects: Vec<Project>,
     pub focused_project: ProjectId,
@@ -2385,9 +2402,8 @@ pub struct App {
     pub queued_force_prunes: Vec<(ProjectId, Vec<crate::prune::PruneTarget>)>,
     pub should_quit: bool,
     pub close_window_requested: bool,
-    pub message: Option<(String, MessageKind)>,
-    pub message_set_at: Option<Instant>,
-    pub message_ttl: Duration,
+    /// Set with `show_message` and friends, read with `message()`.
+    message: Option<StatusMessage>,
     /// The last undoable action, cleared once undone.
     pub undo: Option<UndoEntry>,
     pub busy_count: usize,
@@ -2438,8 +2454,6 @@ impl App {
             should_quit: false,
             close_window_requested: false,
             message: None,
-            message_set_at: None,
-            message_ttl: MESSAGE_TTL,
             undo: None,
             busy_count: 0,
             busy_visible_since: None,
@@ -2664,10 +2678,10 @@ impl App {
         let Some(target_id) = self.visible_swimlanes().get(lane).cloned() else {
             return;
         };
-        let column = self.active_project().selected_column;
+        let column = self.active_project().cursor.column;
         self.focused_swimlane = lane;
         if let Some(project) = self.find_project_mut(&target_id) {
-            project.selected_column = column;
+            project.cursor.column = column;
             project.clamp_row(query);
         }
     }
@@ -2697,9 +2711,22 @@ impl App {
     }
 
     pub fn show_message_for(&mut self, msg: impl Into<String>, kind: MessageKind, ttl: Duration) {
-        self.message = Some((msg.into(), kind));
-        self.message_set_at = Some(Instant::now());
-        self.message_ttl = ttl;
+        self.message = Some(StatusMessage {
+            text: msg.into(),
+            kind,
+            expires_at: Instant::now() + ttl,
+        });
+    }
+
+    /// The status bar message, until it expires or is cleared.
+    pub fn message(&self) -> Option<(&str, MessageKind)> {
+        self.message
+            .as_ref()
+            .map(|message| (message.text.as_str(), message.kind))
+    }
+
+    pub fn clear_message(&mut self) {
+        self.message = None;
     }
 
     /// Fold a backup worker report in. A new failure from a real check goes
@@ -2829,14 +2856,14 @@ impl App {
     }
 
     pub fn clear_expired_message(&mut self) -> bool {
-        if let Some(set_at) = self.message_set_at {
-            if set_at.elapsed() >= self.message_ttl {
-                self.message = None;
-                self.message_set_at = None;
-                return true;
-            }
+        let expired = self
+            .message
+            .as_ref()
+            .is_some_and(|message| Instant::now() >= message.expires_at);
+        if expired {
+            self.message = None;
         }
-        false
+        expired
     }
 
     /// Increment the busy counter and start (or extend) the spinner's
@@ -3727,8 +3754,8 @@ mod tests {
         ]);
         app.project_mut().live.user_prs = vec![test_pr(7, "feature")];
         let column = Column::CodeReview.index();
-        app.project_mut().selected_column = column;
-        app.project_mut().selected_row[column] = 3;
+        app.project_mut().cursor.column = Column::CodeReview;
+        app.project_mut().cursor.rows[column] = 3;
         let selected = |app: &App| app.project().selected_issue("").unwrap().id.clone();
         assert_eq!(selected(&app), "bork-4");
 
@@ -3915,14 +3942,14 @@ mod tests {
 
         assert!(app.apply_backup_report(backup_report(backup_failure("a"), None, false)));
         assert_eq!(
-            app.message,
+            app.message(),
             Some(("Backup failed: a".into(), MessageKind::Error))
         );
-        app.message = None;
+        app.clear_message();
 
         // The hourly check failing the same way stays quiet.
         assert!(!app.apply_backup_report(backup_report(backup_failure("a"), None, false)));
-        assert_eq!(app.message, None);
+        assert_eq!(app.message(), None);
         assert_eq!(error_log(dir.path()).matches("backup failed: a").count(), 1);
 
         app.apply_backup_report(backup_report(backup_failure("b"), None, false));
@@ -3946,7 +3973,7 @@ mod tests {
         }));
 
         assert_eq!(
-            app.message,
+            app.message(),
             Some((
                 "Backup written. Could not record backup status: disk full".into(),
                 MessageKind::Warning
@@ -3960,7 +3987,7 @@ mod tests {
         assert_eq!(logged(dir.path()), 1);
 
         // The hourly run hitting the same problem stays quiet.
-        app.message = None;
+        app.clear_message();
         let scheduled = Report {
             indicator: BackupIndicator::Ok {
                 last_success_at: Some(1),
@@ -3969,7 +3996,7 @@ mod tests {
             ..Default::default()
         };
         app.apply_backup_report(scheduled.clone());
-        assert_eq!(app.message, None);
+        assert_eq!(app.message(), None);
         assert_eq!(logged(dir.path()), 1);
 
         // A changed problem from a scheduled run flashes and logs once.
@@ -3978,7 +4005,7 @@ mod tests {
             ..scheduled
         });
         assert_eq!(
-            app.message,
+            app.message(),
             Some((
                 "Backup done, but could not record backup status: read-only".into(),
                 MessageKind::Warning
@@ -4011,12 +4038,12 @@ mod tests {
 
         assert!(app.apply_backup_report(backup_report(backup_failure("old"), None, true)));
         assert_eq!(app.backup, backup_failure("old"));
-        assert_eq!(app.message, None);
+        assert_eq!(app.message(), None);
         assert_eq!(error_log(dir.path()), "");
 
         // The first real check failing the same way is not new either.
         app.apply_backup_report(backup_report(backup_failure("old"), None, false));
-        assert_eq!(app.message, None);
+        assert_eq!(app.message(), None);
         assert_eq!(error_log(dir.path()), "");
     }
 
@@ -4036,7 +4063,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            app.message,
+            app.message(),
             Some((
                 "Backup skips 1 git repo with no remote: /p/plans/scratch".into(),
                 MessageKind::Warning
@@ -4044,13 +4071,13 @@ mod tests {
         );
 
         // The hourly check with the same list stays quiet.
-        app.message = None;
+        app.clear_message();
         app.apply_backup_report(Report {
             indicator: ok.clone(),
             local_only_repos: skipped.clone(),
             ..Default::default()
         });
-        assert_eq!(app.message, None);
+        assert_eq!(app.message(), None);
 
         // A failure in between doesn't make the next success warn again.
         app.apply_backup_report(Report {
@@ -4060,13 +4087,13 @@ mod tests {
             },
             ..Default::default()
         });
-        app.message = None;
+        app.clear_message();
         app.apply_backup_report(Report {
             indicator: ok.clone(),
             local_only_repos: skipped.clone(),
             ..Default::default()
         });
-        assert_eq!(app.message, None);
+        assert_eq!(app.message(), None);
 
         // `B` always says it.
         app.apply_backup_report(Report {
@@ -4076,7 +4103,7 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(
-            app.message,
+            app.message(),
             Some((
                 "Backup written. Backup skips 1 git repo with no remote: /p/plans/scratch".into(),
                 MessageKind::Warning
@@ -4094,7 +4121,7 @@ mod tests {
 
         assert!(!app.backup_manual_pending);
         assert_eq!(app.busy_count, 0);
-        assert!(matches!(app.message, Some((_, MessageKind::Error))));
+        assert!(matches!(app.message(), Some((_, MessageKind::Error))));
     }
 
     #[test]
@@ -4115,7 +4142,7 @@ mod tests {
         assert!(!app.backup_manual_pending);
         assert_eq!(app.busy_count, 0);
         assert_eq!(
-            app.message,
+            app.message(),
             Some(("Backup written".into(), MessageKind::Info))
         );
 
@@ -4127,7 +4154,7 @@ mod tests {
         ));
         assert_eq!(app.busy_count, 0);
         assert_eq!(
-            app.message,
+            app.message(),
             Some(("Backup failed: tar failed".into(), MessageKind::Error))
         );
     }
@@ -4202,8 +4229,8 @@ mod tests {
             test_pr(9, "third"),
         ];
         app.project_mut().attention_filter = true;
-        app.project_mut().selected_column = Column::CodeReview.index();
-        app.project_mut().selected_row[Column::CodeReview.index()] = 1;
+        app.project_mut().cursor.column = Column::CodeReview;
+        app.project_mut().cursor.rows[Column::CodeReview.index()] = 1;
         assert_eq!(app.project().selected_issue("").unwrap().id, "bork-2");
 
         app.project_mut().keep_selection("", |project| {
@@ -4218,7 +4245,7 @@ mod tests {
         let mut app = test_app(vec![issue_linked_to_pr("bork-1", 7, None)]);
         app.project_mut().live.user_prs = vec![test_pr(7, "feature")];
         app.project_mut().attention_filter = true;
-        app.project_mut().selected_column = Column::CodeReview.index();
+        app.project_mut().cursor.column = Column::CodeReview;
 
         app.project_mut().keep_selection("", |project| {
             project.live.user_prs[0].checks = Some(ChecksStatus::Pending);
@@ -6131,7 +6158,7 @@ mod tests {
     #[test]
     fn move_issue_right_from_todo_goes_to_in_progress() {
         let mut app = test_app(vec![test_issue("bork-1", Column::Todo)]);
-        app.project_mut().selected_column = 0;
+        app.project_mut().cursor.column = Column::Todo;
         app.project_mut().move_issue_right("");
         assert_eq!(app.project().issues[0].column, Column::InProgress);
     }
@@ -6139,7 +6166,7 @@ mod tests {
     #[test]
     fn move_issue_right_from_done_stays_in_done() {
         let mut app = test_app(vec![test_issue("bork-1", Column::Done)]);
-        app.project_mut().selected_column = 3;
+        app.project_mut().cursor.column = Column::Done;
         app.project_mut().move_issue_right("");
         assert_eq!(app.project().issues[0].column, Column::Done);
     }
@@ -6147,7 +6174,7 @@ mod tests {
     #[test]
     fn move_issue_left_from_in_progress_goes_to_todo() {
         let mut app = test_app(vec![test_issue("bork-1", Column::InProgress)]);
-        app.project_mut().selected_column = 1;
+        app.project_mut().cursor.column = Column::InProgress;
         app.project_mut().move_issue_left("");
         assert_eq!(app.project().issues[0].column, Column::Todo);
     }
@@ -6155,7 +6182,7 @@ mod tests {
     #[test]
     fn move_issue_to_done_sets_done_at() {
         let mut app = test_app(vec![test_issue("bork-1", Column::CodeReview)]);
-        app.project_mut().selected_column = 2;
+        app.project_mut().cursor.column = Column::CodeReview;
         app.project_mut().move_issue_right("");
         assert_eq!(app.project().issues[0].column, Column::Done);
         assert!(app.project().issues[0].done_at.is_some());
@@ -6166,7 +6193,7 @@ mod tests {
         let mut issue = test_issue("bork-1", Column::Done);
         issue.done_at = Some(1700000000);
         let mut app = test_app(vec![issue]);
-        app.project_mut().selected_column = 3;
+        app.project_mut().cursor.column = Column::Done;
         app.project_mut().move_issue_left("");
         assert_eq!(app.project().issues[0].column, Column::CodeReview);
         assert_eq!(app.project().issues[0].done_at, None);
@@ -6175,10 +6202,10 @@ mod tests {
     #[test]
     fn move_issue_within_non_done_columns_keeps_done_at_none() {
         let mut app = test_app(vec![test_issue("bork-1", Column::Todo)]);
-        app.project_mut().selected_column = 0;
+        app.project_mut().cursor.column = Column::Todo;
         app.project_mut().move_issue_right(""); // Todo -> InProgress
         assert_eq!(app.project().issues[0].done_at, None);
-        app.project_mut().selected_column = 1;
+        app.project_mut().cursor.column = Column::InProgress;
         app.project_mut().move_issue_right(""); // InProgress -> CodeReview
         assert_eq!(app.project().issues[0].done_at, None);
     }
@@ -6231,7 +6258,7 @@ mod tests {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         let mut app = test_app(vec![test_issue("bork-1", Column::CodeReview)]);
-        app.project_mut().selected_column = 2;
+        app.project_mut().cursor.column = Column::CodeReview;
 
         let before = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -7045,18 +7072,18 @@ mod tests {
             test_issue_titled("bork-2", "Fix bug", Column::InProgress),
         ]);
         let ctx = app.action_context();
-        app.project_mut().selected_column = 0;
+        app.project_mut().cursor.column = Column::Todo;
         app.start_search();
         app.search_push_char('f', &ctx);
         app.search_push_char('i', &ctx);
         app.search_push_char('x', &ctx);
 
         assert_eq!(
-            app.project_mut().selected_column,
+            app.project_mut().cursor.column.index(),
             1,
             "should focus InProgress where the match is"
         );
-        assert_eq!(app.project().selected_row[1], 0);
+        assert_eq!(app.project().cursor.rows[1], 0);
     }
 
     #[test]
@@ -7066,13 +7093,13 @@ mod tests {
             test_issue_titled("bork-2", "Deploy fix", Column::Done),
         ]);
         let ctx = app.action_context();
-        app.project_mut().selected_column = 0;
+        app.project_mut().cursor.column = Column::Todo;
         app.start_search();
         app.search_push_char('d', &ctx);
         app.search_push_char('e', &ctx);
 
         assert_eq!(
-            app.project_mut().selected_column,
+            app.project_mut().cursor.column.index(),
             3,
             "should skip empty columns and focus Done"
         );
@@ -7085,12 +7112,12 @@ mod tests {
             test_issue_titled("bork-2", "Fix crash", Column::InProgress),
         ]);
         let ctx = app.action_context();
-        app.project_mut().selected_column = 0;
+        app.project_mut().cursor.column = Column::Todo;
         app.start_search();
         app.search_push_char('f', &ctx);
 
         assert_eq!(
-            app.project_mut().selected_column,
+            app.project_mut().cursor.column.index(),
             0,
             "Todo has a match so focus should be on first column with matches"
         );
@@ -7148,12 +7175,12 @@ mod tests {
         for c in "add f".chars() {
             app.search_push_char(c, &ctx);
         }
-        assert_eq!(app.project().selected_column, 0);
+        assert_eq!(app.project().cursor.column.index(), 0);
 
         // Delete "f" — now "add" matches both columns
         app.search_delete_char(&ctx);
         assert_eq!(
-            app.project().selected_column,
+            app.project().cursor.column.index(),
             0,
             "first match is still in Todo"
         );
@@ -7171,8 +7198,8 @@ mod tests {
             test_issue_titled("bork-3", "Add feature", Column::Todo),
         ]);
         let ctx = app.action_context();
-        app.project_mut().selected_column = 0;
-        app.project_mut().selected_row[0] = 2; // selecting "Add feature"
+        app.project_mut().cursor.column = Column::Todo;
+        app.project_mut().cursor.rows[0] = 2; // selecting "Add feature"
 
         app.start_search();
         app.search_push_char('f', &ctx);
@@ -7184,7 +7211,7 @@ mod tests {
         let count = app.project().issues_in_column(Column::Todo, &q).len();
         assert_eq!(count, 2);
         assert!(
-            app.project_mut().selected_row[0] < count,
+            app.project_mut().cursor.rows[0] < count,
             "row should be clamped to valid range"
         );
     }
@@ -7193,8 +7220,8 @@ mod tests {
     fn search_clamps_row_to_zero_when_column_empty() {
         let mut app = test_app(vec![test_issue_titled("bork-1", "Fix login", Column::Todo)]);
         let ctx = app.action_context();
-        app.project_mut().selected_column = 0;
-        app.project_mut().selected_row[0] = 0;
+        app.project_mut().cursor.column = Column::Todo;
+        app.project_mut().cursor.rows[0] = 0;
 
         app.start_search();
         app.search_push_char('z', &ctx);
@@ -7202,7 +7229,7 @@ mod tests {
 
         let q = app.search_query.clone();
         assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 0);
-        assert_eq!(app.project().selected_row[0], 0);
+        assert_eq!(app.project().cursor.rows[0], 0);
     }
 
     // ================================================================
@@ -7315,12 +7342,12 @@ mod tests {
             test_issue_titled("bork-2", "Fix bug", Column::Todo),
             test_issue_titled("bork-3", "Fix crash", Column::Todo),
         ]);
-        app.project_mut().selected_column = 0;
+        app.project_mut().cursor.column = Column::Todo;
 
         app.search_query = "fix".to_string();
         let q = app.search_query.clone();
         app.project_mut().clamp_all_rows(&q);
-        app.project_mut().selected_row[0] = 0;
+        app.project_mut().cursor.rows[0] = 0;
 
         let q = app.search_query.clone();
         let issue = app
@@ -7329,7 +7356,7 @@ mod tests {
             .expect("should have selected issue");
         assert_eq!(issue.id, "bork-2", "first filtered result should be bork-2");
 
-        app.project_mut().selected_row[0] = 1;
+        app.project_mut().cursor.rows[0] = 1;
         let q = app.search_query.clone();
         let issue = app
             .project()
@@ -7347,12 +7374,12 @@ mod tests {
             test_issue_titled("bork-1", "Add feature", Column::Todo),
             test_issue_titled("bork-2", "Fix bug", Column::Todo),
         ]);
-        app.project_mut().selected_column = 0;
+        app.project_mut().cursor.column = Column::Todo;
 
         app.search_query = "fix".to_string();
         let q = app.search_query.clone();
         app.project_mut().clamp_all_rows(&q);
-        app.project_mut().selected_row[0] = 0;
+        app.project_mut().cursor.rows[0] = 0;
 
         let q = app.search_query.clone();
         let idx = app
@@ -7778,8 +7805,8 @@ mod tests {
             test_issue_titled("bork-2", "Add feature", Column::Todo),
             test_issue_titled("bork-3", "Fix crash", Column::Todo),
         ]);
-        app.project_mut().selected_column = 0;
-        app.project_mut().selected_row[0] = 0;
+        app.project_mut().cursor.column = Column::Todo;
+        app.project_mut().cursor.rows[0] = 0;
         app.search_query = "fix".to_string();
         let q = app.search_query.clone();
         app.project_mut().clamp_all_rows(&q);
@@ -7787,12 +7814,12 @@ mod tests {
         // Only 2 "fix" results, move down once
         let q = app.search_query.clone();
         app.project_mut().move_selection_down(&q);
-        assert_eq!(app.project().selected_row[0], 1);
+        assert_eq!(app.project().cursor.rows[0], 1);
 
         // Moving down again should not go past the filtered count
         let q = app.search_query.clone();
         app.project_mut().move_selection_down(&q);
-        assert_eq!(app.project().selected_row[0], 1);
+        assert_eq!(app.project().cursor.rows[0], 1);
     }
 
     #[test]
@@ -7802,12 +7829,12 @@ mod tests {
             test_issue_titled("bork-2", "Add feature", Column::Todo),
             test_issue_titled("bork-3", "Fix crash", Column::Todo),
         ]);
-        app.project_mut().selected_column = 0;
+        app.project_mut().cursor.column = Column::Todo;
         app.search_query = "fix".to_string();
         let q = app.search_query.clone();
         app.project_mut().scroll_to_bottom(&q);
         assert_eq!(
-            app.project().selected_row[0],
+            app.project().cursor.rows[0],
             1,
             "should scroll to last filtered item (index 1 of 2 fix results)"
         );
@@ -8684,8 +8711,8 @@ mod tests {
         project.add_issue(test_issue("c", Column::CodeReview));
 
         assert_eq!(project.issues.len(), 3);
-        assert_eq!(project.selected_column, Column::CodeReview.index());
-        assert_eq!(project.selected_row[Column::CodeReview.index()], 1);
+        assert_eq!(project.cursor.column.index(), Column::CodeReview.index());
+        assert_eq!(project.cursor.rows[Column::CodeReview.index()], 1);
         assert_eq!(project.selected_issue("").map(|i| i.id.as_str()), Some("c"));
         assert!(project.state_dirty);
     }
@@ -8698,7 +8725,7 @@ mod tests {
         project.add_issue(test_issue("b", Column::CodeReview));
 
         assert_eq!(project.issues.len(), 2);
-        assert_eq!(project.selected_column, Column::Todo.index());
+        assert_eq!(project.cursor.column.index(), Column::Todo.index());
         assert!(project.state_dirty);
     }
 
@@ -8906,7 +8933,7 @@ mod tests {
             test_issue("b", Column::Todo),
             test_issue("c", Column::Todo),
         ]);
-        project.selected_row[0] = 2; // pointing at 3rd issue
+        project.cursor.rows[0] = 2; // pointing at 3rd issue
 
         // External change removes 2 issues
         let file_state = AppState {
@@ -8917,7 +8944,7 @@ mod tests {
         project.merge_external_state(file_state);
 
         assert_eq!(project.issues.len(), 1);
-        assert_eq!(project.selected_row[0], 0, "row clamped to valid range");
+        assert_eq!(project.cursor.rows[0], 0, "row clamped to valid range");
     }
 
     #[test]
@@ -8996,9 +9023,9 @@ mod tests {
     fn show_message_accepts_kind() {
         let mut app = test_app(vec![]);
         app.show_message("test", MessageKind::Warning);
-        let (msg, kind) = app.message.as_ref().unwrap();
+        let (msg, kind) = app.message().unwrap();
         assert_eq!(msg, "test");
-        assert_eq!(*kind, MessageKind::Warning);
+        assert_eq!(kind, MessageKind::Warning);
     }
 
     #[test]
@@ -9006,9 +9033,9 @@ mod tests {
         let mut app = test_app(vec![]);
         app.set_error("first");
         app.set_message("second");
-        let (msg, kind) = app.message.as_ref().unwrap();
+        let (msg, kind) = app.message().unwrap();
         assert_eq!(msg, "second");
-        assert_eq!(*kind, MessageKind::Info);
+        assert_eq!(kind, MessageKind::Info);
     }
 
     #[test]
@@ -9016,17 +9043,16 @@ mod tests {
         let mut app = test_app(vec![]);
         app.set_message("fresh");
         assert!(!app.clear_expired_message());
-        assert!(app.message.is_some());
+        assert!(app.message().is_some());
     }
 
     #[test]
     fn clear_expired_message_after_timeout() {
         let mut app = test_app(vec![]);
-        app.set_message("old");
-        app.message_set_at = Some(Instant::now() - std::time::Duration::from_secs(4));
+        app.show_message_for("old", MessageKind::Info, Duration::ZERO);
         assert!(app.clear_expired_message());
-        assert!(app.message.is_none());
-        assert!(app.message_set_at.is_none());
+        assert!(app.message().is_none());
+        assert!(!app.clear_expired_message());
     }
 
     #[test]
@@ -9262,7 +9288,7 @@ mod tests {
 
         app.toggle_link_filter(&ctx);
         assert!(app.active_project().link_filter.is_none());
-        assert!(app.message.is_some());
+        assert!(app.message().is_some());
     }
 
     #[test]
@@ -9274,7 +9300,7 @@ mod tests {
             linked_issue("bork-4", &["bork-2"]),
         ]);
         let ctx = app.action_context();
-        app.context_project_mut(&ctx).selected_row[Column::Todo.index()] = 3;
+        app.context_project_mut(&ctx).cursor.rows[Column::Todo.index()] = 3;
         let selected = |app: &App| app.active_project().selected_issue("").unwrap().id.clone();
         assert_eq!(selected(&app), "bork-4");
 
