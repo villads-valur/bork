@@ -1,3 +1,4 @@
+use std::cell::Cell;
 use std::collections::BTreeMap;
 
 use ratatui::layout::Rect;
@@ -44,26 +45,32 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
     }
 
     let focused = dialog.current_field();
-    let mut next_row: u16 = 1;
+    let content = Rect {
+        x: inner.x + 1,
+        width: inner.width - 2,
+        ..inner
+    };
+    let next_row = Cell::new(1u16);
     // The next field's row: `height` rows plus a blank one below.
-    let mut field_area = |height: u16| {
-        let area = Rect::new(inner.x + 1, inner.y + next_row, inner.width - 2, height);
-        next_row += height + 1;
+    let field_area = |height: u16| {
+        let area = Rect::new(content.x, content.y + next_row.get(), content.width, height);
+        next_row.set(next_row.get() + height + 1);
         area
     };
+    let rows_above_footer = || content.height.saturating_sub(next_row.get() + 2);
 
     let kind_field = if dialog.kind == IssueKind::Cloud {
         // Cloud cards keep their kind; the selector never offers Cloud.
         RadioField {
             label: "Kind:",
-            options: vec![kind_label(IssueKind::Cloud)],
+            options: vec![IssueKind::Cloud.to_string()],
             selected: Some(0),
             note: "locked",
         }
     } else {
         RadioField {
             label: "Kind:",
-            options: KIND_ORDER.map(kind_label).to_vec(),
+            options: KIND_ORDER.iter().map(IssueKind::to_string).collect(),
             selected: KIND_ORDER.iter().position(|kind| *kind == dialog.kind),
             note: "",
         }
@@ -202,26 +209,16 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
         "Prompt:"
     };
     let is_prompt_focused = focused == DialogField::Prompt;
-    let prompt_rows = inner
-        .height
-        .saturating_sub(next_row + 2)
-        .clamp(1, PROMPT_VISIBLE_LINES);
-    let prompt_area = Rect::new(
-        inner.x + 1,
-        inner.y + next_row,
-        inner.width - 2,
-        prompt_rows,
-    );
+    let prompt_rows = rows_above_footer().clamp(1, PROMPT_VISIBLE_LINES);
     let prompt_text_area = render_text_field(
         frame,
-        prompt_area,
+        field_area(prompt_rows),
         prompt_label,
         &dialog.prompt,
         is_prompt_focused,
     );
     render_scrollbar(frame, &dialog.prompt, prompt_text_area);
 
-    let footer_y = inner.y + inner.height - 2;
     let on_external_field = matches!(
         focused,
         DialogField::Linear | DialogField::LinearProject | DialogField::GithubPr
@@ -257,18 +254,8 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
             hints.extend([("Ctrl+S", submit_hint), ("Esc", "cancel")]);
             styles::key_hints(&hints)
         };
-    let footer_area = Rect::new(inner.x + 1, footer_y, inner.width - 2, 1);
+    let footer_area = Rect::new(content.x, content.bottom() - 2, content.width, 1);
     frame.render_widget(Paragraph::new(footer), footer_area);
-}
-
-fn kind_label(kind: IssueKind) -> String {
-    let label = match kind {
-        IssueKind::Agentic => "Agentic",
-        IssueKind::Orchestrator => "Orchestrator",
-        IssueKind::NonAgentic => "Todo",
-        IssueKind::Cloud => "Cloud",
-    };
-    label.to_string()
 }
 
 fn field_label(label: &str, focused: bool) -> Span<'static> {
@@ -543,22 +530,18 @@ mod tests {
 
     #[test]
     fn prompt_stays_put_as_the_title_grows() {
-        let mut dialog = DialogState::new(
-            AgentKind::Claude,
-            AgentMode::Build,
-            vec![AgentKind::Claude],
-            false,
-            false,
-        );
-        let short = dialog_screen(&app_with_dialog(dialog));
+        let new_dialog = || {
+            DialogState::new(
+                AgentKind::Claude,
+                AgentMode::Build,
+                vec![AgentKind::Claude],
+                false,
+                false,
+            )
+        };
+        let short = dialog_screen(&app_with_dialog(new_dialog()));
 
-        dialog = DialogState::new(
-            AgentKind::Claude,
-            AgentMode::Build,
-            vec![AgentKind::Claude],
-            false,
-            false,
-        );
+        let mut dialog = new_dialog();
         dialog.title.insert_str("long title ".repeat(30));
         let long = dialog_screen(&app_with_dialog(dialog));
 
