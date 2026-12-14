@@ -872,8 +872,8 @@ enum IssueCommand {
         #[arg(long)]
         json: bool,
 
-        /// Filter by column (todo, in-progress, code-review, done)
-        #[arg(long, value_parser = parse_column)]
+        /// Filter by column
+        #[arg(long, value_enum, ignore_case = true)]
         column: Option<Column>,
 
         /// Show only issues linked to this issue id (its connected component)
@@ -890,17 +890,17 @@ enum IssueCommand {
         /// Issue title
         title: String,
 
-        /// Column to place in (todo, in-progress, code-review, done)
-        #[arg(long, value_parser = parse_column)]
+        /// Column to place in
+        #[arg(long, value_enum, ignore_case = true)]
         column: Option<Column>,
 
         /// Agent kind (opencode, claude, codex, pi)
         #[arg(long, value_parser = parse_agent_kind)]
         agent: Option<AgentKind>,
 
-        /// Agent mode (plan, build, yolo). Defaults to the configured default_mode,
+        /// Agent mode. Defaults to the configured default_mode,
         /// else yolo (claude/codex) or build.
-        #[arg(long, value_parser = parse_agent_mode)]
+        #[arg(long, value_enum, ignore_case = true)]
         mode: Option<AgentMode>,
 
         /// Prompt text for the agent
@@ -911,8 +911,8 @@ enum IssueCommand {
         #[arg(long)]
         model: Option<String>,
 
-        /// Issue kind (agentic, todo, orchestrator)
-        #[arg(long, value_parser = parse_issue_kind)]
+        /// Issue kind
+        #[arg(long, value_enum, ignore_case = true)]
         kind: Option<IssueKind>,
     },
 
@@ -929,9 +929,9 @@ enum IssueCommand {
         #[arg(long, value_parser = parse_agent_kind)]
         agent: Option<AgentKind>,
 
-        /// Agent mode (plan, build, yolo). Defaults to the configured default_mode,
+        /// Agent mode. Defaults to the configured default_mode,
         /// else yolo (claude/codex) or build.
-        #[arg(long, value_parser = parse_agent_mode)]
+        #[arg(long, value_enum, ignore_case = true)]
         mode: Option<AgentMode>,
 
         /// Model passed to the agent's --model flag (e.g. sonnet). Not supported by opencode.
@@ -973,16 +973,16 @@ enum IssueCommand {
         #[arg(long)]
         title: Option<String>,
 
-        /// Move to column (todo, in-progress, code-review, done)
-        #[arg(long, value_parser = parse_column)]
+        /// Move to column
+        #[arg(long, value_enum, ignore_case = true)]
         column: Option<Column>,
 
         /// Change agent kind (opencode, claude, codex, pi)
         #[arg(long, value_parser = parse_agent_kind)]
         agent: Option<AgentKind>,
 
-        /// Change agent mode (plan, build, yolo)
-        #[arg(long, value_parser = parse_agent_mode)]
+        /// Change agent mode
+        #[arg(long, value_enum, ignore_case = true)]
         mode: Option<AgentMode>,
 
         /// Update prompt text (empty string clears it)
@@ -993,8 +993,8 @@ enum IssueCommand {
         #[arg(long)]
         model: Option<String>,
 
-        /// Change issue kind (agentic, todo, orchestrator)
-        #[arg(long, value_parser = parse_issue_kind)]
+        /// Change issue kind
+        #[arg(long, value_enum, ignore_case = true)]
         kind: Option<IssueKind>,
 
         /// Attach an existing agent session id so the next launch resumes it
@@ -1073,8 +1073,8 @@ enum IssueCommand {
         #[arg(long)]
         linked: Option<String>,
 
-        /// Target column (todo, in-progress, code-review, done)
-        #[arg(long, value_parser = parse_column)]
+        /// Target column
+        #[arg(long, value_enum, ignore_case = true)]
         to: Option<Column>,
     },
 }
@@ -1166,19 +1166,6 @@ enum IntegrationCommand {
     },
 }
 
-fn parse_column(s: &str) -> Result<Column, String> {
-    match s.to_lowercase().as_str() {
-        "todo" | "to-do" | "to_do" => Ok(Column::Todo),
-        "in-progress" | "in_progress" | "inprogress" => Ok(Column::InProgress),
-        "code-review" | "code_review" | "codereview" | "review" => Ok(Column::CodeReview),
-        "done" => Ok(Column::Done),
-        _ => Err(format!(
-            "Unknown column '{}'. Options: todo, in-progress, code-review, done",
-            s
-        )),
-    }
-}
-
 fn parse_agent_kind(s: &str) -> Result<AgentKind, String> {
     AgentKind::parse(s).ok_or_else(|| {
         format!(
@@ -1187,27 +1174,6 @@ fn parse_agent_kind(s: &str) -> Result<AgentKind, String> {
             external::agent::display_names_csv()
         )
     })
-}
-
-fn parse_agent_mode(s: &str) -> Result<AgentMode, String> {
-    match s.to_lowercase().as_str() {
-        "plan" => Ok(AgentMode::Plan),
-        "build" => Ok(AgentMode::Build),
-        "yolo" => Ok(AgentMode::Yolo),
-        _ => Err(format!("Unknown mode '{}'. Options: plan, build, yolo", s)),
-    }
-}
-
-fn parse_issue_kind(s: &str) -> Result<IssueKind, String> {
-    match s.to_lowercase().as_str() {
-        "agentic" => Ok(IssueKind::Agentic),
-        "todo" | "non-agentic" | "nonagentic" => Ok(IssueKind::NonAgentic),
-        "orchestrator" | "orch" | "planner" => Ok(IssueKind::Orchestrator),
-        _ => Err(format!(
-            "Unknown issue kind '{}'. Options: agentic, todo, orchestrator",
-            s
-        )),
-    }
 }
 
 fn main() -> anyhow::Result<()> {
@@ -1627,147 +1593,37 @@ fn run_project_command(command: ProjectCommand) -> anyhow::Result<()> {
     }
 }
 
-/// Settable scalar config keys and their value kinds, used by `bork config`
-/// for validation and display. Dotted `[agent.*]` keys are intentionally
-/// excluded; edit those by hand.
-#[derive(Clone, Copy)]
-enum ConfigKeyKind {
-    Bool,
-    U64,
-    Str,
-    Agent,
-    Mode,
-    /// `multiplexer`: tmux, rex or auto. Global only, since it picks the
-    /// backend for the whole app.
-    Multiplexer,
-}
-
-const CONFIG_KEYS: &[(&str, ConfigKeyKind)] = &[
-    ("auto_import_reviews", ConfigKeyKind::Bool),
-    ("auto_import_authored_prs", ConfigKeyKind::Bool),
-    ("debug", ConfigKeyKind::Bool),
-    ("done_session_ttl", ConfigKeyKind::U64),
-    ("keep_deleted_days", ConfigKeyKind::U64),
-    ("agent_kind", ConfigKeyKind::Agent),
-    ("agent_mode", ConfigKeyKind::Mode),
-    ("default_prompt", ConfigKeyKind::Str),
-    ("review_prompt", ConfigKeyKind::Str),
-    ("stack_review_prompt", ConfigKeyKind::Str),
-    ("orchestrator_prompt", ConfigKeyKind::Str),
-    ("multiplexer", ConfigKeyKind::Multiplexer),
-];
-
-fn config_key_kind(key: &str) -> Option<ConfigKeyKind> {
-    CONFIG_KEYS
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, kind)| *kind)
-}
-
-/// Validate `value` against `kind` and return the TOML literal to write.
-fn toml_literal_for(kind: ConfigKeyKind, value: &str) -> anyhow::Result<String> {
-    match kind {
-        ConfigKeyKind::Bool => match value {
-            "true" | "false" => Ok(value.to_string()),
-            _ => anyhow::bail!("expected 'true' or 'false', got '{}'", value),
-        },
-        ConfigKeyKind::U64 => {
-            value
-                .parse::<u64>()
-                .map_err(|_| anyhow::anyhow!("expected a non-negative integer, got '{}'", value))?;
-            Ok(value.to_string())
-        }
-        ConfigKeyKind::Agent => match AgentKind::parse(value) {
-            Some(_) => Ok(format!("\"{}\"", value)),
-            None => anyhow::bail!("unknown agent '{}'", value),
-        },
-        ConfigKeyKind::Mode => match AgentMode::parse(value) {
-            Some(mode) => Ok(format!("\"{}\"", mode)),
-            None => anyhow::bail!("unknown mode '{}' (expected plan, build, or yolo)", value),
-        },
-        ConfigKeyKind::Multiplexer => match value {
-            "tmux" | "rex" | "auto" => Ok(format!("\"{}\"", value)),
-            _ => anyhow::bail!(
-                "unknown multiplexer '{}' (expected tmux, rex, or auto)",
-                value
-            ),
-        },
-        ConfigKeyKind::Str => {
-            // toml_lite is line-based: raw newlines inside a quoted string
-            // corrupt the value on read-back, so escape control chars too
-            // (the reader understands \n, \r, and \t).
-            let escaped = value
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-                .replace('\t', "\\t");
-            Ok(format!("\"{}\"", escaped))
-        }
-    }
-}
-
-/// Resolve the value of a config key from a materialized `AppConfig`.
-fn resolved_config_value(config: &config::AppConfig, key: &str) -> Option<String> {
-    match key {
-        "auto_import_reviews" => Some(config.auto_import_reviews.to_string()),
-        "auto_import_authored_prs" => Some(config.auto_import_authored_prs.to_string()),
-        "debug" => Some(config.debug.to_string()),
-        "done_session_ttl" => Some(config.done_session_ttl.to_string()),
-        "keep_deleted_days" => Some(config.keep_deleted_days.to_string()),
-        "agent_kind" => Some(config.agent_kind.to_string()),
-        "agent_mode" => Some(
-            ops::default_agent_mode(config, agent_config::default_agent_for(config)).to_string(),
-        ),
-        "default_prompt" => Some(config.default_prompt.clone().unwrap_or_default()),
-        "review_prompt" => Some(config.review_prompt.clone().unwrap_or_default()),
-        "stack_review_prompt" => Some(config.stack_review_prompt.clone().unwrap_or_default()),
-        "orchestrator_prompt" => Some(config.orchestrator_prompt.clone().unwrap_or_default()),
-        "multiplexer" => Some(config::multiplexer_setting().unwrap_or_else(|| "tmux".to_string())),
-        _ => None,
-    }
-}
-
+/// `bork config`: every key comes from `config::CONFIG_KEYS`.
 fn run_config_command(command: ConfigCommand) -> anyhow::Result<()> {
     let project_root = config::find_project_root();
     let config = config::load_config_from(&project_root);
 
     match command {
         ConfigCommand::List => {
-            for (key, _) in CONFIG_KEYS {
-                let value = resolved_config_value(&config, key).unwrap_or_default();
-                println!("{} = {}", key, value);
+            for key in config::CONFIG_KEYS {
+                println!("{} = {}", key.name, key.display(&config));
             }
             Ok(())
         }
         ConfigCommand::Get { key } => {
-            let Some(value) = resolved_config_value(&config, &key) else {
-                anyhow::bail!("unknown config key '{}'", key);
-            };
-            println!("{}", value);
+            let key = find_config_key(&key)?;
+            println!("{}", key.display(&config));
             Ok(())
         }
         ConfigCommand::Set { key, value, global } => {
-            let Some(kind) = config_key_kind(&key) else {
-                anyhow::bail!(
-                    "unknown config key '{}'. Settable keys: {}",
-                    key,
-                    CONFIG_KEYS
-                        .iter()
-                        .map(|(k, _)| *k)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
-            };
-            if matches!(kind, ConfigKeyKind::Multiplexer) && !global {
-                anyhow::bail!("multiplexer is a global setting; pass --global");
-            }
-            let literal = toml_literal_for(kind, &value)?;
-            let path = config::set_config_value(&project_root, global, &key, &literal)?;
-            println!("Set {} = {} in {}", key, literal, path.display());
+            let key = find_config_key(&key)?;
+            let (path, literal) = config::set_config_value(&project_root, global, key, &value)?;
+            println!("Set {} = {} in {}", key.name, literal, path.display());
             Ok(())
         }
     }
+}
+
+fn find_config_key(name: &str) -> anyhow::Result<&'static config::ConfigKey> {
+    config::find_config_key(name).ok_or_else(|| {
+        let names: Vec<&str> = config::CONFIG_KEYS.iter().map(|key| key.name).collect();
+        anyhow::anyhow!("unknown config key '{name}'. Keys: {}", names.join(", "))
+    })
 }
 
 /// Purge deleted issues past `keep_deleted_days`. Best effort: a failure is a
@@ -2001,7 +1857,8 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
                     let Some(column) = args.pop() else {
                         anyhow::bail!("provide a target column or --to <column>");
                     };
-                    parse_column(&column).map_err(|err| anyhow::anyhow!(err))?
+                    types::parse_value_enum(&column)
+                        .map_err(|err| anyhow::anyhow!("target column: {err}"))?
                 }
             };
             let ids = args;
@@ -3968,45 +3825,35 @@ mod tests {
         });
     }
 
-    #[test]
-    fn toml_literal_escapes_control_chars_for_roundtrip() {
-        let literal =
-            toml_literal_for(ConfigKeyKind::Str, "line one\nline two\twith \"quotes\"").unwrap();
-        assert_eq!(literal, r#""line one\nline two\twith \"quotes\"""#);
-
-        // The escaped literal must survive a toml_lite read-back.
-        let table = toml_lite::parse(&format!("orchestrator_prompt = {}", literal));
-        assert_eq!(
-            table.get("orchestrator_prompt").and_then(|v| v.as_str()),
-            Some("line one\nline two\twith \"quotes\"")
-        );
+    fn parse_cli(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("bork").chain(args.iter().copied()))
     }
 
     #[test]
-    fn multiplexer_takes_only_known_backends() {
-        for value in ["tmux", "rex", "auto"] {
-            assert_eq!(
-                toml_literal_for(ConfigKeyKind::Multiplexer, value).unwrap(),
-                format!("\"{value}\"")
-            );
-        }
-        assert!(toml_literal_for(ConfigKeyKind::Multiplexer, "Rex").is_err());
-        assert!(matches!(
-            config_key_kind("multiplexer"),
-            Some(ConfigKeyKind::Multiplexer)
-        ));
+    fn issue_flags_take_enum_names_and_aliases_in_any_case() {
+        let cli = parse_cli(&[
+            "issue", "create", "Title", "--column", "Review", "--mode", "YOLO", "--kind", "orch",
+        ])
+        .unwrap();
+        let Some(Command::Issue {
+            command: IssueCommand::Create {
+                column, mode, kind, ..
+            },
+        }) = cli.command
+        else {
+            panic!("expected `issue create`");
+        };
+        assert_eq!(column, Some(Column::CodeReview));
+        assert_eq!(mode, Some(AgentMode::Yolo));
+        assert_eq!(kind, Some(IssueKind::Orchestrator));
     }
 
     #[test]
-    fn parse_issue_kind_accepts_orchestrator_aliases() {
-        assert_eq!(
-            parse_issue_kind("orchestrator"),
-            Ok(IssueKind::Orchestrator)
-        );
-        assert_eq!(parse_issue_kind("orch"), Ok(IssueKind::Orchestrator));
-        assert_eq!(parse_issue_kind("planner"), Ok(IssueKind::Orchestrator));
-        assert_eq!(parse_issue_kind("todo"), Ok(IssueKind::NonAgentic));
-        assert!(parse_issue_kind("bogus").is_err());
+    fn issue_flags_reject_unknown_and_cloud_values() {
+        assert!(parse_cli(&["issue", "create", "T", "--column", "bogus"]).is_err());
+        assert!(parse_cli(&["issue", "create", "T", "--mode", "fast"]).is_err());
+        // Cloud issues are created by `bork cloud`, never by `--kind`.
+        assert!(parse_cli(&["issue", "create", "T", "--kind", "cloud"]).is_err());
     }
 
     #[test]
