@@ -111,6 +111,15 @@ fn detect_session_id(dir: &Path, before: &HashSet<String>) -> Option<String> {
     poll_for_new_session_id(before, || collect_session_ids(dir))
 }
 
+/// Pi's dir: `PI_CODING_AGENT_DIR` when set, else `~/.pi/agent`. Holds its
+/// sessions and the `extensions/` bork's status extension goes in.
+pub(crate) fn agent_dir() -> Option<PathBuf> {
+    match std::env::var("PI_CODING_AGENT_DIR") {
+        Ok(dir) => Some(PathBuf::from(dir)),
+        Err(_) => Some(crate::paths::home_dir()?.join(".pi").join("agent")),
+    }
+}
+
 /// Resolve Pi's session directory for a given working directory.
 /// Honors `PI_CODING_AGENT_SESSION_DIR` (flat dir) and `PI_CODING_AGENT_DIR`
 /// overrides, falling back to `~/.pi/agent/sessions/--<cwd>--/`.
@@ -119,16 +128,10 @@ pub(super) fn sessions_dir(project_root: &Path) -> Option<PathBuf> {
         return Some(PathBuf::from(dir));
     }
 
-    let root = if let Ok(dir) = std::env::var("PI_CODING_AGENT_DIR") {
-        PathBuf::from(dir)
-    } else {
-        let home = std::env::var("HOME").ok()?;
-        PathBuf::from(home).join(".pi").join("agent")
-    };
-
     let cwd = project_root.to_str()?;
     Some(
-        root.join("sessions")
+        agent_dir()?
+            .join("sessions")
             .join(format!("--{}--", cwd.replace('/', "-"))),
     )
 }

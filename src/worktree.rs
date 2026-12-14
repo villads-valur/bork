@@ -8,6 +8,7 @@ use anyhow::{bail, Context};
 
 use crate::agent_config;
 use crate::config;
+use crate::external::{git_stdout, run};
 use crate::types::{Column, Issue, IssueKind};
 
 /// Create a git worktree and register it with bork's state.json.
@@ -75,27 +76,14 @@ fn fetch_origin(main_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Run a git command in `dir` and return its trimmed stdout, or `None` if
-/// the command failed.
-fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = crate::external::git_command()
-        .args(args)
-        .current_dir(dir)
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
 /// Count commits the current branch is behind its upstream. Returns the
 /// upstream name and count, or `None` if there is no upstream or git fails.
 fn commits_behind_upstream(main_dir: &Path) -> Option<(String, u32)> {
     let upstream = git_stdout(main_dir, &["rev-parse", "--abbrev-ref", "@{upstream}"])
+        .ok()
         .filter(|name| !name.is_empty())?;
-    let behind = git_stdout(main_dir, &["rev-list", "HEAD..@{upstream}", "--count"])?
+    let behind = git_stdout(main_dir, &["rev-list", "HEAD..@{upstream}", "--count"])
+        .ok()?
         .parse()
         .ok()?;
     Some((upstream, behind))
@@ -489,7 +477,7 @@ fn delete_tree(path: &Path) -> std::io::Result<()> {
     let deleted = if std::fs::symlink_metadata(path)?.is_dir() {
         std::fs::remove_dir_all(path).or_else(|_| {
             // Read-only directories (Go's module cache) block their own removal.
-            let _ = Command::new("chmod").args(["-R", "u+w"]).arg(path).output();
+            let _ = run::stdout(Command::new("chmod").args(["-R", "u+w"]).arg(path));
             std::fs::remove_dir_all(path)
         })
     } else {
@@ -504,15 +492,12 @@ fn delete_tree(path: &Path) -> std::io::Result<()> {
 
 /// The same check `git worktree remove` makes.
 fn uncommitted_changes(worktree_path: &Path) -> Result<bool, String> {
-    let output = crate::external::git_command()
-        .args(["status", "--porcelain", "--ignore-submodules=none"])
-        .current_dir(worktree_path)
-        .output()
-        .map_err(|e| format!("failed to spawn git: {e}"))?;
-    if !output.status.success() {
-        return Err(first_stderr_line(&output.stderr));
-    }
-    Ok(!output.stdout.is_empty())
+    git_stdout(
+        worktree_path,
+        &["status", "--porcelain", "--ignore-submodules=none"],
+    )
+    .map(|changes| !changes.is_empty())
+    .map_err(|error| error.one_line())
 }
 
 /// `git worktree remove` refuses these too: a submodule's own commits live
@@ -549,25 +534,10 @@ fn worktree_record(main_dir: &Path, worktree_path: &Path) -> Result<PathBuf, Str
 }
 
 fn repair_worktree(main_dir: &Path, worktree_path: &Path) -> Result<(), String> {
-    let output = crate::external::git_command()
-        .args(["worktree", "repair"])
-        .arg(worktree_path)
-        .current_dir(main_dir)
-        .output()
-        .map_err(|e| format!("failed to spawn git: {e}"))?;
-    if !output.status.success() {
-        return Err(first_stderr_line(&output.stderr));
-    }
-    Ok(())
-}
-
-fn first_stderr_line(stderr: &[u8]) -> String {
-    String::from_utf8_lossy(stderr)
-        .lines()
-        .next()
-        .unwrap_or("git failed")
-        .trim()
-        .to_string()
+    let worktree = worktree_path.to_string_lossy();
+    git_stdout(main_dir, &["worktree", "repair", &worktree])
+        .map(drop)
+        .map_err(|error| error.one_line())
 }
 
 const MAX_PARALLEL: usize = 8;

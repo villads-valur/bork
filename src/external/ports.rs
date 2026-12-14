@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
-use crate::external::{mux, rex};
+use crate::external::{mux, rex, run, tmux};
 use crate::types::AgentKind;
 
 /// Result of polling listening ports across all agent sessions.
@@ -19,7 +19,7 @@ pub(crate) struct ProcessInfo {
 /// Detect listening TCP ports for each alive tmux session.
 ///
 /// Strategy:
-/// 1. `tmux list-panes -a` to get all pane PIDs grouped by session
+/// 1. `tmux::all_pane_pids` to get all pane PIDs grouped by session
 /// 2. `lsof -iTCP -sTCP:LISTEN -P -n -F pn` to get listening ports with PIDs
 /// 3. `ps -eo pid,ppid,comm` to build a process table (parents and names)
 /// 4. Drop listeners owned by an agent process (their own IDE/MCP bridges)
@@ -32,7 +32,8 @@ pub fn poll_listening_ports(sessions: &HashSet<String>) -> HashMap<String, Vec<u
         return rex_listening_ports(sessions);
     }
 
-    let session_panes = list_all_pane_pids(sessions);
+    let mut session_panes = tmux::all_pane_pids();
+    session_panes.retain(|session, _| sessions.contains(session));
     if session_panes.is_empty() {
         return HashMap::new();
     }
@@ -151,58 +152,12 @@ fn find_ancestor_session(
     }
 }
 
-/// Get all pane PIDs across all tmux sessions (one tmux call).
-/// Returns map: session_name -> [pane_pids]
-fn list_all_pane_pids(sessions: &HashSet<String>) -> HashMap<String, Vec<u32>> {
-    let output = Command::new("tmux")
-        .args(["list-panes", "-a", "-F", "#{session_name} #{pane_pid}"])
-        .output();
-
-    let Ok(output) = output else {
-        return HashMap::new();
-    };
-    if !output.status.success() {
-        return HashMap::new();
-    }
-
-    let mut result: HashMap<String, Vec<u32>> = HashMap::new();
-    for line in String::from_utf8_lossy(&output.stdout).lines() {
-        let mut parts = line.splitn(2, ' ');
-        let Some(session) = parts.next() else {
-            continue;
-        };
-        let Some(pid_str) = parts.next() else {
-            continue;
-        };
-
-        // Only include sessions we care about
-        if !sessions.contains(session) {
-            continue;
-        }
-
-        if let Ok(pid) = pid_str.parse::<u32>() {
-            result.entry(session.to_string()).or_default().push(pid);
-        }
-    }
-
-    result
-}
-
 /// Get all TCP ports in LISTEN state with their PIDs via lsof.
 /// Uses -F (field output) for reliable parsing.
 fn lsof_listening_ports() -> Vec<(u32, u16)> {
-    let output = Command::new("lsof")
-        .args(["-iTCP", "-sTCP:LISTEN", "-P", "-n", "-F", "pn"])
-        .output();
-
-    let Ok(output) = output else {
-        return Vec::new();
-    };
-    if !output.status.success() {
-        return Vec::new();
-    }
-
-    parse_lsof_field_output(&String::from_utf8_lossy(&output.stdout))
+    run::stdout(Command::new("lsof").args(["-iTCP", "-sTCP:LISTEN", "-P", "-n", "-F", "pn"]))
+        .map(|stdout| parse_lsof_field_output(&stdout))
+        .unwrap_or_default()
 }
 
 /// Parse lsof -F pn output.
@@ -241,16 +196,9 @@ fn extract_port_from_name(name: &str) -> Option<u16> {
 
 /// Build a PID -> (parent PID, command) table from `ps -eo pid,ppid,comm`.
 pub(crate) fn build_process_table() -> HashMap<u32, ProcessInfo> {
-    let output = Command::new("ps").args(["-eo", "pid,ppid,comm"]).output();
-
-    let Ok(output) = output else {
-        return HashMap::new();
-    };
-    if !output.status.success() {
-        return HashMap::new();
-    }
-
-    parse_ps_output(&String::from_utf8_lossy(&output.stdout))
+    run::stdout(Command::new("ps").args(["-eo", "pid,ppid,comm"]))
+        .map(|stdout| parse_ps_output(&stdout))
+        .unwrap_or_default()
 }
 
 /// Parse `ps -eo pid,ppid,comm` output (with header). `comm` is the last
