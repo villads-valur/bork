@@ -1,10 +1,14 @@
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 use anyhow::{bail, Context};
 
 use crate::agent_config;
 use crate::config;
+use crate::external::{git_stdout, run};
 use crate::types::{Column, Issue, IssueKind};
 
 /// Create a git worktree and register it with bork's state.json.
@@ -72,27 +76,14 @@ fn fetch_origin(main_dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Run a git command in `dir` and return its trimmed stdout, or `None` if
-/// the command failed.
-fn git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
-    let output = crate::external::git_command()
-        .args(args)
-        .current_dir(dir)
-        .stderr(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
 /// Count commits the current branch is behind its upstream. Returns the
 /// upstream name and count, or `None` if there is no upstream or git fails.
 fn commits_behind_upstream(main_dir: &Path) -> Option<(String, u32)> {
     let upstream = git_stdout(main_dir, &["rev-parse", "--abbrev-ref", "@{upstream}"])
+        .ok()
         .filter(|name| !name.is_empty())?;
-    let behind = git_stdout(main_dir, &["rev-list", "HEAD..@{upstream}", "--count"])?
+    let behind = git_stdout(main_dir, &["rev-list", "HEAD..@{upstream}", "--count"])
+        .ok()?
         .parse()
         .ok()?;
     Some((upstream, behind))
@@ -126,12 +117,10 @@ pub fn create_worktree_in(
     title: Option<&str>,
     base_branch: Option<&str>,
 ) -> anyhow::Result<WorktreeResult> {
-    let mut state = config::load_state(&config.project_root);
+    let state = config::load_state(&config.project_root);
 
-    if state
-        .issues
-        .iter()
-        .any(|i| i.id.eq_ignore_ascii_case(issue_id) && i.kind == IssueKind::Orchestrator)
+    if crate::ops::find_issue(&state.issues, issue_id)
+        .is_ok_and(|issue| issue.kind == IssueKind::Orchestrator)
     {
         bail!(
             "'{}' is an orchestrator issue; orchestrators run at the project root and have no worktree",
@@ -191,32 +180,42 @@ pub fn create_worktree_in(
         bail!("git worktree add failed");
     }
 
-    // Match case-insensitively: stored ids are lowercase but users may type
-    // e.g. `bork worktree BORK-1` or a Linear identifier like `VIL-123`.
-    if let Some(issue) = state
-        .issues
-        .iter_mut()
-        .find(|i| i.id.eq_ignore_ascii_case(issue_id))
-    {
-        issue.attach_worktree(worktree_dir.to_string());
-    } else if let Some(title) = title {
-        let agent_kind = agent_config::default_agent_for(config);
-        let issue = Issue {
-            worktree: Some(worktree_dir.to_string()),
-            agent_mode: crate::ops::default_agent_mode(config, agent_kind),
-            ..Issue::new(issue_id, title, Column::Todo, agent_kind)
-        };
-        state.issues.push(issue);
-    } else {
-        println!(
-            "Note: Issue '{}' not found in state.json. \
-             The worktree was created but not linked to an issue. \
-             Use --title to create the issue, or create it in the bork TUI.",
-            issue_id
-        );
-    }
-
-    config::save_state(&state, &config.project_root)?;
+    // On the state as it is now, not the copy loaded before the fetch and
+    // `git worktree add`, so writes made meanwhile aren't lost. `find_issue`
+    // ignores case: stored ids are lowercase but users may type e.g.
+    // `bork worktree BORK-1` or a Linear identifier like `VIL-123`.
+    crate::ops::with_state(&config.project_root, |state| {
+        if let Ok(issue) = crate::ops::find_issue_mut(&mut state.issues, issue_id) {
+            issue.attach_worktree(worktree_dir.to_string());
+        } else if state
+            .deleted_issues
+            .iter()
+            .any(|entry| crate::ops::same_issue_id(&entry.issue.id, issue_id))
+        {
+            // A second card with a deleted card's id would block its restore.
+            println!(
+                "Note: Issue '{}' is deleted. The worktree was created but not linked to an issue. \
+                 Restore it with `bork issue restore {}`.",
+                issue_id, issue_id
+            );
+        } else if let Some(title) = title {
+            let agent_kind = agent_config::default_agent_for(config);
+            let issue = Issue {
+                worktree: Some(worktree_dir.to_string()),
+                agent_mode: crate::ops::default_agent_mode(config, agent_kind),
+                ..Issue::new(issue_id, title, Column::Todo, agent_kind)
+            };
+            state.issues.push(issue);
+        } else {
+            println!(
+                "Note: Issue '{}' not found in state.json. \
+                 The worktree was created but not linked to an issue. \
+                 Use --title to create the issue, or create it in the bork TUI.",
+                issue_id
+            );
+        }
+        Ok(())
+    })?;
 
     Ok(WorktreeResult {
         worktree_dir,
@@ -267,7 +266,8 @@ pub enum Removal {
 }
 
 /// Remove `issue_id`'s worktree: save its plan, run the configured teardown
-/// script inside it, then `git worktree remove` it from main/.
+/// script inside it, then [`detach_worktree`] it from main/. The caller
+/// runs [`empty_trash`] afterwards.
 ///
 /// The plan is saved before the teardown can touch it, and a failed save
 /// stops a safe removal before the teardown runs. A forced removal past a
@@ -336,36 +336,15 @@ pub fn remove_worktree_in(
         .into());
     }
 
-    let worktree_arg = format!("../{}", worktree_dir);
-    let mut args = vec!["worktree", "remove", worktree_arg.as_str()];
-    if force {
-        args.push("--force");
-    }
-
-    let output = crate::external::git_command()
-        .args(&args)
-        .current_dir(&main_dir)
-        .output()
-        .context("Failed to run git worktree remove")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr)
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if stderr.is_empty() {
-            bail!(
-                "git worktree remove failed. The worktree may have uncommitted changes; re-run with --force to discard them."
-            );
+    match detach_worktree(&config.project_root, &main_dir, worktree_dir, force) {
+        Ok(()) => {}
+        Err(DetachError::Uncommitted) => {
+            return Err(ForceRequired::Uncommitted(format!(
+                "'{worktree_dir}' contains modified or untracked files, re-run with --force to discard them"
+            ))
+            .into());
         }
-        // git suggests a single --force only for modified or untracked files;
-        // a locked worktree asks for -f -f, which a force archive does not pass.
-        if !force && stderr.contains("use --force") {
-            return Err(ForceRequired::Uncommitted(stderr).into());
-        }
-        bail!("{stderr}");
+        Err(DetachError::Other(msg)) => bail!("{msg}"),
     }
 
     if let Some(error) = plan_error {
@@ -376,16 +355,210 @@ pub fn remove_worktree_in(
     })
 }
 
-/// Whether `git worktree remove --force` would discard anything in
-/// `worktree_path`. Assumes it would when git can't tell.
+/// Whether a forced removal would discard anything in `worktree_path`.
+/// Assumes it would when git can't tell.
 fn has_uncommitted_changes(worktree_path: &Path) -> bool {
-    crate::external::git_command()
-        .args(["status", "--porcelain"])
-        .current_dir(worktree_path)
-        .output()
-        .map_or(true, |output| {
-            !output.status.success() || !output.stdout.is_empty()
+    uncommitted_changes(worktree_path).unwrap_or(true)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DetachError {
+    Uncommitted,
+    Other(String),
+}
+
+impl From<String> for DetachError {
+    fn from(msg: String) -> Self {
+        DetachError::Other(msg)
+    }
+}
+
+/// Inside `.bork/` so the rename stays on one filesystem and no worktree
+/// scan sees the removed worktrees.
+fn trash_dir(project_root: &Path) -> PathBuf {
+    project_root.join(".bork").join("trash")
+}
+
+/// What `git worktree remove` does, minus deleting the files, so it takes
+/// the same time for a worktree of any size: check the worktree is clean
+/// (unless `discard_changes`, git's `--force`) and unlocked, move it into
+/// `.bork/trash/` and drop its record under `main/.git/worktrees/`. The
+/// caller runs [`empty_trash`] once it has reported the result.
+///
+/// The record is removed directly rather than with `git worktree prune`,
+/// which would also drop every other worktree git can't find (all of them,
+/// after the project folder was moved).
+pub(crate) fn detach_worktree(
+    project_root: &Path,
+    main_dir: &Path,
+    worktree: &str,
+    discard_changes: bool,
+) -> Result<(), DetachError> {
+    let worktree_path = project_root.join(worktree);
+    let removable_record = || -> Result<PathBuf, DetachError> {
+        if !discard_changes && uncommitted_changes(&worktree_path)? {
+            return Err(DetachError::Uncommitted);
+        }
+        let record = worktree_record(main_dir, &worktree_path)?;
+        if !discard_changes && holds_submodules(&record) {
+            return Err(
+                "contains submodules, remove it with `git worktree remove --force`"
+                    .to_string()
+                    .into(),
+            );
+        }
+        Ok(record)
+    };
+    let record = match removable_record() {
+        // Moving the project folder breaks the links between main/ and its
+        // worktrees, so repair this one and look again.
+        Err(DetachError::Other(first_err)) => {
+            repair_worktree(main_dir, &worktree_path).map_err(|_| first_err.clone())?;
+            removable_record().map_err(|err| match err {
+                DetachError::Uncommitted => err,
+                DetachError::Other(_) => DetachError::Other(first_err),
+            })?
+        }
+        checked => checked?,
+    };
+    if record.join("locked").exists() {
+        return Err("locked, run `git worktree unlock` first".to_string().into());
+    }
+
+    let trash = trash_dir(project_root);
+    std::fs::create_dir_all(&trash).map_err(|e| format!("couldn't create .bork/trash: {e}"))?;
+    static TRASH_SEQ: AtomicUsize = AtomicUsize::new(0);
+    let trashed = trash.join(format!(
+        "{worktree}.{}.{}.{}",
+        crate::app::unix_now(),
+        std::process::id(),
+        TRASH_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::rename(&worktree_path, &trashed).map_err(|e| format!("couldn't move it: {e}"))?;
+
+    if let Err(e) = std::fs::remove_dir_all(&record) {
+        // A leftover record is harmless and goes with the next
+        // `git worktree prune`.
+        config::append_error_log(
+            project_root,
+            &[format!(
+                "{worktree}: removed, but couldn't drop {}: {e}",
+                record.display()
+            )],
+        );
+    }
+    Ok(())
+}
+
+/// Delete everything in `.bork/trash/`, including what an interrupted
+/// earlier run left behind. Slow for big worktrees, so run it off the main
+/// thread and after the removal is reported.
+pub fn empty_trash(project_root: &Path) {
+    // One delete at a time: two walking the same tree fail each other.
+    static EMPTYING: Mutex<()> = Mutex::new(());
+    let _emptying = EMPTYING.lock().unwrap_or_else(|e| e.into_inner());
+
+    let Ok(entries) = std::fs::read_dir(trash_dir(project_root)) else {
+        return;
+    };
+    let paths: Vec<PathBuf> = entries.flatten().map(|entry| entry.path()).collect();
+    let errors: Vec<String> = parallel_map(&paths, |path| {
+        delete_tree(path)
+            .err()
+            .map(|e| format!("couldn't delete {}: {e}", path.display()))
+    })
+    .into_iter()
+    .flatten()
+    .collect();
+    config::append_error_log(project_root, &errors);
+}
+
+fn delete_tree(path: &Path) -> std::io::Result<()> {
+    let deleted = if std::fs::symlink_metadata(path)?.is_dir() {
+        std::fs::remove_dir_all(path).or_else(|_| {
+            // Read-only directories (Go's module cache) block their own removal.
+            let _ = run::stdout(Command::new("chmod").args(["-R", "u+w"]).arg(path));
+            std::fs::remove_dir_all(path)
         })
+    } else {
+        std::fs::remove_file(path)
+    };
+    match deleted {
+        // Another process's cleanup got there first.
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// The same check `git worktree remove` makes.
+fn uncommitted_changes(worktree_path: &Path) -> Result<bool, String> {
+    git_stdout(
+        worktree_path,
+        &["status", "--porcelain", "--ignore-submodules=none"],
+    )
+    .map(|changes| !changes.is_empty())
+    .map_err(|error| error.one_line())
+}
+
+/// `git worktree remove` refuses these too: a submodule's own commits live
+/// in the record and go with it.
+fn holds_submodules(record: &Path) -> bool {
+    std::fs::read_dir(record.join("modules")).is_ok_and(|mut entries| entries.next().is_some())
+}
+
+/// The directory under `main/.git/worktrees/` that the worktree's `.git`
+/// file points at. Anything else (an independent clone, a worktree of
+/// another repository) is refused: its branches may exist nowhere else.
+fn worktree_record(main_dir: &Path, worktree_path: &Path) -> Result<PathBuf, String> {
+    let not_ours = || "not a worktree of main/, remove it by hand".to_string();
+    let dot_git = std::fs::read_to_string(worktree_path.join(".git")).map_err(|_| not_ours())?;
+    let gitdir = dot_git
+        .lines()
+        .find_map(|line| line.strip_prefix("gitdir:"))
+        .map(str::trim)
+        .ok_or_else(not_ours)?;
+    // `worktree.useRelativePaths` stores it relative to the worktree.
+    let record = worktree_path
+        .join(gitdir)
+        .canonicalize()
+        .map_err(|_| not_ours())?;
+    let records = main_dir
+        .join(".git")
+        .join("worktrees")
+        .canonicalize()
+        .map_err(|_| not_ours())?;
+    if record.parent() != Some(records.as_path()) {
+        return Err(not_ours());
+    }
+    Ok(record)
+}
+
+fn repair_worktree(main_dir: &Path, worktree_path: &Path) -> Result<(), String> {
+    let worktree = worktree_path.to_string_lossy();
+    git_stdout(main_dir, &["worktree", "repair", &worktree])
+        .map(drop)
+        .map_err(|error| error.one_line())
+}
+
+const MAX_PARALLEL: usize = 8;
+
+/// `items.iter().map(f)` on up to `MAX_PARALLEL` threads, in input order.
+pub(crate) fn parallel_map<T: Sync, R: Send>(items: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    if items.len() <= 1 {
+        return items.iter().map(f).collect();
+    }
+    let f = &f;
+    let chunk_size = items.len().div_ceil(MAX_PARALLEL);
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = items
+            .chunks(chunk_size)
+            .map(|chunk| scope.spawn(move || chunk.iter().map(f).collect::<Vec<R>>()))
+            .collect();
+        workers
+            .into_iter()
+            .flat_map(|worker| worker.join().expect("worker panicked"))
+            .collect()
+    })
 }
 
 #[cfg(test)]
@@ -472,28 +645,8 @@ mod tests {
 
     fn test_config(project: &Path) -> config::AppConfig {
         config::AppConfig {
-            project_name: "bork".into(),
             project_root: project.to_path_buf(),
-            agent_kind: crate::types::AgentKind::OpenCode,
-            agent_mode: None,
-            default_prompt: None,
-            review_prompt: None,
-            stack_review_prompt: None,
-            orchestrator_prompt: None,
-            setup_script: None,
-            teardown_script: None,
-            base_branch: "main".to_string(),
-            base_fetch_interval_secs: 900,
-            done_session_ttl: 300,
-            debug: false,
-            auto_import_reviews: true,
-            auto_import_authored_prs: true,
-            agents_allowlist: None,
-            prune_threshold: crate::config::DEFAULT_PRUNE_THRESHOLD,
-            auto_prune_check_interval: crate::config::DEFAULT_AUTO_PRUNE_CHECK_INTERVAL,
-            keep_deleted_days: crate::config::DEFAULT_KEEP_DELETED_DAYS,
-            cloud_agents: false,
-            agent_launch: std::collections::HashMap::new(),
+            ..crate::test_support::test_config()
         }
     }
 
@@ -550,6 +703,22 @@ mod tests {
         assert_eq!(issue.title, "New feature");
         assert_eq!(issue.worktree, Some("bork-2-new-feature".to_string()));
         assert_eq!(issue.column, Column::Todo);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_worktree_with_title_does_not_reuse_a_deleted_issues_id() {
+        let (tmp, project, cfg) = setup_test_project();
+        crate::ops::delete_issue(&project, "bork-1").unwrap();
+
+        let result = create_worktree_in(&cfg, "bork-1", Some("again"), Some("Again"), None);
+        assert!(result.is_ok(), "run_worktree failed: {:?}", result.err());
+
+        let state = config::load_state(&cfg.project_root);
+        assert!(state.issues.iter().all(|i| i.id != "bork-1"));
+        assert_eq!(state.deleted_issues.len(), 1);
+        crate::ops::restore_issue(&project, "bork-1").unwrap();
 
         let _ = fs::remove_dir_all(&tmp);
     }
@@ -829,8 +998,8 @@ mod tests {
         ));
         let message = err.to_string();
         assert!(
-            message.starts_with("fatal: ") && message.contains("untracked files"),
-            "expected git's diagnostic first: {message}"
+            message.contains("untracked files") && message.contains("--force"),
+            "expected the reason and the way past it: {message}"
         );
         assert!(project.join("bork-1-fix-bug").exists());
 

@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -28,15 +28,7 @@ pub fn global_config_dir() -> PathBuf {
 
 #[cfg(not(test))]
 fn dirs_path() -> PathBuf {
-    if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
-        return PathBuf::from(dir);
-    }
-    if let Some(home) = home_dir() {
-        return home.join(".config");
-    }
-    // Fallback: $HOME and $XDG_CONFIG_HOME both unset (broken environment).
-    // Creates config relative to cwd, which is non-ideal but avoids a hard error.
-    PathBuf::from(".config")
+    crate::paths::xdg_config_home()
 }
 
 // Tests never read XDG_CONFIG_HOME or HOME: a developer's exported value
@@ -69,11 +61,6 @@ pub(crate) fn with_test_config_home(dir: &Path, test: impl FnOnce()) {
     *TEST_CONFIG_HOME.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-#[cfg(not(test))]
-fn home_dir() -> Option<PathBuf> {
-    std::env::var("HOME").ok().map(PathBuf::from)
-}
-
 fn global_config_path() -> PathBuf {
     global_config_dir().join("projects.json")
 }
@@ -104,20 +91,7 @@ pub fn save_global_config(config: &GlobalConfig) -> anyhow::Result<()> {
 fn lock_config_file() -> Option<File> {
     let dir = global_config_dir();
     let _ = fs::create_dir_all(&dir);
-    let lock_path = dir.join("projects.lock");
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .ok()?;
-    let fd = std::os::unix::io::AsRawFd::as_raw_fd(&file);
-    let ret = unsafe { libc::flock(fd, libc::LOCK_EX) };
-    if ret != 0 {
-        return None;
-    }
-    Some(file)
+    crate::config::lock_exclusive(&dir.join("projects.lock")).ok()
 }
 
 pub(crate) fn normalize_path(path: &Path) -> PathBuf {
@@ -326,6 +300,21 @@ pub(crate) mod tests {
         with_test_config_home(&dir, test);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Rex's palette (`rex_board.lua`) reads these keys from
+    /// `bork project list --json`.
+    #[test]
+    fn project_json_keeps_the_keys_the_rex_palette_reads() {
+        let entry = ProjectEntry {
+            name: "bork".into(),
+            path: PathBuf::from("/code/bork"),
+            label: Some("Bork".into()),
+        };
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["name"], "bork");
+        assert_eq!(json["path"], "/code/bork");
+        assert_eq!(json["label"], "Bork");
     }
 
     fn make_temp_dir(name: &str) -> PathBuf {

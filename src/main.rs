@@ -2,6 +2,7 @@ mod agent_config;
 mod app;
 mod attention;
 mod backup;
+mod clock;
 mod cloud;
 mod config;
 mod dialog_state;
@@ -15,9 +16,14 @@ mod input;
 mod issue_plan;
 mod lock;
 mod ops;
+mod paths;
 mod prune;
 mod review_import;
+mod rex_sync;
 mod stack;
+#[cfg(test)]
+mod test_support;
+mod text;
 mod toml_lite;
 mod types;
 mod ui;
@@ -59,7 +65,7 @@ use app::{App, InputMode, Project, ProjectId};
 use global_config::ReloadResult;
 use handler::{ActionResult, PostAction};
 use input::map_key_to_action;
-use types::{AgentKind, AgentMode, AgentStatusInfo, Column, IssueKind};
+use types::{parse_agent_kind, AgentKind, AgentMode, AgentStatusInfo, Column, IssueKind};
 
 use external::git::{GitPollResult, GitPoller, GitStatusPool, PollClass};
 use external::linear::LinearPollResult;
@@ -96,7 +102,6 @@ const KITTY_KEYBOARD_FLAGS: KeyboardEnhancementFlags =
     KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
 
 const TICK_RATE: Duration = Duration::from_millis(50);
-const TMUX_POLL_INTERVAL: Duration = Duration::from_secs(2);
 const AGENT_STATUS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 /// Base git poll cadence. Hot (in-progress) worktrees refresh every cycle;
 /// cold worktrees refresh on a slower multiple (see `git::PollClass`).
@@ -147,11 +152,11 @@ fn spawn_tmux_session_worker(
 
     thread::spawn(move || loop {
         wait_while_suspended(&suspended);
-        let sessions = external::tmux::list_sessions();
+        let sessions = external::mux::list_sessions();
         if tx.send(sessions).is_err() {
             break;
         }
-        if !sleep_with_wake(&wake_rx, TMUX_POLL_INTERVAL) {
+        if !sleep_with_wake(&wake_rx, external::mux::session_poll_interval()) {
             break;
         }
     });
@@ -171,7 +176,8 @@ fn spawn_agent_status_worker(
         let mut cache = AgentStatusCache::default();
         loop {
             wait_while_suspended(&suspended);
-            let agent_statuses = cache.read(&status_dir);
+            let mut agent_statuses = cache.read(&status_dir);
+            external::mux::overlay_native_statuses(&mut agent_statuses);
             if tx.send(agent_statuses).is_err() {
                 break;
             }
@@ -500,14 +506,9 @@ fn spawn_pr_poll_worker(
 ) -> mpsc::Receiver<PrPollResult> {
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || {
-        let remote = StdCommand::new("git")
-            .args(["config", "--get", "remote.origin.url"])
-            .current_dir(&main_worktree)
-            .output()
-            .ok()
-            .filter(|output| output.status.success())
-            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-            .unwrap_or_default();
+        let remote =
+            external::git_stdout(&main_worktree, &["config", "--get", "remote.origin.url"])
+                .unwrap_or_default();
         let cache_path = main_worktree
             .parent()
             .unwrap_or(&main_worktree)
@@ -678,7 +679,7 @@ enum Command {
         agent: AgentKind,
     },
 
-    /// Install agent status hooks (OpenCode/Pi plugins + Claude Code/Codex hooks)
+    /// Install agent status hooks (OpenCode/Pi plugins + Claude Code/Codex hooks) and the Rex Ctrl+q binding
     Install,
 
     /// Remove agent status hooks
@@ -813,7 +814,11 @@ enum BackupCommand {
 #[derive(Subcommand)]
 enum ProjectCommand {
     /// List all registered projects
-    List,
+    List {
+        /// Print the registry as JSON: name, path and (when renamed) label
+        #[arg(long)]
+        json: bool,
+    },
 
     /// Register a project (defaults to current directory)
     Add {
@@ -870,8 +875,8 @@ enum IssueCommand {
         #[arg(long)]
         json: bool,
 
-        /// Filter by column (todo, in-progress, code-review, done)
-        #[arg(long, value_parser = parse_column)]
+        /// Filter by column
+        #[arg(long, value_enum, ignore_case = true)]
         column: Option<Column>,
 
         /// Show only issues linked to this issue id (its connected component)
@@ -888,17 +893,17 @@ enum IssueCommand {
         /// Issue title
         title: String,
 
-        /// Column to place in (todo, in-progress, code-review, done)
-        #[arg(long, value_parser = parse_column)]
+        /// Column to place in
+        #[arg(long, value_enum, ignore_case = true)]
         column: Option<Column>,
 
         /// Agent kind (opencode, claude, codex, pi)
         #[arg(long, value_parser = parse_agent_kind)]
         agent: Option<AgentKind>,
 
-        /// Agent mode (plan, build, yolo). Defaults to the configured default_mode,
+        /// Agent mode. Defaults to the configured default_mode,
         /// else yolo (claude/codex) or build.
-        #[arg(long, value_parser = parse_agent_mode)]
+        #[arg(long, value_enum, ignore_case = true)]
         mode: Option<AgentMode>,
 
         /// Prompt text for the agent
@@ -909,8 +914,8 @@ enum IssueCommand {
         #[arg(long)]
         model: Option<String>,
 
-        /// Issue kind (agentic, todo, orchestrator)
-        #[arg(long, value_parser = parse_issue_kind)]
+        /// Issue kind
+        #[arg(long, value_enum, ignore_case = true)]
         kind: Option<IssueKind>,
     },
 
@@ -927,9 +932,9 @@ enum IssueCommand {
         #[arg(long, value_parser = parse_agent_kind)]
         agent: Option<AgentKind>,
 
-        /// Agent mode (plan, build, yolo). Defaults to the configured default_mode,
+        /// Agent mode. Defaults to the configured default_mode,
         /// else yolo (claude/codex) or build.
-        #[arg(long, value_parser = parse_agent_mode)]
+        #[arg(long, value_enum, ignore_case = true)]
         mode: Option<AgentMode>,
 
         /// Model passed to the agent's --model flag (e.g. sonnet). Not supported by opencode.
@@ -971,16 +976,16 @@ enum IssueCommand {
         #[arg(long)]
         title: Option<String>,
 
-        /// Move to column (todo, in-progress, code-review, done)
-        #[arg(long, value_parser = parse_column)]
+        /// Move to column
+        #[arg(long, value_enum, ignore_case = true)]
         column: Option<Column>,
 
         /// Change agent kind (opencode, claude, codex, pi)
         #[arg(long, value_parser = parse_agent_kind)]
         agent: Option<AgentKind>,
 
-        /// Change agent mode (plan, build, yolo)
-        #[arg(long, value_parser = parse_agent_mode)]
+        /// Change agent mode
+        #[arg(long, value_enum, ignore_case = true)]
         mode: Option<AgentMode>,
 
         /// Update prompt text (empty string clears it)
@@ -991,8 +996,8 @@ enum IssueCommand {
         #[arg(long)]
         model: Option<String>,
 
-        /// Change issue kind (agentic, todo, orchestrator)
-        #[arg(long, value_parser = parse_issue_kind)]
+        /// Change issue kind
+        #[arg(long, value_enum, ignore_case = true)]
         kind: Option<IssueKind>,
 
         /// Attach an existing agent session id so the next launch resumes it
@@ -1071,8 +1076,8 @@ enum IssueCommand {
         #[arg(long)]
         linked: Option<String>,
 
-        /// Target column (todo, in-progress, code-review, done)
-        #[arg(long, value_parser = parse_column)]
+        /// Target column
+        #[arg(long, value_enum, ignore_case = true)]
         to: Option<Column>,
     },
 }
@@ -1164,50 +1169,6 @@ enum IntegrationCommand {
     },
 }
 
-fn parse_column(s: &str) -> Result<Column, String> {
-    match s.to_lowercase().as_str() {
-        "todo" | "to-do" | "to_do" => Ok(Column::Todo),
-        "in-progress" | "in_progress" | "inprogress" => Ok(Column::InProgress),
-        "code-review" | "code_review" | "codereview" | "review" => Ok(Column::CodeReview),
-        "done" => Ok(Column::Done),
-        _ => Err(format!(
-            "Unknown column '{}'. Options: todo, in-progress, code-review, done",
-            s
-        )),
-    }
-}
-
-fn parse_agent_kind(s: &str) -> Result<AgentKind, String> {
-    AgentKind::parse(s).ok_or_else(|| {
-        format!(
-            "Unknown agent '{}'. Options: {}",
-            s,
-            external::agent::display_names_csv()
-        )
-    })
-}
-
-fn parse_agent_mode(s: &str) -> Result<AgentMode, String> {
-    match s.to_lowercase().as_str() {
-        "plan" => Ok(AgentMode::Plan),
-        "build" => Ok(AgentMode::Build),
-        "yolo" => Ok(AgentMode::Yolo),
-        _ => Err(format!("Unknown mode '{}'. Options: plan, build, yolo", s)),
-    }
-}
-
-fn parse_issue_kind(s: &str) -> Result<IssueKind, String> {
-    match s.to_lowercase().as_str() {
-        "agentic" => Ok(IssueKind::Agentic),
-        "todo" | "non-agentic" | "nonagentic" => Ok(IssueKind::NonAgentic),
-        "orchestrator" | "orch" | "planner" => Ok(IssueKind::Orchestrator),
-        _ => Err(format!(
-            "Unknown issue kind '{}'. Options: agentic, todo, orchestrator",
-            s
-        )),
-    }
-}
-
 fn main() -> anyhow::Result<()> {
     let command = apply_agents_help(Cli::command(), &agents_start_here());
     let matches = command.get_matches();
@@ -1282,32 +1243,32 @@ fn run_prune_command(
     force: bool,
 ) -> anyhow::Result<()> {
     use crate::prune::{
-        apply_outcome_to_issues, execute_removals, partition_selection, PruneAction,
-        PruneCandidate, RemoveOutcome,
+        apply_outcome_to_issues, discover_worktree_names, execute_removals, partition_selection,
+        worktree_statuses, PruneAction, PruneCandidate, RemoveOutcome,
     };
     use std::collections::HashSet;
     use std::io::Write;
 
     let config = config::load_config();
-    let mut state = config::load_state(&config.project_root);
+    let state = config::load_state(&config.project_root);
 
-    let poll = external::git::poll_all_worktrees(&config.project_root, &HashSet::new());
+    let names = discover_worktree_names(&config.project_root);
+    let statuses = worktree_statuses(&config.project_root, &names);
+    let sessions = external::mux::list_sessions();
 
-    let mut candidates: Vec<PruneCandidate> = poll
-        .branches
-        .keys()
-        .filter(|n| n.as_str() != "main")
+    let mut candidates: Vec<PruneCandidate> = names
+        .into_iter()
         .map(|name| {
             let issue = state
                 .issues
                 .iter()
                 .find(|i| i.worktree.as_deref() == Some(name.as_str()));
-            // The CLI can't see tmux sessions, so session_alive is false;
-            // git's dirty refusal still protects in-flight work.
-            PruneCandidate::new(name.clone(), poll.statuses.get(name).cloned(), issue, false)
+            let session_alive =
+                issue.is_some_and(|i| sessions.contains(&i.session_name(&config.project_name)));
+            let status = statuses.get(&name).cloned();
+            PruneCandidate::new(name, status, issue, session_alive)
         })
         .collect();
-    candidates.sort_by(|a, b| a.worktree.cmp(&b.worktree));
 
     if candidates.is_empty() {
         println!("No prunable worktrees found.");
@@ -1330,9 +1291,17 @@ fn run_prune_command(
             PruneAction::Remove => "[remove]",
             PruneAction::Keep => "[keep]  ",
         };
-        let dirty = if c.is_dirty() { " (dirty)" } else { "" };
+        let note = if c.is_dirty() {
+            " (dirty)"
+        } else if c.status.is_none() {
+            " (git can't read it)"
+        } else if c.session_alive {
+            " (session running)"
+        } else {
+            ""
+        };
         let issue = c.issue_id.as_deref().unwrap_or("(orphan)");
-        println!("  {marker} {:<32}  {issue}{dirty}", c.worktree);
+        println!("  {marker} {:<32}  {issue}{note}", c.worktree);
     }
 
     let (to_remove, dirty_names) = partition_selection(&candidates);
@@ -1385,11 +1354,16 @@ fn run_prune_command(
     }
 
     let now = app::unix_now();
-    apply_outcome_to_issues(&mut state.issues, &outcome, now);
-    state.last_prune_at = Some(now);
-    config::save_state(&state, &config.project_root)?;
+    // On the state as it is now, not the copy loaded before the prompt and
+    // the removals, so writes made meanwhile aren't lost.
+    ops::with_state(&config.project_root, |state| {
+        apply_outcome_to_issues(&mut state.issues, &outcome, now);
+        state.last_prune_at = Some(now);
+        Ok(())
+    })?;
 
     println!("\nDone. Pruned {} worktree(s).", outcome.removed_count());
+    worktree::empty_trash(&config.project_root);
     let plan_not_saved = outcome.plan_not_saved();
     if !plan_not_saved.is_empty() {
         anyhow::bail!(
@@ -1569,10 +1543,12 @@ fn format_size(bytes: u64) -> String {
 
 fn run_project_command(command: ProjectCommand) -> anyhow::Result<()> {
     match command {
-        ProjectCommand::List => {
+        ProjectCommand::List { json } => {
             global_config::prune_stale_projects();
             let projects = global_config::list_projects();
-            if projects.is_empty() {
+            if json {
+                println!("{}", serde_json::to_string_pretty(&projects)?);
+            } else if projects.is_empty() {
                 println!("No projects registered.");
                 println!("Run 'bork init' or 'bork project add' to register a project.");
             } else {
@@ -1623,132 +1599,37 @@ fn run_project_command(command: ProjectCommand) -> anyhow::Result<()> {
     }
 }
 
-/// Settable scalar config keys and their value kinds, used by `bork config`
-/// for validation and display. Dotted `[agent.*]` keys are intentionally
-/// excluded; edit those by hand.
-#[derive(Clone, Copy)]
-enum ConfigKeyKind {
-    Bool,
-    U64,
-    Str,
-    Agent,
-    Mode,
-}
-
-const CONFIG_KEYS: &[(&str, ConfigKeyKind)] = &[
-    ("auto_import_reviews", ConfigKeyKind::Bool),
-    ("auto_import_authored_prs", ConfigKeyKind::Bool),
-    ("debug", ConfigKeyKind::Bool),
-    ("done_session_ttl", ConfigKeyKind::U64),
-    ("keep_deleted_days", ConfigKeyKind::U64),
-    ("agent_kind", ConfigKeyKind::Agent),
-    ("agent_mode", ConfigKeyKind::Mode),
-    ("default_prompt", ConfigKeyKind::Str),
-    ("review_prompt", ConfigKeyKind::Str),
-    ("stack_review_prompt", ConfigKeyKind::Str),
-    ("orchestrator_prompt", ConfigKeyKind::Str),
-];
-
-fn config_key_kind(key: &str) -> Option<ConfigKeyKind> {
-    CONFIG_KEYS
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, kind)| *kind)
-}
-
-/// Validate `value` against `kind` and return the TOML literal to write.
-fn toml_literal_for(kind: ConfigKeyKind, value: &str) -> anyhow::Result<String> {
-    match kind {
-        ConfigKeyKind::Bool => match value {
-            "true" | "false" => Ok(value.to_string()),
-            _ => anyhow::bail!("expected 'true' or 'false', got '{}'", value),
-        },
-        ConfigKeyKind::U64 => {
-            value
-                .parse::<u64>()
-                .map_err(|_| anyhow::anyhow!("expected a non-negative integer, got '{}'", value))?;
-            Ok(value.to_string())
-        }
-        ConfigKeyKind::Agent => match AgentKind::parse(value) {
-            Some(_) => Ok(format!("\"{}\"", value)),
-            None => anyhow::bail!("unknown agent '{}'", value),
-        },
-        ConfigKeyKind::Mode => match AgentMode::parse(value) {
-            Some(mode) => Ok(format!("\"{}\"", mode)),
-            None => anyhow::bail!("unknown mode '{}' (expected plan, build, or yolo)", value),
-        },
-        ConfigKeyKind::Str => {
-            // toml_lite is line-based: raw newlines inside a quoted string
-            // corrupt the value on read-back, so escape control chars too
-            // (the reader understands \n, \r, and \t).
-            let escaped = value
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('\n', "\\n")
-                .replace('\r', "\\r")
-                .replace('\t', "\\t");
-            Ok(format!("\"{}\"", escaped))
-        }
-    }
-}
-
-/// Resolve the value of a config key from a materialized `AppConfig`.
-fn resolved_config_value(config: &config::AppConfig, key: &str) -> Option<String> {
-    match key {
-        "auto_import_reviews" => Some(config.auto_import_reviews.to_string()),
-        "auto_import_authored_prs" => Some(config.auto_import_authored_prs.to_string()),
-        "debug" => Some(config.debug.to_string()),
-        "done_session_ttl" => Some(config.done_session_ttl.to_string()),
-        "keep_deleted_days" => Some(config.keep_deleted_days.to_string()),
-        "agent_kind" => Some(config.agent_kind.to_string()),
-        "agent_mode" => Some(
-            ops::default_agent_mode(config, agent_config::default_agent_for(config)).to_string(),
-        ),
-        "default_prompt" => Some(config.default_prompt.clone().unwrap_or_default()),
-        "review_prompt" => Some(config.review_prompt.clone().unwrap_or_default()),
-        "stack_review_prompt" => Some(config.stack_review_prompt.clone().unwrap_or_default()),
-        "orchestrator_prompt" => Some(config.orchestrator_prompt.clone().unwrap_or_default()),
-        _ => None,
-    }
-}
-
+/// `bork config`: every key comes from `config::CONFIG_KEYS`.
 fn run_config_command(command: ConfigCommand) -> anyhow::Result<()> {
     let project_root = config::find_project_root();
     let config = config::load_config_from(&project_root);
 
     match command {
         ConfigCommand::List => {
-            for (key, _) in CONFIG_KEYS {
-                let value = resolved_config_value(&config, key).unwrap_or_default();
-                println!("{} = {}", key, value);
+            for key in config::CONFIG_KEYS {
+                println!("{} = {}", key.name, key.display(&config));
             }
             Ok(())
         }
         ConfigCommand::Get { key } => {
-            let Some(value) = resolved_config_value(&config, &key) else {
-                anyhow::bail!("unknown config key '{}'", key);
-            };
-            println!("{}", value);
+            let key = require_config_key(&key)?;
+            println!("{}", key.display(&config));
             Ok(())
         }
         ConfigCommand::Set { key, value, global } => {
-            let Some(kind) = config_key_kind(&key) else {
-                anyhow::bail!(
-                    "unknown config key '{}'. Settable keys: {}",
-                    key,
-                    CONFIG_KEYS
-                        .iter()
-                        .map(|(k, _)| *k)
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                );
-            };
-            let literal = toml_literal_for(kind, &value)?;
-            let path = config::set_config_value(&project_root, global, &key, &literal)?;
-            println!("Set {} = {} in {}", key, literal, path.display());
+            let key = require_config_key(&key)?;
+            let (path, literal) = config::set_config_value(&project_root, global, key, &value)?;
+            println!("Set {} = {} in {}", key.name, literal, path.display());
             Ok(())
         }
     }
+}
+
+fn require_config_key(name: &str) -> anyhow::Result<&'static config::ConfigKey> {
+    config::find_config_key(name).ok_or_else(|| {
+        let names: Vec<&str> = config::CONFIG_KEYS.iter().map(|key| key.name).collect();
+        anyhow::anyhow!("unknown config key '{name}'. Keys: {}", names.join(", "))
+    })
 }
 
 /// Purge deleted issues past `keep_deleted_days`. Best effort: a failure is a
@@ -1777,6 +1658,9 @@ fn load_state_for_tui(project_root: &Path) -> config::AppState {
             &[format!("Couldn't purge old deleted issues: {e:#}")],
         );
     }
+    // Quitting can cut a removal's delete short.
+    let root = project_root.to_path_buf();
+    std::thread::spawn(move || worktree::empty_trash(&root));
     config::load_state(project_root)
 }
 
@@ -1982,7 +1866,8 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
                     let Some(column) = args.pop() else {
                         anyhow::bail!("provide a target column or --to <column>");
                     };
-                    parse_column(&column).map_err(|err| anyhow::anyhow!(err))?
+                    types::parse_value_enum(&column)
+                        .map_err(|err| anyhow::anyhow!("target column: {err}"))?
                 }
             };
             let ids = args;
@@ -2129,7 +2014,6 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
         Some(result.worktree_dir)
     };
 
-    let launched_agent = issue.agent_kind;
     let outcome = external::agent::launch_session(&issue, &config)
         .map_err(|e| anyhow::anyhow!("Failed to launch agent: {e}"))?;
 
@@ -2140,47 +2024,24 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
     let link_target = opts
         .link
         .or_else(session_issue_id)
-        .filter(|id| !id.is_empty() && !id.eq_ignore_ascii_case(&issue.id));
+        .filter(|id| !id.is_empty() && !ops::same_issue_id(id, &issue.id));
 
-    // Reload state so we don't clobber concurrent updates that happened during launch
-    let mut state = config::load_state(project_root);
-    if let Some(saved) = state.issues.iter_mut().find(|i| i.id == issue.id) {
-        if saved.column == Column::Todo {
-            saved.column = Column::InProgress;
-        }
-        saved.record_launch(
-            issue.kind,
-            launched_agent,
-            outcome.agent_session_id,
-            outcome.setup_ran,
+    let linked_to = ops::record_start(
+        project_root,
+        &issue,
+        outcome.agent_session_id,
+        outcome.setup_ran,
+        link_target.as_deref(),
+    )?;
+
+    // An env-derived target missing here means a cross-project spawn: skip
+    // quietly. An explicit --link miss is a user error worth noting.
+    if let (None, Some(target), true) = (&linked_to, &link_target, explicit_link) {
+        eprintln!(
+            "Warning: --link target '{}' not found in this project; issue not linked",
+            target
         );
     }
-    config::save_state(&state, project_root)?;
-
-    let linked_to = link_target.and_then(|target| {
-        let target_exists = state
-            .issues
-            .iter()
-            .any(|i| i.id.eq_ignore_ascii_case(&target));
-        if !target_exists {
-            // An env-derived target missing here means a cross-project spawn:
-            // skip quietly. An explicit --link miss is a user error worth noting.
-            if explicit_link {
-                eprintln!(
-                    "Warning: --link target '{}' not found in this project; issue not linked",
-                    target
-                );
-            }
-            return None;
-        }
-        match ops::link_issues(project_root, &issue.id, &target) {
-            Ok((_, other)) => Some(other),
-            Err(e) => {
-                eprintln!("Warning: failed to link {} to {}: {}", issue.id, target, e);
-                None
-            }
-        }
-    });
 
     Ok(StartIssueReport {
         issue_id: issue.id,
@@ -2324,6 +2185,7 @@ fn spawn_shared_workers() -> SharedWorkers {
     let poll_suspended = Arc::new(AtomicBool::new(false));
 
     let (tmux_wake_tx, tmux_wake_rx) = mpsc::channel::<()>();
+    external::mux::watch_sessions(tmux_wake_tx.clone(), poll_suspended.clone());
     let tmux_rx = spawn_tmux_session_worker(poll_suspended.clone(), tmux_wake_rx);
 
     let port_sessions = Arc::new(Mutex::new(HashSet::<String>::new()));
@@ -2621,7 +2483,13 @@ fn drain_project_workers(
 
     // --- Git status ---
     let mut git_data_changed = false;
-    while let Ok(git_result) = workers.git_rx.try_recv() {
+    while let Ok(mut git_result) = workers.git_rx.try_recv() {
+        // A poll that started before a prune or archive still lists the
+        // worktrees it removed, and would hand them back to their issues.
+        let project_root = &project.config.project_root;
+        git_result
+            .branches
+            .retain(|worktree, _| project_root.join(worktree).is_dir());
         let live = &mut project.live;
         // The first poll must always register (sets git_poll_done) even
         // when the data matches the empty default.
@@ -2764,7 +2632,13 @@ fn spawn_activity_poller(
             wait_while_suspended(&suspended);
             let statuses = projects
                 .iter()
-                .map(|(id, root)| (id.clone(), cache.read(&config::agent_status_dir(root))))
+                .map(|(id, root)| {
+                    let mut statuses = cache.read(&config::agent_status_dir(root));
+                    // Same view as the focused project's status worker, so
+                    // a project's sidebar dot matches its board.
+                    external::mux::overlay_native_statuses(&mut statuses);
+                    (id.clone(), statuses)
+                })
                 .collect();
             if tx.send(statuses).is_err() {
                 break;
@@ -2782,11 +2656,24 @@ fn spawn_activity_poller(
 /// would outlive bork and leave both behind (the backup folder is often a
 /// synced one, like iCloud Drive).
 fn finish_backup_before_quit(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) {
-    use backup::schedule::{quit_step, QuitStep, FINISHING_BACKUP};
+    let mut shown = false;
+    wait_for_backup_before_quit(|| {
+        if !shown {
+            shown = true;
+            app.busy_count += 1;
+            app.set_message(backup::schedule::FINISHING_BACKUP);
+        }
+        app.spinner_tick = app.spinner_tick.wrapping_add(1);
+        // The terminal may already be gone (SIGHUP); keep waiting anyway.
+        let _ = terminal.draw(|frame| ui::render(frame, app));
+    });
+}
+
+fn wait_for_backup_before_quit(mut on_wait: impl FnMut()) {
+    use backup::schedule::{quit_step, QuitStep};
 
     backup::stop_new_runs();
     let started = std::time::Instant::now();
-    let mut shown = false;
     loop {
         match quit_step(backup::in_flight(), started.elapsed()) {
             QuitStep::Exit => return,
@@ -2796,19 +2683,20 @@ fn finish_backup_before_quit(terminal: &mut Terminal<CrosstermBackend<io::Stdout
             }
             QuitStep::Wait => {}
         }
-        if !shown {
-            shown = true;
-            app.busy_count += 1;
-            app.set_message(FINISHING_BACKUP);
-        }
-        app.spinner_tick = app.spinner_tick.wrapping_add(1);
-        // The terminal may already be gone (SIGHUP); keep waiting anyway.
-        let _ = terminal.draw(|frame| ui::render(frame, app));
+        on_wait();
         // A plain sleep, not `event::poll`: after a hangup (SIGHUP) crossterm
-        // can block in its tty read and never get back to the deadline.
+        // spins in its tty read and never gets back to the deadline.
         // Input is ignored while finishing anyway.
         thread::sleep(TICK_RATE);
     }
+}
+
+/// For `lock::spawn_signal_watchdog`. Skips the state flush: the event loop
+/// owns the app and already flushes every tick.
+fn exit_stuck_tui(lock_root: &Path) -> ! {
+    wait_for_backup_before_quit(|| {});
+    external::rex::forget_board_session(lock_root);
+    std::process::exit(1);
 }
 
 fn run_tui() -> anyhow::Result<()> {
@@ -2838,23 +2726,30 @@ fn run_tui() -> anyhow::Result<()> {
         config::ensure_agent_status_dir(&config.project_root);
     }
 
-    // Tmux auto-wrap: use a dedicated session name that can't collide with project names
-    match external::tmux::ensure_bork_session(external::tmux::BORK_TUI_SESSION)? {
-        external::tmux::EnsureResult::AlreadyInside => {}
-        external::tmux::EnsureResult::Wrapped { exit_code } => {
-            std::process::exit(exit_code);
+    // Tmux auto-wrap: use a dedicated session name that can't collide with project names.
+    // Rex hosts the board directly; only tmux needs the wrapper session.
+    if external::mux::backend() == external::mux::Backend::Tmux {
+        match external::tmux::ensure_bork_session(external::tmux::BORK_TUI_SESSION)? {
+            external::tmux::EnsureResult::AlreadyInside => {}
+            external::tmux::EnsureResult::Wrapped { exit_code } => {
+                std::process::exit(exit_code);
+            }
         }
     }
 
     // --- Single-instance lock (global, not per-project) ---
     let lock_root = global_config::global_config_dir();
     lock::acquire_lock(&lock_root)?;
+    if external::mux::backend() == external::mux::Backend::Rex {
+        external::rex::record_board_session(&lock_root);
+    }
 
     // --- Panic hook ---
     let panic_lock_root = lock_root.clone();
     let original_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic_info| {
         lock::release_lock(&panic_lock_root);
+        external::rex::forget_board_session(&panic_lock_root);
         pop_kitty_flags(&mut io::stdout());
         let _ = disable_raw_mode();
         let _ = execute!(io::stdout(), LeaveAlternateScreen, SetTitle(""));
@@ -2913,6 +2808,10 @@ fn run_tui() -> anyhow::Result<()> {
     let (action_tx, action_rx) = mpsc::channel::<ActionResult>();
     let (reload_tx, reload_rx) = mpsc::channel::<ReloadResult>();
     let mut shared = spawn_shared_workers();
+    let watchdog_lock_root = lock_root.clone();
+    lock::spawn_signal_watchdog(shared.shutdown.clone(), move || {
+        exit_stuck_tui(&watchdog_lock_root)
+    });
     // Global bound on concurrent `git status` subprocesses, shared across the
     // focused project and every swimlane worker.
     let git_pool = GitStatusPool::new(GIT_STATUS_CONCURRENCY);
@@ -2990,6 +2889,10 @@ fn run_tui() -> anyhow::Result<()> {
     // The full backup's record as last seen by that poll, so writes for
     // other archives (`bork backup --project`) are ignored.
     let mut last_full_backup_record = backup::full_backup_record();
+    // Only a board running inside Rex has a Rex sidebar and tab to sync.
+    let mut rex_sync = (external::mux::backend() == external::mux::Backend::Rex
+        && external::rex::current_block().is_some())
+    .then(rex_sync::RexSync::default);
 
     // --- Main event loop ---
     loop {
@@ -3051,14 +2954,14 @@ fn run_tui() -> anyhow::Result<()> {
                                 if app.project().state_dirty {
                                     flush_project_state(app.project_mut());
                                 }
-                                open_tmux_popup(
+                                show_agent_session(
                                     &mut terminal,
+                                    &mut app,
                                     &session_name,
                                     &popup_title,
-                                    app.project().display_name(),
                                     &shared.poll_suspended,
+                                    &action_tx,
                                 )?;
-                                app.message = None;
                             }
                             PostAction::Launch {
                                 launches,
@@ -3159,14 +3062,20 @@ fn run_tui() -> anyhow::Result<()> {
             needs_redraw = true;
             action_results_arrived = true;
             app.busy_count = app.busy_count.saturating_sub(1);
+
+            if let Some((project_id, statuses)) = result.prune_statuses {
+                let dialog = app.prune_dialog.as_mut();
+                if let Some(dialog) = dialog.filter(|dialog| dialog.project_id == project_id) {
+                    dialog.apply_statuses(statuses);
+                }
+                continue;
+            }
+
             app.show_message(result.message, result.message_kind);
 
             if let Some((project_id, outcome)) = result.prune_outcome {
                 if let Some(project) = app.find_project_mut(&project_id) {
-                    let now = app::unix_now();
-                    prune::apply_outcome_to_issues(&mut project.issues, &outcome, now);
-                    project.last_prune_at = Some(now);
-                    project.mark_dirty();
+                    project.apply_prune_outcome(&outcome, app::unix_now());
                     // Reset cooldown so we don't immediately re-prompt.
                     project.last_auto_prune_check = Some(std::time::Instant::now());
                 }
@@ -3258,14 +3167,14 @@ fn run_tui() -> anyhow::Result<()> {
         if let Some((session_name, popup_title)) = pending_popup_session.take() {
             // Flush state before yielding terminal to tmux popup (could last a long time)
             flush_project_state(app.project_mut());
-            open_tmux_popup(
+            show_agent_session(
                 &mut terminal,
+                &mut app,
                 &session_name,
                 &popup_title,
-                app.project().display_name(),
                 &shared.poll_suspended,
+                &action_tx,
             )?;
-            app.message = None;
             needs_redraw = true;
         }
 
@@ -3342,6 +3251,10 @@ fn run_tui() -> anyhow::Result<()> {
                     needs_redraw = true;
                 }
             }
+        }
+
+        if let Some(rex_sync) = &mut rex_sync {
+            rex_sync.tick(&app, terminal.backend_mut());
         }
 
         // --- Shared: port data (distributed to all projects) ---
@@ -3675,6 +3588,8 @@ fn run_tui() -> anyhow::Result<()> {
         }
     }
     lock::release_lock(&lock_root);
+    external::rex::forget_board_session(&lock_root);
+    external::rex::stop_watching_sessions();
 
     pop_kitty_flags(terminal.backend_mut());
     disable_raw_mode()?;
@@ -3747,13 +3662,35 @@ impl Drop for SuspendGuard<'_> {
     }
 }
 
-fn open_tmux_popup(
+/// Show an agent session: a tmux popup over the board, or the session
+/// itself in the Rex app. Rex switches on an action thread, so a slow or
+/// stuck Rex server can't freeze the board; a failure comes back as an
+/// action result.
+fn show_agent_session(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
     session_name: &str,
     title: &str,
-    display_name: &str,
     suspended: &AtomicBool,
+    action_tx: &mpsc::Sender<ActionResult>,
 ) -> anyhow::Result<()> {
+    app.message = None;
+    // Rex shows the session full-window; the board keeps the terminal, so
+    // there is nothing to hand over.
+    if external::mux::backend() == external::mux::Backend::Rex {
+        app.begin_busy();
+        let session_name = session_name.to_string();
+        let tx = action_tx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(rex_open_result(
+                &session_name,
+                external::rex::open_session(&session_name),
+            ));
+        });
+        return Ok(());
+    }
+
+    let display_name = app.project().display_name().to_string();
     let _guard = SuspendGuard::new(suspended);
     pop_kitty_flags(terminal.backend_mut());
     disable_raw_mode()?;
@@ -3771,6 +3708,25 @@ fn open_tmux_popup(
     terminal.clear()?;
 
     Ok(())
+}
+
+/// The status bar line for switching the Rex app to `session_name`.
+fn rex_open_result(session_name: &str, outcome: Result<(), error::AppError>) -> ActionResult {
+    let (message, message_kind) = match outcome {
+        Ok(()) => (
+            format!("Showing {session_name} in Rex"),
+            app::MessageKind::Info,
+        ),
+        Err(e) => (
+            format!("Couldn't show {session_name} in Rex: {e}"),
+            app::MessageKind::Error,
+        ),
+    };
+    ActionResult {
+        message,
+        message_kind,
+        ..Default::default()
+    }
 }
 
 fn open_external_editor(
@@ -3899,30 +3855,35 @@ mod tests {
         });
     }
 
-    #[test]
-    fn toml_literal_escapes_control_chars_for_roundtrip() {
-        let literal =
-            toml_literal_for(ConfigKeyKind::Str, "line one\nline two\twith \"quotes\"").unwrap();
-        assert_eq!(literal, r#""line one\nline two\twith \"quotes\"""#);
-
-        // The escaped literal must survive a toml_lite read-back.
-        let table = toml_lite::parse(&format!("orchestrator_prompt = {}", literal));
-        assert_eq!(
-            table.get("orchestrator_prompt").and_then(|v| v.as_str()),
-            Some("line one\nline two\twith \"quotes\"")
-        );
+    fn parse_cli(args: &[&str]) -> Result<Cli, clap::Error> {
+        Cli::try_parse_from(std::iter::once("bork").chain(args.iter().copied()))
     }
 
     #[test]
-    fn parse_issue_kind_accepts_orchestrator_aliases() {
-        assert_eq!(
-            parse_issue_kind("orchestrator"),
-            Ok(IssueKind::Orchestrator)
-        );
-        assert_eq!(parse_issue_kind("orch"), Ok(IssueKind::Orchestrator));
-        assert_eq!(parse_issue_kind("planner"), Ok(IssueKind::Orchestrator));
-        assert_eq!(parse_issue_kind("todo"), Ok(IssueKind::NonAgentic));
-        assert!(parse_issue_kind("bogus").is_err());
+    fn issue_flags_take_enum_names_and_aliases_in_any_case() {
+        let cli = parse_cli(&[
+            "issue", "create", "Title", "--column", "Review", "--mode", "YOLO", "--kind", "orch",
+        ])
+        .unwrap();
+        let Some(Command::Issue {
+            command: IssueCommand::Create {
+                column, mode, kind, ..
+            },
+        }) = cli.command
+        else {
+            panic!("expected `issue create`");
+        };
+        assert_eq!(column, Some(Column::CodeReview));
+        assert_eq!(mode, Some(AgentMode::Yolo));
+        assert_eq!(kind, Some(IssueKind::Orchestrator));
+    }
+
+    #[test]
+    fn issue_flags_reject_unknown_and_cloud_values() {
+        assert!(parse_cli(&["issue", "create", "T", "--column", "bogus"]).is_err());
+        assert!(parse_cli(&["issue", "create", "T", "--mode", "fast"]).is_err());
+        // Cloud issues are created by `bork cloud`, never by `--kind`.
+        assert!(parse_cli(&["issue", "create", "T", "--kind", "cloud"]).is_err());
     }
 
     #[test]

@@ -8,6 +8,7 @@ use std::fmt;
 use std::process::{Command, Output, Stdio};
 
 use super::CloudError;
+use crate::external::curl::base64;
 
 const KEYCHAIN_SERVICE: &str = "bork.cursor-api-key";
 
@@ -190,34 +191,6 @@ fn parse_find_output(output: Output) -> Result<Option<ApiKey>, CloudError> {
     ApiKey::parse(&stdout).map(Some)
 }
 
-/// Standard base64 with padding. Only used to recognise the key in a Basic
-/// auth header so it can be redacted, so no crate is pulled in for it.
-fn base64(input: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b = [
-            chunk[0],
-            chunk.get(1).copied().unwrap_or(0),
-            chunk.get(2).copied().unwrap_or(0),
-        ];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        if chunk.len() > 1 {
-            out.push(ALPHABET[(n >> 6) as usize & 63] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(ALPHABET[n as usize & 63] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 pub(super) fn test_key(raw: &str) -> ApiKey {
     ApiKey::parse(raw).expect("test key should be valid")
@@ -293,16 +266,6 @@ mod tests {
             redacted,
             "bad key ***, header Authorization: Basic ***, bare ***"
         );
-    }
-
-    #[test]
-    fn base64_matches_known_vectors() {
-        assert_eq!(base64(b""), "");
-        assert_eq!(base64(b"f"), "Zg==");
-        assert_eq!(base64(b"fo"), "Zm8=");
-        assert_eq!(base64(b"foo"), "Zm9v");
-        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
-        assert_eq!(base64(b"key:"), "a2V5Og==");
     }
 
     #[test]

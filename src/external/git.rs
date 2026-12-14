@@ -4,6 +4,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::external::git_stdout;
+use crate::external::run::RunError;
 use crate::types::WorktreeStatus;
 
 /// How a worktree is classified for adaptive polling. `Hot` worktrees back an
@@ -143,7 +145,8 @@ pub struct GitPoller {
 
 impl GitPoller {
     /// A poller without base-branch tracking: it never fetches and reports
-    /// no `base`.
+    /// no `base`. Only tests poll without one now.
+    #[cfg(test)]
     pub fn new(project_root: std::path::PathBuf, pool: GitStatusPool) -> Self {
         Self::build(project_root, pool, None, Duration::ZERO)
     }
@@ -263,8 +266,8 @@ impl GitPoller {
         // Follow the checkout's actual branch (e.g. 'master' while the
         // configured base_branch is 'main'). A detached HEAD has nothing to
         // pull; fall back to the configured base branch there.
-        let branch = match git_output(&main_dir, &["rev-parse", "--abbrev-ref", "HEAD"]) {
-            Some(head) if head.trim() != "HEAD" => head.trim().to_string(),
+        let branch = match git_stdout(&main_dir, &["rev-parse", "--abbrev-ref", "HEAD"]) {
+            Ok(head) if head.trim() != "HEAD" => head.trim().to_string(),
             _ => base_branch.clone(),
         };
 
@@ -277,7 +280,7 @@ impl GitPoller {
             let fetch_dir = main_dir.clone();
             let fetch_branch = branch.clone();
             std::thread::spawn(move || {
-                let _ = git_output(&fetch_dir, &["fetch", "--quiet", "origin", &fetch_branch]);
+                let _ = git_stdout(&fetch_dir, &["fetch", "--quiet", "origin", &fetch_branch]);
                 in_flight.store(false, Ordering::Release);
             });
         }
@@ -354,27 +357,11 @@ fn is_due(class: PollClass, cycle: u32, cold_multiplier: u32) -> bool {
     }
 }
 
-/// One-shot poll of every worktree under `project_root`, for CLI paths (e.g.
-/// prune) that don't run the adaptive worker. Runs `git status` on each
-/// discovered worktree once with no caching or concurrency bound.
-pub fn poll_all_worktrees(project_root: &Path, skip: &HashSet<String>) -> GitPollResult {
-    let pool = GitStatusPool::new(1);
-    let mut poller = GitPoller::new(project_root.to_path_buf(), pool);
-    let classify = |name: &str| {
-        if skip.contains(name) {
-            PollClass::Skip
-        } else {
-            PollClass::Hot
-        }
-    };
-    poller.poll(&classify, true)
-}
-
 /// Commits `origin/<branch>` has that the checkout's HEAD does not. `None`
 /// when the remote-tracking ref does not exist.
 pub fn base_behind(main_dir: &Path, branch: &str) -> Option<u64> {
     let range = format!("HEAD..origin/{branch}");
-    let stdout = git_output(main_dir, &["rev-list", "--count", &range])?;
+    let stdout = git_stdout(main_dir, &["rev-list", "--count", &range]).ok()?;
     stdout.trim().parse().ok()
 }
 
@@ -384,37 +371,28 @@ pub fn base_behind(main_dir: &Path, branch: &str) -> Option<u64> {
 pub fn pull_base(main_dir: &Path) -> Result<String, String> {
     // Pull whatever branch the main checkout is actually on (e.g. a repo
     // whose default branch is 'master' while bork's base_branch is 'main').
-    let branch = git_output(main_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
-        .ok_or_else(|| "Cannot resolve the main checkout's branch".to_string())?;
-    let branch = branch.trim().to_string();
-    let branch = branch.as_str();
+    let branch = git_stdout(main_dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map_err(|_| "Cannot resolve the main checkout's branch".to_string())?;
+    let branch = branch.trim();
 
-    let status = git_output(main_dir, &["status", "--porcelain"])
-        .ok_or_else(|| "Cannot read the main checkout's status".to_string())?;
+    let status = git_stdout(main_dir, &["status", "--porcelain"])
+        .map_err(|_| "Cannot read the main checkout's status".to_string())?;
     if !status.trim().is_empty() {
         return Err(format!(
             "Main checkout has uncommitted changes — pull '{branch}' yourself when it is clean"
         ));
     }
 
-    let output = crate::external::git_command()
-        .arg("-C")
-        .arg(main_dir)
-        .args(["pull", "--ff-only", "origin", branch])
-        .output()
-        .map_err(|e| format!("git pull failed to start: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let cause = stderr
-            .lines()
-            .last()
-            .unwrap_or("git pull failed")
-            .to_string();
-        return Err(cause);
-    }
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stdout = git_stdout(main_dir, &["pull", "--ff-only", "origin", branch]).map_err(
+        |error| match &error {
+            RunError::Failed { stderr, .. } => stderr
+                .lines()
+                .last()
+                .unwrap_or("git pull failed")
+                .to_string(),
+            RunError::Spawn { .. } => error.to_string(),
+        },
+    )?;
     if stdout.contains("Already up to date") {
         Ok(format!("'{branch}' already up to date"))
     } else {
@@ -424,7 +402,7 @@ pub fn pull_base(main_dir: &Path) -> Result<String, String> {
 
 fn list_worktree_branches(project_root: &Path) -> HashMap<String, String> {
     let main_dir = project_root.join("main");
-    let Some(stdout) = git_output(&main_dir, &["worktree", "list", "--porcelain"]) else {
+    let Ok(stdout) = git_stdout(&main_dir, &["worktree", "list", "--porcelain"]) else {
         return HashMap::new();
     };
     parse_worktree_list(&stdout)
@@ -480,33 +458,17 @@ pub(crate) fn parse_worktree_list(output: &str) -> HashMap<String, String> {
     map
 }
 
-fn git_output(worktree_path: &Path, args: &[&str]) -> Option<String> {
-    let output = crate::external::git_command()
-        .arg("-C")
-        .arg(worktree_path)
-        .args(args)
-        .output()
-        .ok()?;
-
-    if !output.status.success() {
-        return None;
-    }
-
-    Some(String::from_utf8_lossy(&output.stdout).to_string())
-}
-
-fn get_worktree_status(worktree_path: &Path) -> Option<WorktreeStatus> {
-    let stdout = git_output(worktree_path, &["status", "--short"])?;
+pub(crate) fn get_worktree_status(worktree_path: &Path) -> Option<WorktreeStatus> {
+    let stdout = git_stdout(worktree_path, &["status", "--short"]).ok()?;
     Some(parse_git_status(&stdout))
 }
 
 fn get_branch_name(worktree_path: &Path) -> Option<String> {
-    let stdout = git_output(worktree_path, &["rev-parse", "--abbrev-ref", "HEAD"])?;
-    let branch = stdout.trim();
+    let branch = git_stdout(worktree_path, &["rev-parse", "--abbrev-ref", "HEAD"]).ok()?;
     if branch.is_empty() || branch == "HEAD" {
         None
     } else {
-        Some(branch.to_string())
+        Some(branch)
     }
 }
 
@@ -738,13 +700,6 @@ detached
         let result = poller.poll(&|_| PollClass::Skip, false);
         assert!(result.statuses.is_empty());
         assert!(result.branches.is_empty());
-    }
-
-    #[test]
-    fn test_poll_all_worktrees_missing_root() {
-        let skip: HashSet<String> = ["done-worktree".to_string()].into_iter().collect();
-        let result = poll_all_worktrees(std::path::Path::new("/nonexistent"), &skip);
-        assert!(result.statuses.is_empty());
     }
 
     #[test]

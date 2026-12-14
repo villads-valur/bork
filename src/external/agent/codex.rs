@@ -85,9 +85,13 @@ impl AgentProvider for Codex {
     }
 }
 
+/// Codex's dir, `~/.codex`: its sessions, `hooks.json` and `config.toml`.
+pub(crate) fn codex_dir() -> Option<PathBuf> {
+    Some(crate::paths::home_dir()?.join(".codex"))
+}
+
 pub(super) fn sessions_root() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    Some(PathBuf::from(home).join(".codex").join("sessions"))
+    Some(codex_dir()?.join("sessions"))
 }
 
 /// Rollouts are filed by date, so look the id up among all of them. `None`

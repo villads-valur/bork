@@ -5,6 +5,9 @@ pub enum AppError {
     #[error("tmux error: {0}")]
     Tmux(String),
 
+    #[error("rex error: {0}")]
+    Rex(String),
+
     #[error("setup error: {0}")]
     Setup(String),
 
