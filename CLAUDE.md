@@ -36,10 +36,14 @@ Main Thread (50ms tick event loop)
 ```
 
 Workers send results over per-worker `mpsc` channels drained on the main loop tick.
-Results are diffed against the previous data before triggering a redraw. Wake
-channels (`sleep_with_wake`) let user actions trigger an immediate poll; queued
-wakes are coalesced. While a tmux popup or external editor owns the terminal,
-all pollers idle via a shared `poll_suspended` flag.
+Results are diffed against the previous data before triggering a redraw. Every
+poller runs the loop in `poller.rs` (`poller::spawn_every` for a fixed interval
+and one result per poll, `poller::spawn` when a poll sends several results or
+sets its own wait), so don't write another `thread::spawn` + `loop`. A poller
+stops through its `Stop`: a wake channel (a message triggers an immediate poll,
+queued wakes are coalesced, dropping the sender stops it) or the shutdown flag.
+While a tmux popup or external editor owns the terminal, all pollers idle via a
+shared `poll_suspended` flag.
 
 ### Data Flow
 
@@ -67,6 +71,7 @@ src/
 ├── global_config.rs  # Global project registry (~/.config/bork/projects.json)
 ├── paths.rs          # home_dir, xdg_config_home, expand_tilde, is_executable: the only readers of HOME / XDG_CONFIG_HOME
 ├── clock.rs          # unix_now: seconds since the epoch, the unit of every stored timestamp
+├── poller.rs         # The loop every background poller runs: idle while suspended, poll, send, wait, stop
 ├── types.rs          # Domain types (Issue, Column, AgentKind, IssueKind, PrStatus, etc.)
 ├── text.rs           # Wording helpers for user-facing messages (`count_of`: "1 issue", "3 issues")
 ├── test_support.rs   # Test-only fixtures (test_config, test_config_named, test_issue, test_issue_titled); use these instead of new copies

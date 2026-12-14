@@ -18,6 +18,7 @@ mod lock;
 mod ops;
 mod overlay;
 mod paths;
+mod poller;
 mod prune;
 mod review_import;
 mod rex_sync;
@@ -66,6 +67,7 @@ use app::{App, Project, ProjectId};
 use global_config::ReloadResult;
 use handler::{ActionResult, PostAction};
 use input::map_key_to_action;
+use poller::{Stop, Trigger};
 use types::{parse_agent_kind, AgentKind, AgentMode, AgentStatusInfo, Column, IssueKind};
 
 use external::git::{GitPollResult, GitPoller, GitStatusPool, PollClass};
@@ -126,14 +128,6 @@ const STATE_POLL_TICKS: usize = 40; // 40 * 50ms = 2s
 /// project. Keeps the tick loop from counting worktrees constantly and the
 /// message from re-flashing once the threshold is hit.
 const PRUNE_PROMPT_MIN_GAP: Duration = Duration::from_secs(300);
-
-/// Sleep while polling is suspended (e.g. a tmux popup owns the terminal).
-/// Keeps workers from spawning subprocesses nobody will consume.
-fn wait_while_suspended(suspended: &AtomicBool) {
-    while suspended.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_millis(200));
-    }
-}
 
 const SAVE_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const SESSION_RESET_QUIT_WAIT: Duration = Duration::from_secs(10);
@@ -225,20 +219,12 @@ fn spawn_tmux_session_worker(
     suspended: Arc<AtomicBool>,
     wake_rx: mpsc::Receiver<()>,
 ) -> mpsc::Receiver<HashSet<String>> {
-    let (tx, rx) = mpsc::channel();
-
-    thread::spawn(move || loop {
-        wait_while_suspended(&suspended);
-        let sessions = external::mux::list_sessions();
-        if tx.send(sessions).is_err() {
-            break;
-        }
-        if !sleep_with_wake(&wake_rx, external::mux::session_poll_interval()) {
-            break;
-        }
-    });
-
-    rx
+    poller::spawn_every(
+        external::mux::session_poll_interval(),
+        suspended,
+        Stop::Wake(wake_rx),
+        |_| Some(external::mux::list_sessions()),
+    )
 }
 
 /// Per-project poller for the agent status files in `.bork/agent-status/`.
@@ -247,24 +233,17 @@ fn spawn_agent_status_worker(
     suspended: Arc<AtomicBool>,
     wake_rx: mpsc::Receiver<()>,
 ) -> mpsc::Receiver<HashMap<String, AgentStatusInfo>> {
-    let (tx, rx) = mpsc::channel();
-
-    thread::spawn(move || {
-        let mut cache = AgentStatusCache::default();
-        loop {
-            wait_while_suspended(&suspended);
+    let mut cache = AgentStatusCache::default();
+    poller::spawn_every(
+        AGENT_STATUS_POLL_INTERVAL,
+        suspended,
+        Stop::Wake(wake_rx),
+        move |_| {
             let mut agent_statuses = cache.read(&status_dir);
             external::mux::overlay_native_statuses(&mut agent_statuses);
-            if tx.send(agent_statuses).is_err() {
-                break;
-            }
-            if !sleep_with_wake(&wake_rx, AGENT_STATUS_POLL_INTERVAL) {
-                break;
-            }
-        }
-    });
-
-    rx
+            Some(agent_statuses)
+        },
+    )
 }
 
 fn spawn_port_poll_worker(
@@ -272,44 +251,39 @@ fn spawn_port_poll_worker(
     suspended: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 ) -> mpsc::Receiver<PortPollResult> {
-    let (tx, rx) = mpsc::channel();
-
-    thread::spawn(move || loop {
-        if shutdown.load(Ordering::Relaxed) {
-            break;
-        }
-        wait_while_suspended(&suspended);
-        let sessions = sessions.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        let ports = external::ports::poll_listening_ports(&sessions);
-        if tx.send(PortPollResult { ports }).is_err() {
-            break;
-        }
-        thread::sleep(PORT_POLL_INTERVAL);
-    });
-
-    rx
+    poller::spawn_every(
+        PORT_POLL_INTERVAL,
+        suspended,
+        Stop::flag(shutdown),
+        move |_| {
+            let sessions = sessions.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let ports = external::ports::poll_listening_ports(&sessions);
+            Some(PortPollResult { ports })
+        },
+    )
 }
 
 fn spawn_tuicr_draft_worker(
     suspended: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 ) -> mpsc::Receiver<external::tuicr::DraftComments> {
-    let (tx, rx) = mpsc::channel();
+    poller::spawn_every(TUICR_POLL_INTERVAL, suspended, Stop::flag(shutdown), |_| {
+        external::tuicr::poll_drafts()
+    })
+}
 
-    thread::spawn(move || loop {
-        if shutdown.load(Ordering::Relaxed) {
-            break;
-        }
-        wait_while_suspended(&suspended);
-        if let Some(drafts) = external::tuicr::poll_drafts() {
-            if tx.send(drafts).is_err() {
-                break;
-            }
-        }
-        thread::sleep(TUICR_POLL_INTERVAL);
-    });
-
-    rx
+/// Re-checks for a new version every `update::CHECK_INTERVAL_SECS`, so a
+/// board left open for days still shows the banner.
+fn spawn_update_check_worker(
+    suspended: Arc<AtomicBool>,
+    shutdown: Arc<AtomicBool>,
+) -> mpsc::Receiver<bool> {
+    poller::spawn_every(
+        Duration::from_secs(update::CHECK_INTERVAL_SECS),
+        suspended,
+        Stop::flag(shutdown),
+        |_| Some(update::check_for_update()),
+    )
 }
 
 /// A cached agent status file: its last-seen (mtime, size) and parsed contents.
@@ -394,75 +368,28 @@ fn spawn_git_status_worker(
     suspended: Arc<AtomicBool>,
     wake_rx: mpsc::Receiver<()>,
 ) -> mpsc::Receiver<GitPollResult> {
-    let (tx, rx) = mpsc::channel();
-
-    thread::spawn(move || {
-        let mut poller = GitPoller::new(project_root, pool);
-        // The first cycle refreshes everything; later cycles honor the adaptive
-        // cadence unless a wake forces a full refresh.
-        let mut force_all = true;
-        loop {
-            wait_while_suspended(&suspended);
+    let mut git = GitPoller::new(project_root, pool);
+    poller::spawn_every(
+        GIT_POLL_INTERVAL,
+        suspended,
+        Stop::Wake(wake_rx),
+        move |trigger| {
+            // The first poll and a wake refresh everything. A routine poll
+            // keeps the adaptive cadence.
+            let force_all = !matches!(trigger, Trigger::Timeout);
             let snapshot = classes.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let classify = |name: &str| snapshot.get(name).copied().unwrap_or(PollClass::Cold);
-            let result = poller.poll(&classify, force_all);
-            if tx.send(result).is_err() {
-                break;
-            }
-            match sleep_until_wake(&wake_rx, GIT_POLL_INTERVAL) {
-                WakeReason::Disconnected => break,
-                WakeReason::Woken => force_all = true,
-                WakeReason::Timeout => force_all = false,
-            }
-        }
-    });
-
-    rx
-}
-
-/// Sleep until `interval` elapses or `wake_rx` signals.
-/// Returns `false` if the wake channel disconnected (caller should exit).
-fn sleep_with_wake(wake_rx: &mpsc::Receiver<()>, interval: Duration) -> bool {
-    !matches!(
-        sleep_until_wake(wake_rx, interval),
-        WakeReason::Disconnected
+            Some(git.poll(&classify, force_all))
+        },
     )
-}
-
-/// Why a `sleep_until_wake` call returned.
-enum WakeReason {
-    /// The wake channel signaled (a user action wants an immediate refresh).
-    Woken,
-    /// The sleep interval elapsed with no wake.
-    Timeout,
-    /// The wake channel disconnected; the caller should exit.
-    Disconnected,
-}
-
-/// Sleep until `interval` elapses or `wake_rx` signals, reporting which
-/// happened so callers can distinguish a forced refresh from a routine poll.
-fn sleep_until_wake(wake_rx: &mpsc::Receiver<()>, interval: Duration) -> WakeReason {
-    match wake_rx.recv_timeout(interval) {
-        Ok(()) => {
-            // Drain queued wakes so mashing a refresh key triggers one
-            // poll round, not N back-to-back rounds.
-            while wake_rx.try_recv().is_ok() {}
-            WakeReason::Woken
-        }
-        Err(mpsc::RecvTimeoutError::Timeout) => WakeReason::Timeout,
-        Err(mpsc::RecvTimeoutError::Disconnected) => WakeReason::Disconnected,
-    }
 }
 
 fn spawn_linear_worker(
     suspended: Arc<AtomicBool>,
     wake_rx: mpsc::Receiver<()>,
 ) -> mpsc::Receiver<LinearPollResult> {
-    let (tx, rx) = mpsc::channel();
-
-    thread::spawn(move || loop {
-        wait_while_suspended(&suspended);
-        let result = match external::linear::fetch_poll() {
+    poller::spawn_every(LINEAR_POLL_INTERVAL, suspended, Stop::Wake(wake_rx), |_| {
+        Some(match external::linear::fetch_poll() {
             Ok((issues, projects)) => LinearPollResult {
                 issues,
                 projects,
@@ -473,16 +400,8 @@ fn spawn_linear_worker(
                 projects: Vec::new(),
                 error: Some(e.to_string()),
             },
-        };
-        if tx.send(result).is_err() {
-            break;
-        }
-        if !sleep_with_wake(&wake_rx, LINEAR_POLL_INTERVAL) {
-            break;
-        }
-    });
-
-    rx
+        })
+    })
 }
 
 /// Daily backup of every opted-in project. Sends the recorded status right
@@ -496,79 +415,68 @@ fn spawn_backup_worker(
 ) -> mpsc::Receiver<backup::schedule::Report> {
     use backup::schedule::{self, Report};
 
-    let (tx, rx) = mpsc::channel();
+    // An unreadable registry or project config is an error, not "off".
+    let enabled = || {
+        global_config::try_list_projects()
+            .map_err(|err| format!("{err:#}"))
+            .and_then(|projects| {
+                schedule::any_enabled(projects.iter().map(|entry| {
+                    backup::config::project_enabled(&global_config::normalize_path(&entry.path))
+                }))
+            })
+    };
+    // A failed attempt `backup::run` couldn't record (e.g. an unusable
+    // backup.lock) still needs the hourly retry.
+    let mut last_attempt_failed = false;
 
-    thread::spawn(move || {
-        // An unreadable registry or project config is an error, not "off".
-        let enabled = || {
-            global_config::try_list_projects()
-                .map_err(|err| format!("{err:#}"))
-                .and_then(|projects| {
-                    schedule::any_enabled(projects.iter().map(|entry| {
-                        backup::config::project_enabled(&global_config::normalize_path(&entry.path))
-                    }))
-                })
+    poller::spawn(suspended, Stop::Wake(wake_rx), move |trigger, outbox| {
+        let manual = match trigger {
+            Trigger::Start => {
+                if backup::full_backup_file().is_some() {
+                    let record = backup::full_backup_record();
+                    outbox.send(schedule::startup_report(
+                        schedule::blocked(true, enabled()),
+                        record.as_ref(),
+                    ));
+                }
+                return schedule::STARTUP_DELAY;
+            }
+            Trigger::Woken(_) => true,
+            Trigger::Timeout => false,
         };
 
-        if backup::full_backup_file().is_some() {
-            let record = backup::full_backup_record();
-            let report =
-                schedule::startup_report(schedule::blocked(true, enabled()), record.as_ref());
-            if tx.send(report).is_err() {
-                return;
-            }
-        }
-
-        // A failed attempt `backup::run` couldn't record (e.g. an unusable
-        // backup.lock) still needs the hourly retry.
-        let mut last_attempt_failed = false;
-        let mut wait = schedule::STARTUP_DELAY;
-        loop {
-            let manual = match sleep_until_wake(&wake_rx, wait) {
-                WakeReason::Disconnected => break,
-                WakeReason::Woken => true,
-                WakeReason::Timeout => false,
-            };
-            wait = schedule::CHECK_INTERVAL;
-            wait_while_suspended(&suspended);
-
-            let mut status_warning = None;
-            let check = schedule::decide(
-                schedule::blocked(backup::full_backup_file().is_some(), enabled()),
-                manual,
-                || {
-                    let last = backup::full_backup_record();
-                    schedule::retry_or_due(
-                        last.as_ref(),
-                        backup::is_due(clock::unix_now()),
-                        last_attempt_failed,
-                    )
-                },
-                || {
-                    backup::run(&backup::Selection::All)
-                        .map(|outcome| {
-                            outcome.map(|o| {
-                                status_warning = o.status_warning;
-                                o.written
-                            })
+        let mut status_warning = None;
+        let check = schedule::decide(
+            schedule::blocked(backup::full_backup_file().is_some(), enabled()),
+            manual,
+            || {
+                let last = backup::full_backup_record();
+                schedule::retry_or_due(
+                    last.as_ref(),
+                    backup::is_due(clock::unix_now()),
+                    last_attempt_failed,
+                )
+            },
+            || {
+                backup::run(&backup::Selection::All)
+                    .map(|outcome| {
+                        outcome.map(|o| {
+                            status_warning = o.status_warning;
+                            o.written
                         })
-                        .map_err(|err| format!("{err:#}"))
-                },
-            );
-            last_attempt_failed = matches!(check, schedule::Check::Ran(Err(_)));
-            let record = backup::full_backup_record();
-            let indicator = schedule::indicator(&check, record.as_ref());
-            let report = Report {
-                status_warning,
-                ..Report::new(indicator, manual.then_some(check), record.as_ref())
-            };
-            if tx.send(report).is_err() {
-                break;
-            }
-        }
-    });
-
-    rx
+                    })
+                    .map_err(|err| format!("{err:#}"))
+            },
+        );
+        last_attempt_failed = matches!(check, schedule::Check::Ran(Err(_)));
+        let record = backup::full_backup_record();
+        let indicator = schedule::indicator(&check, record.as_ref());
+        outbox.send(Report {
+            status_warning,
+            ..Report::new(indicator, manual.then_some(check), record.as_ref())
+        });
+        schedule::CHECK_INTERVAL
+    })
 }
 
 fn spawn_pr_poll_worker(
@@ -578,90 +486,77 @@ fn spawn_pr_poll_worker(
     wake_rx: mpsc::Receiver<github_poll::Wake>,
     interval: Duration,
 ) -> mpsc::Receiver<PrPollResult> {
-    let (tx, rx) = mpsc::channel();
-    thread::spawn(move || {
-        let remote =
-            external::git_stdout(&main_worktree, &["config", "--get", "remote.origin.url"])
-                .unwrap_or_default();
-        let cache_path = main_worktree
-            .parent()
-            .unwrap_or(&main_worktree)
-            .join(".bork/github-cache.json");
-        let mut cache = github_poll::Cache::load(&cache_path, &remote);
-        cache.result.gh_missing = !agent_config::command_exists("gh");
-        if tx.send(cache.result.clone()).is_err() {
-            return;
-        }
-        let mut force = false;
-        loop {
-            wait_while_suspended(&suspended);
-            let cycle_started = std::time::Instant::now();
-            if agent_config::command_exists("gh") {
-                cache.result.gh_missing = false;
-                let snapshot = targets
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone();
-                let disconnected = std::cell::Cell::new(false);
-                github_poll::poll(
-                    &mut cache,
-                    &snapshot,
-                    clock::unix_now(),
-                    force,
-                    |request| {
-                        if disconnected.get() {
-                            let mut response = github_poll::Response::default();
-                            response.cancelled = true;
-                            response
-                        } else {
-                            github_poll::fetch(&main_worktree, request)
-                        }
-                    },
-                    |cache, started| {
-                        if disconnected.get() {
-                            return;
-                        }
-                        let result = if started {
-                            PrPollResult {
-                                started: true,
-                                ..Default::default()
-                            }
-                        } else {
-                            cache.snapshot(&snapshot)
-                        };
-                        if tx.send(result).is_err() {
-                            disconnected.set(true);
-                            return;
-                        }
-                        if !started {
-                            cache.save(&cache_path);
-                        }
-                    },
-                );
-                if disconnected.get() {
-                    return;
-                }
-            } else {
-                cache.result.gh_missing = true;
-                let _ = tx.send(cache.result.clone());
-            }
-            force = false;
-            let wait = interval
-                .saturating_sub(cycle_started.elapsed())
-                .max(Duration::from_secs(1));
-            match wake_rx.recv_timeout(wait) {
-                Ok(wake) => {
-                    force = matches!(wake, github_poll::Wake::Refresh);
-                    while let Ok(wake) = wake_rx.try_recv() {
-                        force |= matches!(wake, github_poll::Wake::Refresh);
+    let cache_path = main_worktree
+        .parent()
+        .unwrap_or(&main_worktree)
+        .join(".bork/github-cache.json");
+    // Loaded by the first poll, so the git call runs on the poller thread.
+    let mut loaded: Option<github_poll::Cache> = None;
+
+    poller::spawn(suspended, Stop::Wake(wake_rx), move |trigger, outbox| {
+        let cycle_started = Instant::now();
+        let cache = loaded.get_or_insert_with(|| {
+            let remote =
+                external::git_stdout(&main_worktree, &["config", "--get", "remote.origin.url"])
+                    .unwrap_or_default();
+            let mut cache = github_poll::Cache::load(&cache_path, &remote);
+            cache.result.gh_missing = !agent_config::command_exists("gh");
+            outbox.send(cache.result.clone());
+            cache
+        });
+        let force = match trigger {
+            Trigger::Woken(wakes) => wakes
+                .iter()
+                .any(|wake| matches!(wake, github_poll::Wake::Refresh)),
+            Trigger::Start | Trigger::Timeout => false,
+        };
+
+        if !agent_config::command_exists("gh") {
+            cache.result.gh_missing = true;
+            outbox.send(cache.result.clone());
+        } else if !outbox.closed() {
+            cache.result.gh_missing = false;
+            let snapshot = targets
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            github_poll::poll(
+                cache,
+                &snapshot,
+                clock::unix_now(),
+                force,
+                |request| {
+                    if outbox.closed() {
+                        let mut response = github_poll::Response::default();
+                        response.cancelled = true;
+                        response
+                    } else {
+                        github_poll::fetch(&main_worktree, request)
                     }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => return,
-            }
+                },
+                |cache, started| {
+                    if outbox.closed() {
+                        return;
+                    }
+                    if started {
+                        outbox.send(PrPollResult {
+                            started: true,
+                            ..Default::default()
+                        });
+                        return;
+                    }
+                    outbox.send(cache.snapshot(&snapshot));
+                    if !outbox.closed() {
+                        cache.save(&cache_path);
+                    }
+                },
+            );
         }
-    });
-    rx
+
+        interval
+            .saturating_sub(cycle_started.elapsed())
+            .max(Duration::from_secs(1))
+    })
 }
 
 /// Quickstart block shown before Options on the top-level `bork --help`.
@@ -2316,20 +2211,14 @@ fn spawn_background_pr_worker(
         pr_wake_rx,
         BACKGROUND_PR_POLL_INTERVAL,
     );
-    let (branch_tx, branch_rx) = mpsc::channel();
     let (branch_stop_tx, branch_stop_rx) = mpsc::channel::<()>();
     let project_root = project.config.project_root.clone();
-    let suspended = suspended.clone();
-    thread::spawn(move || loop {
-        wait_while_suspended(&suspended);
-        let branches = external::git::list_project_branches(&project_root);
-        if branch_tx.send(branches).is_err() {
-            break;
-        }
-        if !sleep_with_wake(&branch_stop_rx, BACKGROUND_BRANCH_POLL_INTERVAL) {
-            break;
-        }
-    });
+    let branch_rx = poller::spawn_every(
+        BACKGROUND_BRANCH_POLL_INTERVAL,
+        suspended.clone(),
+        Stop::Wake(branch_stop_rx),
+        move |_| Some(external::git::list_project_branches(&project_root)),
+    );
     BackgroundPrWorker {
         pr_rx,
         pr_wake_tx,
@@ -2693,15 +2582,12 @@ fn spawn_activity_poller(
     suspended: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 ) -> mpsc::Receiver<HashMap<ProjectId, HashMap<String, AgentStatusInfo>>> {
-    let (tx, rx) = mpsc::channel();
-
-    thread::spawn(move || {
-        let mut cache = AgentStatusCache::default();
-        loop {
-            if shutdown.load(Ordering::Relaxed) {
-                break;
-            }
-            wait_while_suspended(&suspended);
+    let mut cache = AgentStatusCache::default();
+    poller::spawn_every(
+        ACTIVITY_POLL_INTERVAL,
+        suspended,
+        Stop::flag(shutdown),
+        move |_| {
             let statuses = projects
                 .iter()
                 .map(|(id, root)| {
@@ -2712,14 +2598,9 @@ fn spawn_activity_poller(
                     (id.clone(), statuses)
                 })
                 .collect();
-            if tx.send(statuses).is_err() {
-                break;
-            }
-            thread::sleep(ACTIVITY_POLL_INTERVAL);
-        }
-    });
-
-    rx
+            Some(statuses)
+        },
+    )
 }
 
 /// Quitting while the Backup Worker runs a backup: wait up to
@@ -2996,24 +2877,8 @@ fn run_tui() -> anyhow::Result<()> {
         let _ = tuicr_check_tx.send(available);
     });
 
-    let (update_check_tx, update_check_rx) = mpsc::channel::<bool>();
-    let update_shutdown = shared.shutdown.clone();
-    thread::spawn(move || {
-        // Long-lived worker: re-checks every CHECK_INTERVAL_SECS so users who
-        // keep bork open for days still see new-version banners. Sleeps in 1s
-        // slices to stay responsive to shutdown.
-        loop {
-            if update_check_tx.send(update::check_for_update()).is_err() {
-                return;
-            }
-            for _ in 0..update::CHECK_INTERVAL_SECS {
-                if update_shutdown.load(Ordering::Relaxed) {
-                    return;
-                }
-                thread::sleep(Duration::from_secs(1));
-            }
-        }
-    });
+    let update_check_rx =
+        spawn_update_check_worker(shared.poll_suspended.clone(), shared.shutdown.clone());
 
     // Cheap polling of the update cache file's mtime: when `bork update --check`
     // runs in a second terminal it rewrites the cache, and we pick up the new
@@ -4352,25 +4217,6 @@ mod tests {
             ),
             "worker should exit without polling when shutdown is set"
         );
-    }
-
-    #[test]
-    fn sleep_with_wake_drains_queued_wakes() {
-        let (wake_tx, wake_rx) = mpsc::channel::<()>();
-        // Queue several wakes (user mashing a refresh key).
-        for _ in 0..5 {
-            wake_tx.send(()).unwrap();
-        }
-        assert!(sleep_with_wake(&wake_rx, Duration::from_secs(5)));
-        // All queued wakes were consumed by the single wake-up.
-        assert!(wake_rx.try_recv().is_err());
-    }
-
-    #[test]
-    fn sleep_with_wake_returns_false_on_disconnect() {
-        let (wake_tx, wake_rx) = mpsc::channel::<()>();
-        drop(wake_tx);
-        assert!(!sleep_with_wake(&wake_rx, Duration::from_secs(5)));
     }
 
     #[test]
