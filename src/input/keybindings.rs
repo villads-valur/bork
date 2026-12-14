@@ -137,7 +137,7 @@ fn map_normal_key(key: KeyEvent, swimlane_count: usize) -> Action {
 
         KeyCode::Char('f') => Action::ToggleLinkFilter,
         KeyCode::Char('!') => Action::ToggleAttentionFilter,
-        KeyCode::Char('z') => Action::ToggleCollapseDone,
+        KeyCode::Char('Z') => Action::ToggleCollapseDone,
         KeyCode::Char('c') => Action::OpenLinkPicker,
 
         _ => Action::Noop,
@@ -538,7 +538,7 @@ mod tests {
     #[test]
     fn normal_collapse_done() {
         assert_eq!(
-            map_normal_key(key(KeyCode::Char('z')), 1),
+            map_normal_key(key(KeyCode::Char('Z')), 1),
             Action::ToggleCollapseDone
         );
     }
@@ -581,7 +581,7 @@ mod tests {
 
     #[test]
     fn normal_noop() {
-        assert_eq!(map_normal_key(key(KeyCode::Char('y')), 1), Action::Noop);
+        assert_eq!(map_normal_key(key(KeyCode::Char('z')), 1), Action::Noop);
         assert_eq!(map_normal_key(key(KeyCode::F(1)), 1), Action::Noop);
         assert_eq!(map_normal_key(ctrl('x'), 1), Action::Noop);
     }

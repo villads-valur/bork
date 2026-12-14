@@ -87,7 +87,7 @@ const SECTIONS: &[Section] = &[
         bindings: &[
             ("/", "Search"),
             ("!", "Only cards that need you"),
-            ("z", "Collapse or expand Done"),
+            ("Shift+Z", "Collapse or expand Done"),
             ("P", "Sync PRs"),
             ("Shift+B", "Back up now"),
             ("W", "Prune worktrees"),
