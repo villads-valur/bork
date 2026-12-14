@@ -1194,7 +1194,10 @@ fn handle_debug_inspector(app: &mut App, action: Action) {
     match action {
         Action::DebugInspectorClose => app.close_debug_inspector(),
         Action::DebugInspectorScrollDown => {
-            app.debug_inspector_scroll = app.debug_inspector_scroll.saturating_add(1);
+            // Stop at the last line, or scrolling back up would first have
+            // to undo every key pressed past the end.
+            let last_line = app.debug_inspector_line_count().saturating_sub(1);
+            app.debug_inspector_scroll = (app.debug_inspector_scroll + 1).min(last_line);
         }
         Action::DebugInspectorScrollUp => {
             app.debug_inspector_scroll = app.debug_inspector_scroll.saturating_sub(1);
@@ -4810,6 +4813,18 @@ mod tests {
         let ctx = app.action_context();
         let ch = test_channels();
         handle_action(app, action, &ctx, &ch)
+    }
+
+    #[test]
+    fn debug_inspector_scroll_stops_at_the_last_line() {
+        let mut app = test_app();
+        app.open_debug_inspector("one\ntwo\nthree".into());
+        for _ in 0..10 {
+            act(&mut app, Action::DebugInspectorScrollDown);
+        }
+        assert_eq!(app.debug_inspector_scroll, 2);
+        act(&mut app, Action::DebugInspectorScrollUp);
+        assert_eq!(app.debug_inspector_scroll, 1);
     }
 
     #[test]

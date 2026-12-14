@@ -6,7 +6,7 @@ use ratatui::Frame;
 
 use crate::app::{App, Project};
 use crate::types::{GithubStackPullRequest, PrState};
-use crate::ui::{card, status_bar, styles};
+use crate::ui::{card, picker, status_bar, styles};
 
 pub fn render(frame: &mut Frame, app: &App) {
     let Some(details) = &app.stack_details else {
@@ -127,11 +127,15 @@ fn render_members(
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
 
-    let visible = inner.height.saturating_sub(3) as usize;
-    let offset = selected
-        .min(members.len().saturating_sub(1))
-        .saturating_sub(visible.saturating_sub(1));
-    for (row, member) in members.iter().skip(offset).take(visible).enumerate() {
+    let list_area = Rect::new(
+        inner.x,
+        inner.y + 2,
+        inner.width,
+        inner.height.saturating_sub(3),
+    );
+    let row_width = list_area.width.saturating_sub(picker::POINTER_WIDTH) as usize;
+    let mut rows = Vec::with_capacity(members.len());
+    for (index, member) in members.iter().enumerate() {
         let pr = project.pr_by_number(member.number);
         let mut status_spans = if member.state != PrState::Open {
             vec![Span::styled(
@@ -154,25 +158,22 @@ fn render_members(
                 Style::default().fg(styles::ACCENT),
             ));
         }
-        let pointer = if offset + row == selected { "▸" } else { " " };
-        let prefix = format!("{pointer}{:>2} #{} ", offset + row + 1, member.number);
+        let prefix = Span::styled(
+            format!("{:>2} #{} ", index + 1, member.number),
+            styles::dim_style(),
+        );
         let title = pr
             .map(|pr| pr.title.as_str())
             .unwrap_or(&member.head_branch);
-        let budget = (inner.width as usize).saturating_sub(
-            prefix.chars().count() + status_spans.iter().map(Span::width).sum::<usize>() + 2,
-        );
-        let mut spans = vec![
-            Span::styled(prefix, styles::dim_style()),
-            Span::raw(styles::truncate(title, budget)),
-        ];
+        let mut fixed = vec![&prefix];
+        fixed.extend(&status_spans);
+        let budget = picker::remaining_width(row_width, &fixed).saturating_sub(1);
+        let mut spans = vec![prefix, Span::raw(styles::truncate(title, budget))];
         spans.extend(status_spans);
-        let line = Line::from(spans);
-        frame.render_widget(
-            Paragraph::new(line),
-            Rect::new(inner.x, inner.y + row as u16 + 2, inner.width, 1),
-        );
+        rows.push(Line::from(spans));
     }
+    let selected = selected.min(members.len().saturating_sub(1));
+    picker::render_list(frame, list_area, rows, selected);
     let footer = if let Some((message, _)) = &app.message {
         Line::styled(message.clone(), styles::dim_style())
     } else {
@@ -185,11 +186,7 @@ fn render_members(
             ("Esc", "close"),
         ]);
         hints.push_span(Span::styled(
-            format!(
-                "  {}/{}",
-                (offset + visible).min(members.len()),
-                members.len()
-            ),
+            format!("  {}/{}", (selected + 1).min(members.len()), members.len()),
             styles::dim_style(),
         ));
         hints
