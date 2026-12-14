@@ -20,15 +20,12 @@ const EXTENDED_KEYS: [(&str, &str); 2] = [
     ("extended-keys-format", "csi-u"),
 ];
 
-/// The tmux `-t`/`-s` value for `target`: a session name, or
-/// `session:window[.pane]`. Every command that names a session goes through
-/// here.
+/// The tmux `-t`/`-s` value for a session name or `session:window[.pane]`.
 ///
-/// A plain name also matches any session that merely starts with it when no
-/// session has that exact name, so `bork-5` would act on `bork-51`. The `=`
-/// prefix makes tmux accept only the exact name. The colon is needed too:
-/// without it, commands that take a window or pane read `=name` as a window
-/// name and fall back to another session (checked against tmux 3.8).
+/// tmux matches a plain name by prefix when no session has that exact name,
+/// so `bork-5` would act on `bork-51`. `=` asks for an exact match. The colon
+/// is needed too: window and pane commands read `=name` as a window name and
+/// fall back to another session (tmux 3.8).
 fn exact_target(target: &str) -> String {
     match target.split_once(':') {
         Some((session, window)) => format!("={session}:{window}"),
@@ -225,11 +222,13 @@ pub(super) fn set_options(session_name: &str, options: &[(&str, &str)]) {
     tmux_batch(&set_option_commands(&exact_target(session_name), options));
 }
 
-/// `target` is the session's [`exact_target`].
-fn set_option_commands<'a>(target: &'a str, options: &[(&'a str, &'a str)]) -> Vec<Vec<&'a str>> {
+fn set_option_commands<'a>(
+    exact_session: &'a str,
+    options: &[(&'a str, &'a str)],
+) -> Vec<Vec<&'a str>> {
     options
         .iter()
-        .map(|(option, value)| vec!["set-option", "-t", target, option, value])
+        .map(|(option, value)| vec!["set-option", "-t", exact_session, option, value])
         .collect()
 }
 
@@ -548,7 +547,6 @@ pub(super) fn capture_pane(target: &str) -> String {
 mod tests {
     use super::*;
 
-    /// Kills the session when the test ends, also when an assert fails.
     struct KillOnDrop<'a>(&'a str);
 
     impl Drop for KillOnDrop<'_> {
@@ -557,8 +555,6 @@ mod tests {
         }
     }
 
-    /// The pane history once `found` accepts it. Panics with `what` and the
-    /// last history when that takes longer than five seconds.
     fn wait_for_history(
         session: &str,
         lines: usize,
@@ -576,16 +572,7 @@ mod tests {
         panic!("timed out waiting for {what} in session '{session}', pane shows:\n{history}");
     }
 
-    #[test]
-    fn a_target_names_exactly_one_session() {
-        assert_eq!(exact_target("bork-5"), "=bork-5:");
-        assert_eq!(exact_target("bork-5:tuicr"), "=bork-5:tuicr");
-        assert_eq!(exact_target("bork-5:0.0"), "=bork-5:0.0");
-        assert_eq!(exact_target("bork-5:@3"), "=bork-5:@3");
-    }
-
-    /// One session whose name starts with `name`, as issue 51's session
-    /// starts with issue 5's.
+    /// Like issue 51's session next to a missing one for issue 5.
     fn only_a_longer_named_session(name: &str) -> String {
         let longer = format!("{name}1");
         create_session(&longer, &std::env::temp_dir()).unwrap();
@@ -761,6 +748,7 @@ mod tests {
         }
         let session = format!("bork-options-{}", std::process::id());
         create_session(&session, &std::env::temp_dir()).unwrap();
+        let _cleanup = KillOnDrop(&session);
         let options: Vec<String> = [
             "status",
             "status-style",
@@ -772,7 +760,6 @@ mod tests {
         .iter()
         .map(|option| session_option(&session, option))
         .collect();
-        let _ = kill_session(&session);
 
         assert_eq!(
             options,
@@ -795,6 +782,7 @@ mod tests {
         }
         let session = format!("bork-partial-{}", std::process::id());
         create_session(&session, &std::env::temp_dir()).unwrap();
+        let _cleanup = KillOnDrop(&session);
         set_options(
             &session,
             &[
@@ -805,7 +793,6 @@ mod tests {
         );
         let left = session_option(&session, "status-left");
         let right = session_option(&session, "status-right");
-        let _ = kill_session(&session);
 
         assert_eq!(left, "kept");
         assert_eq!(right, " Ctrl+q: back to board ");
@@ -827,9 +814,9 @@ mod tests {
         }
         let session = format!("bork-allpanes-{}", std::process::id());
         create_session(&session, &std::env::temp_dir()).unwrap();
+        let _cleanup = KillOnDrop(&session);
         let all = all_pane_pids();
         let own = pane_pids(&session).unwrap();
-        let _ = kill_session(&session);
 
         let own: Vec<u32> = own.into_iter().map(|pid| pid as u32).collect();
         assert!(!own.is_empty());

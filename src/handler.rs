@@ -2871,25 +2871,18 @@ pub fn delete_issue_from_app(
     Some(entry)
 }
 
-#[cfg(not(test))]
 fn launch_session(
     issue: &Issue,
     config: &AppConfig,
 ) -> Result<agent::LaunchOutcome, crate::error::AppError> {
+    // A real launch would run the test binary in a tmux pane and leave the
+    // session behind.
+    if cfg!(test) {
+        return Err(crate::error::AppError::Tmux(
+            "sessions are not launched under test".to_string(),
+        ));
+    }
     agent::launch_session(issue, config)
-}
-
-/// Stubbed under test: a real launch types this binary's path into a tmux
-/// pane, which under test is the test binary, and nothing kills the session
-/// the detached launch thread leaves behind.
-#[cfg(test)]
-fn launch_session(
-    _issue: &Issue,
-    _config: &AppConfig,
-) -> Result<agent::LaunchOutcome, crate::error::AppError> {
-    Err(crate::error::AppError::Tmux(
-        "sessions are not launched under test".to_string(),
-    ))
 }
 
 fn launch_and_report(issue: Issue, config: AppConfig) -> ActionResult {
