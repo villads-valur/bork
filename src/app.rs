@@ -2673,6 +2673,18 @@ impl App {
         vec![self.focused_project.clone()]
     }
 
+    pub fn focus_swimlane(&mut self, lane: usize, query: &str) {
+        let Some(target_id) = self.visible_swimlanes().get(lane).cloned() else {
+            return;
+        };
+        let column = self.active_project().selected_column;
+        self.focused_swimlane = lane;
+        if let Some(project) = self.find_project_mut(&target_id) {
+            project.selected_column = column;
+            project.clamp_row(query);
+        }
+    }
+
     pub fn visible_swimlane_count(&self) -> usize {
         if let Some(ref sidebar) = self.sidebar {
             if !sidebar.swimlanes.is_empty() {
