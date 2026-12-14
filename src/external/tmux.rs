@@ -539,8 +539,10 @@ mod test_server {
 
     // The developer's login shell is slow to start, and their PATH has real
     // tools (an installed `tuicr`) that a test typing the name would start.
+    // No prompt: dash prints it in front of the output of a command typed
+    // before the shell was ready, so the first line would read `$ output`.
     const CONFIG: &str = "set -g default-shell /bin/sh\n\
-        set -g default-command 'PATH=/usr/bin:/bin exec /bin/sh'\n";
+        set -g default-command 'PATH=/usr/bin:/bin PS1= exec /bin/sh'\n";
 
     // `read` returns when the test process dies and its end of stdin closes.
     const WATCHDOG: &str = "trap '' INT TERM HUP\n\
