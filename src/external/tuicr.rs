@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
@@ -19,6 +20,8 @@ fn tuicr_command() -> Command {
 
 const TUICR_WINDOW: &str = "tuicr";
 const MODE_OPTION: &str = "@bork-tuicr-mode";
+const PANE_SETTLE: Duration = Duration::from_secs(5);
+const PANE_SETTLE_POLL: Duration = Duration::from_millis(100);
 
 /// Show tuicr in `session`, reusing its tuicr window when there is one.
 pub fn open_in_session(session: &str, cwd: &Path, pr: Option<u32>) -> Result<(), AppError> {
@@ -37,7 +40,7 @@ pub fn open_in_session(session: &str, cwd: &Path, pr: Option<u32>) -> Result<(),
 /// typed into.
 fn resume_tuicr(target: &str, cwd: &Path, pr: Option<u32>) -> Result<(), AppError> {
     let wanted = mode(pr);
-    match mux::pane_current_command(target).as_deref() {
+    match settled_pane_command(target).as_deref() {
         Some("tuicr") if mux::window_option(target, MODE_OPTION) == Some(wanted) => Ok(()),
         Some("tuicr") => {
             mux::respawn_pane(target, cwd)?;
@@ -45,6 +48,29 @@ fn resume_tuicr(target: &str, cwd: &Path, pr: Option<u32>) -> Result<(), AppErro
         }
         Some(command) if process::is_shell(command) => start_tuicr(target, pr),
         _ => Ok(()),
+    }
+}
+
+/// The pane's command once it is a shell or tuicr. A pane whose shell is
+/// still starting reports something else for a moment (`tmux`, its start
+/// command, a profile helper), so another program only counts as one when it
+/// is still there after `PANE_SETTLE`.
+fn settled_pane_command(target: &str) -> Option<String> {
+    settled_command(PANE_SETTLE, || mux::pane_current_command(target))
+}
+
+fn settled_command(
+    settle: Duration,
+    mut current_command: impl FnMut() -> Option<String>,
+) -> Option<String> {
+    let deadline = Instant::now() + settle;
+    loop {
+        let command = current_command()?;
+        let settled = command == "tuicr" || process::is_shell(&command);
+        if settled || Instant::now() >= deadline {
+            return Some(command);
+        }
+        std::thread::sleep(PANE_SETTLE_POLL);
     }
 }
 
@@ -296,6 +322,70 @@ mod tests {
         assert_eq!(run_stack("\n\n", true), "pr 18\n");
     }
 
+    /// A pane that reports `commands` one probe at a time, then keeps
+    /// reporting the last one.
+    fn pane_reporting(commands: &[&str]) -> impl FnMut() -> Option<String> {
+        let mut commands: Vec<String> = commands.iter().rev().map(|c| c.to_string()).collect();
+        move || {
+            if commands.len() > 1 {
+                commands.pop()
+            } else {
+                commands.last().cloned()
+            }
+        }
+    }
+
+    #[test]
+    fn a_pane_whose_shell_is_still_starting_settles_on_the_shell() {
+        let pane = pane_reporting(&["tmux", "PATH='/tmp/bin:/usr/bin'", "zsh"]);
+
+        assert_eq!(
+            settled_command(Duration::from_secs(60), pane).as_deref(),
+            Some("zsh")
+        );
+    }
+
+    #[test]
+    fn a_pane_running_tuicr_or_a_shell_settles_at_once() {
+        let mut probes = 0;
+        let command = settled_command(Duration::from_secs(60), || {
+            probes += 1;
+            Some("tuicr".to_string())
+        });
+
+        assert_eq!(command.as_deref(), Some("tuicr"));
+        assert_eq!(probes, 1);
+    }
+
+    #[test]
+    fn another_program_is_reported_once_the_settle_time_is_up() {
+        let pane = pane_reporting(&["cat"]);
+
+        assert_eq!(
+            settled_command(Duration::from_millis(150), pane).as_deref(),
+            Some("cat")
+        );
+    }
+
+    #[test]
+    fn a_pane_that_is_gone_is_not_waited_for() {
+        let mut probes = 0;
+        let command = settled_command(Duration::from_secs(60), || {
+            probes += 1;
+            None
+        });
+
+        assert_eq!(command, None);
+        assert_eq!(probes, 1);
+    }
+
+    /// Not `bork-tuicr-…`: tmux matches `-t` by prefix, so the update tests'
+    /// `kill-session -t bork-tui` would kill such a session whenever it is
+    /// the only one that starts with `bork-tui`.
+    fn session_name(label: &str) -> String {
+        format!("review-test-{label}-{}", std::process::id())
+    }
+
     fn tuicr_windows(session: &str) -> usize {
         tmux::window_names(session)
             .iter()
@@ -310,7 +400,7 @@ mod tests {
             return;
         }
 
-        let session = format!("bork-tuicr-reopen-{}", std::process::id());
+        let session = session_name("reopen");
         let cwd = std::env::temp_dir();
         tmux::create_session(&session, &cwd).unwrap();
 
@@ -327,52 +417,95 @@ mod tests {
     /// A session whose new windows run a plain `/bin/sh` with a fake `tuicr`
     /// on `PATH`. The fake is compiled rather than scripted because macOS
     /// reports a script by its interpreter's name; it logs each launch's
-    /// arguments and stays in the foreground as `tuicr`, like the real one.
+    /// arguments and every line typed into it, and stays in the foreground
+    /// as `tuicr`, like the real one.
+    ///
+    /// Run as `slow-shell`, the same binary is a shell that is still
+    /// starting: it waits for `release_slow_shells` and a little longer,
+    /// then becomes `/bin/sh`.
     struct FakeTuicrSession {
         name: String,
-        log: std::path::PathBuf,
+        log: PathBuf,
+        release: PathBuf,
         _dir: tempfile::TempDir,
     }
 
     const FAKE_TUICR: &str = r#"
-use std::io::Write;
+use std::io::{BufRead, Write};
+use std::os::unix::process::CommandExt;
+use std::time::Duration;
 fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args = std::env::args();
+    let program = args.next().unwrap();
     let log = std::env::var("FAKE_TUICR_LOG").unwrap();
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
-    writeln!(file, "{}", args.join(" ")).unwrap();
-    std::thread::sleep(std::time::Duration::from_secs(600));
+    if program.ends_with("slow-shell") {
+        let release = std::env::var("FAKE_SHELL_RELEASE").unwrap();
+        while !std::path::Path::new(&release).exists() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        panic!("{}", std::process::Command::new("/bin/sh").exec());
+    }
+    let record = |line: String| {
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+        writeln!(file, "{line}").unwrap();
+    };
+    record(format!("launch {}", args.collect::<Vec<_>>().join(" ")));
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        record(format!("input {line}"));
+    }
+    std::thread::sleep(Duration::from_secs(600));
 }
 "#;
 
+    fn fake_tuicr_bin() -> &'static Path {
+        static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        BIN.get_or_init(|| {
+            let bin = tmux::test_scratch_dir().join("fake-tuicr");
+            std::fs::create_dir_all(&bin).unwrap();
+            let source = bin.join("fake_tuicr.rs");
+            std::fs::write(&source, FAKE_TUICR).unwrap();
+            run::status(
+                Command::new("rustc")
+                    .arg("-o")
+                    .arg(bin.join("tuicr"))
+                    .arg(&source),
+            )
+            .unwrap();
+            std::fs::copy(bin.join("tuicr"), bin.join("slow-shell")).unwrap();
+            bin
+        })
+    }
+
+    const SYNC_MARKER: &str = "sync-";
+
     impl FakeTuicrSession {
         fn start(label: &str) -> Self {
-            let dir = tempfile::tempdir().unwrap();
-            let bin = dir.path().join("bin");
-            std::fs::create_dir_all(&bin).unwrap();
-            let source = dir.path().join("fake_tuicr.rs");
-            std::fs::write(&source, FAKE_TUICR).unwrap();
-            let compiled = Command::new("rustc")
-                .arg("-o")
-                .arg(bin.join("tuicr"))
-                .arg(&source)
-                .status()
-                .unwrap();
-            assert!(compiled.success());
+            Self::start_with_shell(label, "/bin/sh")
+        }
 
+        /// New windows hold off their shell until `release_slow_shells`.
+        fn start_with_slow_shells(label: &str) -> Self {
+            Self::start_with_shell(label, "slow-shell")
+        }
+
+        fn start_with_shell(label: &str, shell: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
             let log = dir.path().join("launches");
-            let name = format!("bork-tuicr-{label}-{}", std::process::id());
+            let release = dir.path().join("release-slow-shells");
+            let name = session_name(label);
             tmux::create_session(&name, dir.path()).unwrap();
-            // A login shell would rebuild PATH from the system profile.
             let default_command = format!(
-                "PATH='{}:/usr/bin:/bin' FAKE_TUICR_LOG='{}' exec /bin/sh",
-                bin.display(),
-                log.display()
+                "PATH='{}:/usr/bin:/bin' FAKE_TUICR_LOG='{}' FAKE_SHELL_RELEASE='{}' exec {shell}",
+                fake_tuicr_bin().display(),
+                log.display(),
+                release.display()
             );
             tmux::set_options(&name, &[("default-command", &default_command)]);
             Self {
                 name,
                 log,
+                release,
                 _dir: dir,
             }
         }
@@ -381,16 +514,61 @@ fn main() {
             self._dir.path()
         }
 
-        fn launches(&self) -> Vec<String> {
+        fn tuicr_window(&self) -> String {
+            format!("{}:{TUICR_WINDOW}", self.name)
+        }
+
+        fn logged(&self, kind: &str) -> Vec<String> {
             std::fs::read_to_string(&self.log)
                 .unwrap_or_default()
                 .lines()
+                .filter_map(|line| line.strip_prefix(kind)?.strip_prefix(' '))
                 .map(str::to_string)
                 .collect()
         }
 
+        /// The arguments of each tuicr launch, in order.
+        fn launches(&self) -> Vec<String> {
+            self.logged("launch")
+        }
+
+        /// The lines typed into a running tuicr, in order.
+        fn typed_into_tuicr(&self) -> Vec<String> {
+            self.logged("input")
+                .into_iter()
+                .filter(|line| !line.starts_with(SYNC_MARKER))
+                .collect()
+        }
+
         fn wait_for_launches(&self, count: usize) {
-            wait_until(|| self.launches().len() >= count);
+            wait_until(
+                || {
+                    format!(
+                        "{count} tuicr launch(es), saw {:?} with the pane running {:?} and showing {:?}",
+                        self.launches(),
+                        tmux::pane_current_command(&self.tuicr_window()),
+                        tmux::capture_pane(&self.tuicr_window()).trim_end()
+                    )
+                },
+                || self.launches().len() >= count,
+            );
+        }
+
+        /// Waits until the tuicr in the window has read everything typed
+        /// before this call. Input reaches it in order, and a restarted tuicr
+        /// logs its launch first, so `launches` and `typed_into_tuicr` are
+        /// final for everything done so far.
+        fn sync(&self) {
+            let marker = format!("{SYNC_MARKER}{}", self.logged("input").len());
+            tmux::send_keys(&self.tuicr_window(), &marker).unwrap();
+            wait_until(
+                || format!("tuicr to read {marker}, it read {:?}", self.logged("input")),
+                || self.logged("input").contains(&marker),
+            );
+        }
+
+        fn release_slow_shells(&self) {
+            std::fs::write(&self.release, "").unwrap();
         }
     }
 
@@ -400,17 +578,33 @@ fn main() {
         }
     }
 
-    fn wait_until(condition: impl Fn() -> bool) {
-        for _ in 0..50 {
-            if condition() {
-                return;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+    const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+
+    /// Polls until `condition` holds. Panics after `WAIT_TIMEOUT`, naming
+    /// what it waited for, so a wait that never comes true fails right here
+    /// rather than in a later assertion.
+    fn wait_until(waiting_for: impl Fn() -> String, condition: impl Fn() -> bool) {
+        let deadline = Instant::now() + WAIT_TIMEOUT;
+        while !condition() {
+            assert!(
+                Instant::now() < deadline,
+                "timed out after {WAIT_TIMEOUT:?} waiting for {}",
+                waiting_for()
+            );
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
-    fn tuicr_is_running(session: &str) -> bool {
-        tmux::pane_current_command(&format!("{session}:tuicr")).as_deref() == Some("tuicr")
+    fn wait_for_pane_command(target: &str, command: &str) {
+        wait_until(
+            || {
+                format!(
+                    "the pane to run {command}, it runs {:?}",
+                    tmux::pane_current_command(target)
+                )
+            },
+            || tmux::pane_current_command(target).as_deref() == Some(command),
+        );
     }
 
     #[test]
@@ -422,13 +616,12 @@ fn main() {
         let session = FakeTuicrSession::start("running");
 
         open_in_session(&session.name, session.cwd(), None).unwrap();
-        // The pane reports tuicr before it has logged its launch.
-        wait_until(|| tuicr_is_running(&session.name));
         session.wait_for_launches(1);
         open_in_session(&session.name, session.cwd(), None).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        session.sync();
 
         assert_eq!(session.launches(), [""]);
+        assert_eq!(session.typed_into_tuicr(), Vec::<String>::new());
     }
 
     #[test]
@@ -440,8 +633,6 @@ fn main() {
         let session = FakeTuicrSession::start("mode");
 
         open_in_session(&session.name, session.cwd(), None).unwrap();
-        // The pane reports tuicr before it has logged its launch.
-        wait_until(|| tuicr_is_running(&session.name));
         session.wait_for_launches(1);
         open_in_session(&session.name, session.cwd(), Some(12)).unwrap();
         session.wait_for_launches(2);
@@ -459,12 +650,11 @@ fn main() {
         let session = FakeTuicrSession::start("switch");
 
         open_in_session(&session.name, session.cwd(), Some(12)).unwrap();
-        // The pane reports tuicr before it has logged its launch.
-        wait_until(|| tuicr_is_running(&session.name));
         session.wait_for_launches(1);
         open_in_session(&session.name, session.cwd(), Some(12)).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        session.sync();
         assert_eq!(session.launches(), ["pr 12"]);
+        assert_eq!(session.typed_into_tuicr(), Vec::<String>::new());
 
         open_in_session(&session.name, session.cwd(), Some(13)).unwrap();
         session.wait_for_launches(2);
@@ -481,12 +671,23 @@ fn main() {
         }
         let session = FakeTuicrSession::start("foreign");
         tmux::create_window(&session.name, "tuicr", session.cwd()).unwrap();
-        let target = format!("{}:tuicr", session.name);
+        let target = session.tuicr_window();
         tmux::send_keys(&target, "cat").unwrap();
-        wait_until(|| tmux::pane_current_command(&target).as_deref() == Some("cat"));
+        wait_for_pane_command(&target, "cat");
 
         open_in_session(&session.name, session.cwd(), None).unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(300));
+        // cat repeats its input in order, so once it has repeated this line
+        // the pane shows everything typed before it.
+        tmux::send_keys(&target, "after-open").unwrap();
+        wait_until(
+            || {
+                format!(
+                    "cat to repeat after-open, the pane shows {:?}",
+                    tmux::capture_pane(&target)
+                )
+            },
+            || tmux::capture_pane(&target).matches("after-open").count() == 2,
+        );
 
         assert_eq!(tmux::pane_current_command(&target).as_deref(), Some("cat"));
         assert!(!tmux::capture_pane(&target).contains("tuicr"));
@@ -494,6 +695,24 @@ fn main() {
             tmux::active_window_name(&session.name).as_deref(),
             Some("tuicr")
         );
+    }
+
+    #[test]
+    fn a_tuicr_window_whose_shell_is_still_starting_gets_tuicr() {
+        if !tmux::tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let session = FakeTuicrSession::start_with_slow_shells("starting");
+        tmux::create_window(&session.name, "tuicr", session.cwd()).unwrap();
+        let target = session.tuicr_window();
+        wait_for_pane_command(&target, "slow-shell");
+
+        session.release_slow_shells();
+        open_in_session(&session.name, session.cwd(), None).unwrap();
+        session.wait_for_launches(1);
+
+        assert_eq!(session.launches(), [""]);
     }
 
     #[test]
@@ -523,7 +742,7 @@ fn main() {
             return;
         }
 
-        let session = format!("bork-tuicr-review-session-{}", std::process::id());
+        let session = session_name("review-session");
         let cwd = std::env::temp_dir();
 
         let launched = launch_review_session(&session, &cwd, None);
@@ -543,7 +762,7 @@ fn main() {
             return;
         }
 
-        let session = format!("bork-tuicr-focus-{}", std::process::id());
+        let session = session_name("focus");
         let cwd = std::env::temp_dir();
         tmux::create_session(&session, &cwd).unwrap();
         tmux::create_window(&session, "terminal", &cwd).unwrap();
