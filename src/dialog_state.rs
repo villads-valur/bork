@@ -23,6 +23,13 @@ pub enum DialogField {
     Prompt,
 }
 
+/// The kinds the Kind field offers, in the order it shows and cycles them.
+pub const KIND_ORDER: [IssueKind; 3] = [
+    IssueKind::Agentic,
+    IssueKind::Orchestrator,
+    IssueKind::NonAgentic,
+];
+
 pub struct DialogState {
     pub kind: IssueKind,
     /// Always a single line. Read it with `title_text`.
@@ -84,10 +91,9 @@ fn make_prompt_textarea(text: &str) -> TextArea<'static> {
     make_textarea(text.lines().map(String::from).collect(), WrapMode::Word)
 }
 
-/// The title wraps anywhere, since it is one line that can be one long word.
 fn make_title_textarea(text: &str) -> TextArea<'static> {
     let line = text.replace(['\n', '\r'], " ");
-    make_textarea(vec![line], WrapMode::Glyph)
+    make_textarea(vec![line], WrapMode::WordOrGlyph)
 }
 
 impl DialogState {
@@ -238,7 +244,6 @@ impl DialogState {
         &self.title.lines()[0]
     }
 
-    /// Whether the dialog edits an existing issue rather than creating one.
     pub fn is_editing(&self) -> bool {
         self.editing_issue_id.is_some()
     }
@@ -304,7 +309,6 @@ impl DialogState {
         self.step_field(-1);
     }
 
-    /// Moves the focus `step` fields along `ordered_fields`, wrapping round.
     fn step_field(&mut self, step: isize) {
         let fields = self.ordered_fields();
         let current = fields
@@ -315,7 +319,6 @@ impl DialogState {
         self.focused = fields[next as usize];
     }
 
-    /// The text field under the cursor, if the focus is on one.
     fn focused_text(&mut self) -> Option<&mut TextArea<'static>> {
         match self.focused {
             DialogField::Title => Some(&mut self.title),
@@ -329,11 +332,6 @@ impl DialogState {
             // Cloud cards keep their kind; the selector never offers Cloud.
             DialogField::Kind if self.kind == IssueKind::Cloud => {}
             DialogField::Kind => {
-                const KIND_ORDER: [IssueKind; 3] = [
-                    IssueKind::Agentic,
-                    IssueKind::Orchestrator,
-                    IssueKind::NonAgentic,
-                ];
                 let idx = KIND_ORDER.iter().position(|k| *k == self.kind).unwrap_or(0);
                 match c {
                     ' ' => self.kind = KIND_ORDER[(idx + 1) % KIND_ORDER.len()],

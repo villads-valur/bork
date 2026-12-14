@@ -8,6 +8,7 @@ use ratatui::Frame;
 use ratatui_textarea::TextArea;
 
 use crate::app::{App, DialogField, MessageKind};
+use crate::dialog_state::KIND_ORDER;
 use crate::types::{AgentMode, IssueKind};
 use crate::ui::styles;
 
@@ -48,26 +49,19 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
         area
     };
 
-    let kind_options = [
-        (IssueKind::Agentic, "Agentic"),
-        (IssueKind::Orchestrator, "Orchestrator"),
-        (IssueKind::NonAgentic, "Todo"),
-    ];
     let kind_field = if dialog.kind == IssueKind::Cloud {
         // Cloud cards keep their kind; the selector never offers Cloud.
         RadioField {
             label: "Kind:",
-            options: vec!["Cloud".to_string()],
+            options: vec![kind_label(IssueKind::Cloud)],
             selected: Some(0),
             note: "locked",
         }
     } else {
         RadioField {
             label: "Kind:",
-            options: kind_options.map(|(_, name)| name.to_string()).to_vec(),
-            selected: kind_options
-                .iter()
-                .position(|(kind, _)| *kind == dialog.kind),
+            options: KIND_ORDER.map(kind_label).to_vec(),
+            selected: KIND_ORDER.iter().position(|kind| *kind == dialog.kind),
             note: "",
         }
     };
@@ -220,9 +214,10 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
     render_scrollbar(frame, &dialog.prompt, prompt_text_area);
 
     let footer_y = inner.y + inner.height - 2;
-    let on_external_field = dialog.is_on_linear_field()
-        || dialog.is_on_linear_project_field()
-        || dialog.is_on_github_field();
+    let on_external_field = matches!(
+        focused,
+        DialogField::Linear | DialogField::LinearProject | DialogField::GithubPr
+    );
     let submit_hint = if dialog.is_editing() || dialog.kind == IssueKind::NonAgentic {
         "save"
     } else {
@@ -248,7 +243,7 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
             } else {
                 hints.push(("Enter", "next"));
             }
-            if dialog.is_on_agent_field() && dialog.shows_session(dialog.agent_kind, sessions) {
+            if focused == DialogField::Agent && dialog.shows_session(dialog.agent_kind, sessions) {
                 hints.push(("Bksp", "new session"));
             }
             hints.extend([("Ctrl+S", submit_hint), ("Esc", "cancel")]);
@@ -258,7 +253,16 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
     frame.render_widget(Paragraph::new(footer), footer_area);
 }
 
-/// The label column every field row starts with, highlighted when focused.
+fn kind_label(kind: IssueKind) -> String {
+    let label = match kind {
+        IssueKind::Agentic => "Agentic",
+        IssueKind::Orchestrator => "Orchestrator",
+        IssueKind::NonAgentic => "Todo",
+        IssueKind::Cloud => "Cloud",
+    };
+    label.to_string()
+}
+
 fn field_label(label: &str, focused: bool) -> Span<'static> {
     let style = if focused {
         styles::accent_bold()
@@ -394,11 +398,7 @@ mod tests {
     use crate::types::{AgentKind, Column, Issue, LinkedGithubPr};
 
     fn row_of(width: u16, draw: impl FnOnce(&mut Frame, Rect)) -> String {
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 1)).unwrap();
-        terminal.draw(|frame| draw(frame, frame.area())).unwrap();
-        let buffer = terminal.backend().buffer();
-        let row: String = (0..width).map(|x| buffer[(x, 0)].symbol()).collect();
+        let row = crate::ui::test_screen(width, 1, |frame| draw(frame, frame.area())).remove(0);
         row.trim_end().to_string()
     }
 
@@ -475,13 +475,7 @@ mod tests {
     }
 
     fn dialog_screen(app: &App) -> Vec<String> {
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 40)).unwrap();
-        terminal.draw(|frame| render_dialog(frame, app)).unwrap();
-        let buffer = terminal.backend().buffer();
-        (0..40)
-            .map(|y| (0..100).map(|x| buffer[(x, y)].symbol()).collect())
-            .collect()
+        crate::ui::test_screen(100, 40, |frame| render_dialog(frame, app))
     }
 
     fn app_with_dialog(dialog: DialogState) -> App {
