@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::global_config::global_config_dir;
 use crate::toml_lite::{self, Table, Value};
-use crate::types::{parse_value_enum, AgentKind, AgentMode, DeletedIssue, Issue};
+use crate::types::{parse_agent_kind, parse_value_enum, AgentKind, AgentMode, DeletedIssue, Issue};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -416,7 +416,7 @@ impl ConfigKey {
             },
             Field::Text(_) | Field::NonEmptyText(_) | Field::Name(_) => Ok(toml_lite::quote(input)),
             Field::Agent(_) => {
-                let agent = crate::parse_agent_kind(input).map_err(anyhow::Error::msg)?;
+                let agent = parse_agent_kind(input).map_err(anyhow::Error::msg)?;
                 Ok(toml_lite::quote(&agent.to_string()))
             }
             Field::Mode(_) => {
@@ -435,7 +435,7 @@ impl ConfigKey {
                 };
                 let agents = names
                     .iter()
-                    .map(|name| crate::parse_agent_kind(name).map_err(anyhow::Error::msg))
+                    .map(|name| parse_agent_kind(name).map_err(anyhow::Error::msg))
                     .collect::<anyhow::Result<Vec<_>>>()?;
                 Ok(toml_lite::quote_list(&agent_names(&agents)))
             }
@@ -552,15 +552,12 @@ fn default_project_name(project_root: &Path) -> String {
 
 /// Read one config file. A missing file is an empty table.
 fn read_table(path: &Path) -> Table {
-    if !path.exists() {
-        return Table::new();
-    }
-    let contents = match fs::read_to_string(path) {
+    let contents = match read_or_empty(path) {
         Ok(contents) => contents,
         Err(err) => {
             // An unreadable config silently becoming "no config" would make
             // the user's settings vanish with no explanation.
-            eprintln!("bork: warning: could not read {}: {err}", path.display());
+            eprintln!("bork: warning: {err:#}");
             return Table::new();
         }
     };
@@ -1379,7 +1376,7 @@ teardown_script = "docker compose down"
     }
 
     #[test]
-    fn project_config_empty_yields_no_values() {
+    fn project_config_empty_yields_the_defaults() {
         let p = project_config("");
         assert_eq!(p.project_name, default_project_name(Path::new(".")));
         assert_eq!(p.agent_kind, AgentKind::OpenCode);
@@ -1407,7 +1404,7 @@ agent_kind = "opencode"
     }
 
     #[test]
-    fn project_config_invalid_ttl_is_none() {
+    fn project_config_invalid_ttl_keeps_the_default() {
         let p = project_config(r#"done_session_ttl = "notanumber""#);
         assert_eq!(p.done_session_ttl, DEFAULT_DONE_SESSION_TTL);
     }

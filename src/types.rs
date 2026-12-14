@@ -19,6 +19,19 @@ pub fn parse_value_enum<T: ValueEnum>(value: &str) -> Result<T, String> {
     })
 }
 
+/// [`AgentKind::parse`] with an error that lists the agents, for `--agent`
+/// flags and `bork config set`. Agent names come from the provider registry,
+/// so `AgentKind` is not a `ValueEnum`.
+pub fn parse_agent_kind(value: &str) -> Result<AgentKind, String> {
+    AgentKind::parse(value).ok_or_else(|| {
+        format!(
+            "Unknown agent '{}'. Options: {}",
+            value,
+            crate::external::agent::display_names_csv()
+        )
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 pub enum Column {
     #[serde(alias = "Planning")]

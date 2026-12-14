@@ -60,7 +60,7 @@ use app::{App, InputMode, Project, ProjectId};
 use global_config::ReloadResult;
 use handler::{ActionResult, PostAction};
 use input::map_key_to_action;
-use types::{AgentKind, AgentMode, AgentStatusInfo, Column, IssueKind};
+use types::{parse_agent_kind, AgentKind, AgentMode, AgentStatusInfo, Column, IssueKind};
 
 use external::git::{GitPollResult, GitPoller, GitStatusPool, PollClass};
 use external::linear::LinearPollResult;
@@ -1164,16 +1164,6 @@ enum IntegrationCommand {
         /// Second issue ID (e.g. bork-3)
         issue_b: String,
     },
-}
-
-fn parse_agent_kind(s: &str) -> Result<AgentKind, String> {
-    AgentKind::parse(s).ok_or_else(|| {
-        format!(
-            "Unknown agent '{}'. Options: {}",
-            s,
-            external::agent::display_names_csv()
-        )
-    })
 }
 
 fn main() -> anyhow::Result<()> {

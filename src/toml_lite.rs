@@ -183,7 +183,7 @@ pub fn parse_value(raw: &str) -> Value {
         return Value::List(list);
     }
     let token = parse_token(raw);
-    if is_quoted(raw.trim()) {
+    if unquoted(raw.trim()).is_some() {
         return Value::String(token);
     }
     if token == "true" {
@@ -247,10 +247,6 @@ fn unquoted(trimmed: &str) -> Option<(&str, char)> {
         let inner = trimmed.strip_prefix(quote)?.strip_suffix(quote)?;
         Some((inner, quote))
     })
-}
-
-fn is_quoted(trimmed: &str) -> bool {
-    unquoted(trimmed).is_some()
 }
 
 fn unescape_double_quoted(value: &str) -> String {
