@@ -225,7 +225,6 @@ pub struct LaunchOutcome {
 /// so bulk launches, which run one after another, can't pick up each
 /// other's ids.
 pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome, AppError> {
-
     let session_name = issue.session_name(&config.project_name);
     let cwd = &config.project_root;
 
