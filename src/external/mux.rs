@@ -101,7 +101,7 @@ pub fn list_sessions() -> HashSet<String> {
 pub fn create_session(name: &str, cwd: &Path) -> Result<(), AppError> {
     match backend() {
         Backend::Tmux => tmux::create_session(name, cwd),
-        Backend::Rex => rex::create_session_with_env(name, cwd, &[]),
+        Backend::Rex => rex::create_session_with_env(name, cwd, &[], None),
     }
 }
 
@@ -117,14 +117,17 @@ pub fn create_named_session(name: &str, cwd: &Path, window: &str) -> Result<(), 
     }
 }
 
+/// Create a session with `env` set in its shells and its first window
+/// named `window` from the start.
 pub fn create_session_with_env(
     name: &str,
     cwd: &Path,
     env: &[(&str, &str)],
+    window: &str,
 ) -> Result<(), AppError> {
     match backend() {
-        Backend::Tmux => tmux::create_session_with_env(name, cwd, env),
-        Backend::Rex => rex::create_session_with_env(name, cwd, env),
+        Backend::Tmux => tmux::create_session_with_env(name, cwd, env, Some(window)),
+        Backend::Rex => rex::create_session_with_env(name, cwd, env, Some(window)),
     }
 }
 
