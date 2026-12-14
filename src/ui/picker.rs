@@ -13,7 +13,6 @@ use crate::ui::{status_bar, styles};
 const MIN_WIDTH: u16 = 50;
 const MAX_WIDTH: u16 = 100;
 const VISIBLE_ROWS: u16 = 10;
-/// One blank column between the border and the content, on each side.
 const SIDE_PADDING: u16 = 1;
 const POINTER: &str = "\u{25b8} ";
 /// Columns `render_list` takes at the left of every row for the pointer.
@@ -43,18 +42,14 @@ pub fn remaining_width(row_width: usize, fixed: &[&Span]) -> usize {
 /// spinner corner. Build the rows for `row_width` columns.
 pub struct Picker<'a> {
     pub title: &'a str,
-    /// Tab bar shown above the search row.
     pub tabs: Option<Line<'a>>,
     pub search: &'a str,
     pub rows: Vec<Line<'a>>,
     pub selected: usize,
-    /// Shown in place of the list when `rows` is empty.
     pub empty_message: &'a str,
     /// Dim line above the footer for errors and warnings, empty for none.
     pub notice: &'a str,
     pub hints: &'a [(&'a str, &'a str)],
-    /// Shown before the last hint when the footer has room for it.
-    pub optional_hint: Option<(&'a str, &'a str)>,
     pub loading: bool,
 }
 
@@ -122,7 +117,6 @@ pub fn render(frame: &mut Frame, app: &App, picker: Picker) {
     let footer_area = status_bar::footer_with_spinner(frame, app, footer_area, picker.loading);
     let footer = footer_line(
         picker.hints,
-        picker.optional_hint,
         &format!("{}/{count}", count.min(picker.selected + 1)),
         footer_area.width as usize,
     );
@@ -143,26 +137,19 @@ fn search_line(search: &str, width: usize) -> Line<'static> {
     Line::from(vec![
         label,
         Span::styled(shown, Style::default().fg(styles::TEXT)),
-        Span::styled("\u{2588}", Style::default().fg(styles::ACCENT)),
+        styles::text_cursor(),
     ])
 }
 
-/// Hints on the left, `counter` on the right edge. The optional hint goes
-/// first when the row is too narrow for everything.
-fn footer_line(
-    hints: &[(&str, &str)],
-    optional_hint: Option<(&str, &str)>,
-    counter: &str,
-    width: usize,
-) -> Line<'static> {
-    let mut line = styles::key_hints(hints);
-    if let Some(optional) = optional_hint {
-        let mut all = hints.to_vec();
-        all.insert(hints.len().saturating_sub(1), optional);
-        let with_optional = styles::key_hints(&all);
-        if with_optional.width() + 2 + counter.len() <= width {
-            line = with_optional;
-        }
+/// An overlay footer: key hints on the left, `counter` on the right edge.
+/// When the row is too narrow, hints are dropped from the second to last
+/// backwards, so the first and the last (usually `Esc`) stay longest.
+pub fn footer_line(hints: &[(&str, &str)], counter: &str, width: usize) -> Line<'static> {
+    let mut hints = hints.to_vec();
+    let mut line = styles::key_hints(&hints);
+    while hints.len() > 2 && line.width() + 2 + counter.len() > width {
+        hints.remove(hints.len() - 2);
+        line = styles::key_hints(&hints);
     }
     let gap = width.saturating_sub(line.width() + counter.len()).max(1);
     line.push_span(Span::raw(" ".repeat(gap)));
@@ -175,22 +162,7 @@ mod tests {
     use super::*;
     use crate::config::{AppConfig, AppState};
 
-    fn text(line: &Line) -> String {
-        line.spans
-            .iter()
-            .map(|span| span.content.as_ref())
-            .collect()
-    }
-
-    fn screen(width: u16, height: u16, draw: impl FnOnce(&mut Frame)) -> Vec<String> {
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
-        terminal.draw(draw).unwrap();
-        let buffer = terminal.backend().buffer();
-        (0..height)
-            .map(|y| (0..width).map(|x| buffer[(x, y)].symbol()).collect())
-            .collect()
-    }
+    use crate::ui::test_screen as screen;
 
     fn numbered_rows(count: usize) -> Vec<Line<'static>> {
         (1..=count)
@@ -234,27 +206,26 @@ mod tests {
     }
 
     #[test]
-    fn footer_keeps_hints_and_counter_and_drops_the_optional_hint_first() {
-        let hints = [("Enter", "toggle"), ("Esc", "close")];
-        let wide = footer_line(&hints, Some(("Ctrl+r", "refresh")), "1/554", 60);
+    fn footer_drops_middle_hints_when_narrow_and_keeps_the_counter_on_the_edge() {
+        let hints = [("Enter", "toggle"), ("Ctrl+r", "refresh"), ("Esc", "close")];
+        let wide = footer_line(&hints, "1/554", 60).to_string();
         assert_eq!(
-            text(&wide).trim_end_matches("1/554").trim_end(),
+            wide.trim_end_matches("1/554").trim_end(),
             "Enter:toggle  Ctrl+r:refresh  Esc:close"
         );
-        assert_eq!(wide.width(), 60);
+        assert_eq!(wide.chars().count(), 60);
 
-        let narrow = footer_line(&hints, Some(("Ctrl+r", "refresh")), "1/554", 34);
-        assert!(!text(&narrow).contains("Ctrl+r"));
-        assert!(text(&narrow).starts_with("Enter:toggle  Esc:close"));
-        assert!(text(&narrow).ends_with("1/554"));
-        assert_eq!(narrow.width(), 34);
+        let narrow = footer_line(&hints, "1/554", 34).to_string();
+        assert!(narrow.starts_with("Enter:toggle  Esc:close "), "{narrow}");
+        assert!(narrow.ends_with("1/554"), "{narrow}");
+        assert_eq!(narrow.chars().count(), 34);
     }
 
     #[test]
     fn search_keeps_the_end_of_a_long_query() {
-        assert_eq!(text(&search_line("abc", 30)), "Search: abc\u{2588}");
+        assert_eq!(search_line("abc", 30).to_string(), "Search: abc\u{2588}");
         let long = search_line("abcdefghijklmnopqrstuvwxyz", 20);
-        assert_eq!(text(&long), "Search: ...tuvwxyz\u{2588}");
+        assert_eq!(long.to_string(), "Search: ...tuvwxyz\u{2588}");
         assert!(long.width() <= 20);
     }
 
@@ -273,7 +244,6 @@ mod tests {
             empty_message: "Nothing here",
             notice: "",
             hints: &[("Enter", "pick"), ("Esc", "close")],
-            optional_hint: None,
             loading: false,
         }
     }

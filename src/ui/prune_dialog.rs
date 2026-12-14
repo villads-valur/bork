@@ -172,20 +172,8 @@ mod tests {
         dialog.selected = 24;
         app.prune_dialog = Some(dialog);
 
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 30)).unwrap();
-        terminal
-            .draw(|frame| render_prune_dialog(frame, &app))
-            .unwrap();
-        let buffer = terminal.backend().buffer();
-        let screen = (0..30)
-            .map(|y| {
-                (0..100)
-                    .map(|x| buffer[(x, y)].symbol())
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let screen =
+            crate::ui::test_screen(100, 30, |frame| render_prune_dialog(frame, &app)).join("\n");
 
         // Sixteen rows are visible and the selected one is the last of them.
         assert!(screen.contains("\u{25b8} [ ] worktree-25"), "{screen}");

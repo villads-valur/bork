@@ -28,7 +28,6 @@ pub fn render_debug_inspector(frame: &mut Frame, app: &App) {
         return;
     }
 
-    // The last row is the footer, and one column of padding on the left.
     let content = Rect::new(inner.x + 1, inner.y, inner.width - 1, inner.height - 1);
     let content_height = content.height as usize;
     let total = json.lines().count();
@@ -68,16 +67,7 @@ mod tests {
         let json: Vec<String> = (1..=line_count).map(|n| format!("line {n};")).collect();
         app.open_debug_inspector(json.join("\n"));
         app.debug_inspector_scroll = scroll;
-        let mut terminal =
-            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 20)).unwrap();
-        terminal
-            .draw(|frame| render_debug_inspector(frame, &app))
-            .unwrap();
-        let buffer = terminal.backend().buffer();
-        (0..20)
-            .map(|y| (0..60).map(|x| buffer[(x, y)].symbol()).collect::<String>())
-            .collect::<Vec<_>>()
-            .join("\n")
+        crate::ui::test_screen(60, 20, |frame| render_debug_inspector(frame, &app)).join("\n")
     }
 
     #[test]

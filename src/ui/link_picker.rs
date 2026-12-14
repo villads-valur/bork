@@ -53,7 +53,6 @@ pub fn render_link_picker(frame: &mut Frame, app: &App) {
                 ("\u{2191}\u{2193}", "navigate"),
                 ("Esc", "close"),
             ],
-            optional_hint: None,
             loading: false,
         },
     );

@@ -15,7 +15,7 @@ pub fn render_import_picker(frame: &mut Frame, app: &App) {
         return;
     };
     let project = app.active_project();
-    let attach = app.linear_picker_context == LinearPickerContext::Attach;
+    let attach = is_attaching(app);
     let width = picker::row_width(frame.area());
 
     let (title, rows, empty_message) = match app.picker_tab {
@@ -83,10 +83,13 @@ pub fn render_import_picker(frame: &mut Frame, app: &App) {
             empty_message,
             notice,
             hints: &picker_hints(app.picker_tab, attach, stacks_available),
-            optional_hint: Some(("Ctrl+r", "refresh")),
             loading: on_github && project.live.github_fetching(),
         },
     );
+}
+
+fn is_attaching(app: &App) -> bool {
+    app.linear_picker_context == LinearPickerContext::Attach
 }
 
 fn picker_hints(
@@ -98,7 +101,7 @@ fn picker_hints(
     if source == ImportSource::GitHub && stacks_available {
         hints.push(("Ctrl+s", "stack"));
     }
-    hints.push(("Esc", "close"));
+    hints.extend([("Ctrl+r", "refresh"), ("Esc", "close")]);
     hints
 }
 
@@ -133,6 +136,18 @@ fn marker(picked: bool, on_board: bool, otherwise: &'static str) -> &'static str
     } else {
         otherwise
     }
+}
+
+/// Dim trailing state: `● on board` for a row already on the board, else
+/// `● {otherwise}`, or nothing when `otherwise` is empty.
+fn state_span(on_board: bool, otherwise: &str) -> Span<'static> {
+    let state = if on_board { "on board" } else { otherwise };
+    let text = if state.is_empty() {
+        String::new()
+    } else {
+        format!(" \u{25cf} {state}")
+    };
+    Span::styled(text, styles::dim_style())
 }
 
 fn title_style(dimmed: bool) -> Style {
@@ -179,12 +194,7 @@ fn linear_rows<'a>(
                 lead_style,
             );
             let identifier = Span::styled(format!("{} ", issue.identifier), styles::dim_style());
-            let state = if is_on_board {
-                " \u{25cf} on board".to_string()
-            } else {
-                format!(" \u{25cf} {}", issue.state_name)
-            };
-            let state = Span::styled(state, styles::dim_style());
+            let state = state_span(is_on_board, &issue.state_name);
             let budget = picker::remaining_width(width, &[&lead, &identifier, &state]);
             Line::from(vec![
                 lead,
@@ -213,7 +223,7 @@ fn linear_project_rows<'a>(
     let picked: HashSet<&str> = picked_in_dialog(app, |dialog| {
         dialog.linear_projects.iter().map(|p| p.id.as_str())
     });
-    let attach = app.linear_picker_context == LinearPickerContext::Attach;
+    let attach = is_attaching(app);
 
     projects
         .iter()
@@ -224,12 +234,7 @@ fn linear_project_rows<'a>(
                 format!("{:<2}", marker(is_picked, is_on_board, "")),
                 Style::default().fg(styles::ACCENT),
             );
-            let state = if is_on_board {
-                " \u{25cf} on board".to_string()
-            } else {
-                format!(" \u{25cf} {}", linear_project.status_name)
-            };
-            let state = Span::styled(state, styles::dim_style());
+            let state = state_span(is_on_board, &linear_project.status_name);
             let budget = picker::remaining_width(width, &[&lead, &state]);
             Line::from(vec![
                 lead,
@@ -259,8 +264,7 @@ fn github_rows<'a>(
         picked_in_dialog(app, |dialog| dialog.github_prs.iter().map(|pr| pr.number));
     // Stacks already taken: the dialog's own when attaching, any card's
     // when importing.
-    let attached_stacks: HashSet<u32> = if app.linear_picker_context == LinearPickerContext::Attach
-    {
+    let attached_stacks: HashSet<u32> = if is_attaching(app) {
         app.dialog
             .iter()
             .filter_map(|dialog| dialog.github_stack)
@@ -315,16 +319,12 @@ fn github_rows<'a>(
                 })
                 .unwrap_or_default();
             let stack = Span::styled(stack, Style::default().fg(styles::ACCENT));
-            let state = if is_on_board {
-                " \u{25cf} on board"
-            } else {
-                match pr.status.map(|status| status.state) {
-                    Some(PrState::Merged) => " \u{25cf} merged",
-                    Some(PrState::Closed) => " \u{25cf} closed",
-                    _ => "",
-                }
+            let closed_state = match pr.status.map(|status| status.state) {
+                Some(PrState::Merged) => "merged",
+                Some(PrState::Closed) => "closed",
+                _ => "",
             };
-            let state = Span::styled(state, styles::dim_style());
+            let state = state_span(is_on_board, closed_state);
 
             let title = if live.gh_missing || (pr.status.is_none() && live.github_loading()) {
                 ""
@@ -356,7 +356,7 @@ where
     T: std::hash::Hash + Eq,
     I: Iterator<Item = T>,
 {
-    if app.linear_picker_context != LinearPickerContext::Attach {
+    if !is_attaching(app) {
         return HashSet::new();
     }
     app.dialog.iter().flat_map(ids).collect()
@@ -374,9 +374,15 @@ mod tests {
                 .map(|(key, _)| *key)
                 .collect()
         };
-        assert_eq!(keys(ImportSource::GitHub, true), ["Enter", "Ctrl+s", "Esc"]);
-        assert_eq!(keys(ImportSource::GitHub, false), ["Enter", "Esc"]);
-        assert_eq!(keys(ImportSource::Linear, true), ["Enter", "Esc"]);
+        assert_eq!(
+            keys(ImportSource::GitHub, true),
+            ["Enter", "Ctrl+s", "Ctrl+r", "Esc"]
+        );
+        assert_eq!(
+            keys(ImportSource::GitHub, false),
+            ["Enter", "Ctrl+r", "Esc"]
+        );
+        assert_eq!(keys(ImportSource::Linear, true), ["Enter", "Ctrl+r", "Esc"]);
     }
 
     #[test]

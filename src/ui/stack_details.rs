@@ -66,9 +66,7 @@ pub fn render(frame: &mut Frame, app: &App) {
     }
     let Some(stack) = project.attached_stack(issue) else {
         let loading = project.live.github_loading();
-        let hints: &[(&str, &str)] = if loading {
-            &[("Esc", "close")]
-        } else {
+        if !loading {
             frame.render_widget(
                 Paragraph::new(format!(
                     "Stack {} · {}",
@@ -77,6 +75,10 @@ pub fn render(frame: &mut Frame, app: &App) {
                 )),
                 inner,
             );
+        }
+        let hints: &[(&str, &str)] = if loading {
+            &[("Esc", "close")]
+        } else {
             &[("P", "refresh"), ("Esc", "close")]
         };
         let fetching = loading && project.live.github_fetching();
@@ -174,24 +176,23 @@ fn render_members(
     }
     let selected = selected.min(members.len().saturating_sub(1));
     picker::render_list(frame, list_area, rows, selected);
+    let footer_area = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+    let content_area = status_bar::footer_with_spinner(frame, app, footer_area, loading);
     let footer = if let Some((message, _)) = &app.message {
         Line::styled(message.clone(), styles::dim_style())
     } else {
-        let mut hints = styles::key_hints(&[
-            ("j/k", "move"),
-            ("o", "open"),
-            ("O", "open all"),
-            ("R", "review all"),
-            ("P", "refresh"),
-            ("Esc", "close"),
-        ]);
-        hints.push_span(Span::styled(
-            format!("  {}/{}", (selected + 1).min(members.len()), members.len()),
-            styles::dim_style(),
-        ));
-        hints
+        picker::footer_line(
+            &[
+                ("j/k", "move"),
+                ("o", "open"),
+                ("O", "open all"),
+                ("R", "review all"),
+                ("P", "refresh"),
+                ("Esc", "close"),
+            ],
+            &format!("{}/{}", (selected + 1).min(members.len()), members.len()),
+            content_area.width as usize,
+        )
     };
-    let footer_area = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
-    let content_area = status_bar::footer_with_spinner(frame, app, footer_area, loading);
     frame.render_widget(Paragraph::new(footer), content_area);
 }
