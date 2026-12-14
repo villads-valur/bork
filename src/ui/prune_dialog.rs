@@ -44,7 +44,7 @@ pub fn render_prune_dialog(frame: &mut Frame, app: &App) {
 }
 
 fn render_list(frame: &mut Frame, dialog: &PruneDialogState, area: Rect) {
-    let width = area.width.saturating_sub(picker::POINTER_WIDTH);
+    let width = picker::list_row_width(area);
     let rows = dialog
         .candidates
         .iter()
@@ -59,7 +59,7 @@ fn render_list(frame: &mut Frame, dialog: &PruneDialogState, area: Rect) {
 fn format_row(
     candidate: &PruneCandidate,
     selected: bool,
-    width: u16,
+    width: usize,
     loading: bool,
 ) -> Line<'static> {
     let (checkbox, checkbox_color) = match candidate.action {
@@ -75,7 +75,7 @@ fn format_row(
     };
 
     // Reserve ~34 columns for the checkbox, issue label, and state.
-    let wt_width = (width as usize).saturating_sub(34).max(8);
+    let wt_width = width.saturating_sub(34).max(8);
     let wt = styles::truncate(&candidate.worktree, wt_width);
     let wt_pad = format!("{:<wt_width$}", wt);
 

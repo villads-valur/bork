@@ -30,7 +30,7 @@ pub fn render_debug_inspector(frame: &mut Frame, app: &App) {
 
     let content = Rect::new(inner.x + 1, inner.y, inner.width - 1, inner.height - 1);
     let content_height = content.height as usize;
-    let total = json.lines().count();
+    let total = app.debug_inspector_line_count();
 
     // The handler keeps the scroll inside the text. Only the viewport height
     // is known here, so the last page is pinned at render time.

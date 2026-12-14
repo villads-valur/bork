@@ -136,7 +136,7 @@ fn render_members(
         inner.width,
         inner.height.saturating_sub(3),
     );
-    let row_width = list_area.width.saturating_sub(picker::POINTER_WIDTH) as usize;
+    let row_width = picker::list_row_width(list_area);
     let mut rows = Vec::with_capacity(members.len());
     for (index, member) in members.iter().enumerate() {
         let pr = project.pr_by_number(member.number);
@@ -191,7 +191,8 @@ fn render_members(
                 ("P", "refresh"),
                 ("Esc", "close"),
             ],
-            &format!("{}/{}", (selected + 1).min(members.len()), members.len()),
+            selected,
+            members.len(),
             content_area.width as usize,
         )
     };

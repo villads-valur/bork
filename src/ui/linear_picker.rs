@@ -303,9 +303,10 @@ fn github_rows<'a>(
                     .unwrap_or_default(),
                 styles::dim_style(),
             );
-            let stack = project
-                .stack_for_pr(pr.number)
-                .filter(|_| live.stacks_available)
+            let stack = live
+                .stacks_available
+                .then(|| project.stack_for_pr(pr.number))
+                .flatten()
                 .map(|stack| {
                     let label = if attached_stacks.contains(&stack.number) {
                         "attached"
