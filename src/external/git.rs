@@ -260,22 +260,6 @@ fn is_due(class: PollClass, cycle: u32, cold_multiplier: u32) -> bool {
     }
 }
 
-/// One-shot poll of every worktree under `project_root`, for CLI paths (e.g.
-/// prune) that don't run the adaptive worker. Runs `git status` on each
-/// discovered worktree once with no caching or concurrency bound.
-pub fn poll_all_worktrees(project_root: &Path, skip: &HashSet<String>) -> GitPollResult {
-    let pool = GitStatusPool::new(1);
-    let mut poller = GitPoller::new(project_root.to_path_buf(), pool);
-    let classify = |name: &str| {
-        if skip.contains(name) {
-            PollClass::Skip
-        } else {
-            PollClass::Hot
-        }
-    };
-    poller.poll(&classify, true)
-}
-
 fn list_worktree_branches(project_root: &Path) -> HashMap<String, String> {
     let main_dir = project_root.join("main");
     let Ok(stdout) = git_stdout(&main_dir, &["worktree", "list", "--porcelain"]) else {
@@ -334,7 +318,7 @@ pub(crate) fn parse_worktree_list(output: &str) -> HashMap<String, String> {
     map
 }
 
-fn get_worktree_status(worktree_path: &Path) -> Option<WorktreeStatus> {
+pub(crate) fn get_worktree_status(worktree_path: &Path) -> Option<WorktreeStatus> {
     let stdout = git_stdout(worktree_path, &["status", "--short"]).ok()?;
     Some(parse_git_status(&stdout))
 }
@@ -576,13 +560,6 @@ detached
         let result = poller.poll(&|_| PollClass::Skip, false);
         assert!(result.statuses.is_empty());
         assert!(result.branches.is_empty());
-    }
-
-    #[test]
-    fn test_poll_all_worktrees_missing_root() {
-        let skip: HashSet<String> = ["done-worktree".to_string()].into_iter().collect();
-        let result = poll_all_worktrees(std::path::Path::new("/nonexistent"), &skip);
-        assert!(result.statuses.is_empty());
     }
 
     #[test]

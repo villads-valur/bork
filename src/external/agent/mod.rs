@@ -1495,12 +1495,12 @@ mod tests {
 
     fn test_issue(agent_kind: AgentKind, agent_mode: AgentMode) -> Issue {
         Issue {
+            agent_kind,
             agent_mode,
-            ..Issue::new(
+            ..crate::test_support::test_issue_titled(
                 "bork-1",
                 "Fix bug",
                 crate::types::Column::InProgress,
-                agent_kind,
             )
         }
     }
@@ -1514,26 +1514,9 @@ mod tests {
 
     fn test_config() -> AppConfig {
         AppConfig {
-            project_name: "bork".to_string(),
             project_root: std::path::PathBuf::from("/tmp/test"),
-            agent_kind: AgentKind::OpenCode,
-            agent_mode: None,
-            default_prompt: Some("The source code is in main/.".to_string()),
-            review_prompt: None,
-            stack_review_prompt: None,
-            orchestrator_prompt: None,
-            setup_script: None,
-            teardown_script: None,
-            done_session_ttl: 300,
-            debug: false,
-            auto_import_reviews: true,
-            auto_import_authored_prs: true,
-            agents_allowlist: None,
-            prune_threshold: crate::config::DEFAULT_PRUNE_THRESHOLD,
-            auto_prune_check_interval: crate::config::DEFAULT_AUTO_PRUNE_CHECK_INTERVAL,
-            keep_deleted_days: crate::config::DEFAULT_KEEP_DELETED_DAYS,
-            cloud_agents: false,
-            agent_launch: std::collections::HashMap::new(),
+            default_prompt: Some(TEST_DEFAULT.to_string()),
+            ..crate::test_support::test_config()
         }
     }
 

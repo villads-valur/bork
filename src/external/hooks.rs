@@ -477,61 +477,7 @@ pub(crate) fn uninstall_codex_hooks() -> anyhow::Result<()> {
 
 fn ensure_codex_hooks_feature_enabled() -> anyhow::Result<()> {
     let path = codex_config_path()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-
-    let mut lines: Vec<String> = if path.exists() {
-        fs::read_to_string(&path)?
-            .lines()
-            .map(ToString::to_string)
-            .collect()
-    } else {
-        Vec::new()
-    };
-
-    let mut features_start = None;
-    let mut features_end = lines.len();
-
-    for (index, line) in lines.iter().enumerate() {
-        if line.trim() == "[features]" {
-            features_start = Some(index);
-            break;
-        }
-    }
-
-    if let Some(start) = features_start {
-        for (index, line) in lines.iter().enumerate().skip(start + 1) {
-            let trimmed = line.trim();
-            if trimmed.starts_with('[') && trimmed.ends_with(']') {
-                features_end = index;
-                break;
-            }
-        }
-
-        let mut updated = false;
-        for line in lines.iter_mut().take(features_end).skip(start + 1) {
-            if line.trim_start().starts_with("codex_hooks") {
-                *line = "codex_hooks = true".to_string();
-                updated = true;
-                break;
-            }
-        }
-
-        if !updated {
-            lines.insert(features_end, "codex_hooks = true".to_string());
-        }
-    } else {
-        if !lines.is_empty() && !lines.last().is_some_and(|line| line.trim().is_empty()) {
-            lines.push(String::new());
-        }
-        lines.push("[features]".to_string());
-        lines.push("codex_hooks = true".to_string());
-    }
-
-    let mut output = lines.join("\n");
-    output.push('\n');
-    fs::write(&path, output)?;
+    crate::config::upsert_toml_file(&path, Some("features"), "codex_hooks", "true")?;
     println!("  Codex hooks feature enabled in {}", path.display());
     Ok(())
 }
