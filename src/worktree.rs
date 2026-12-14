@@ -267,7 +267,9 @@ pub enum Removal {
 }
 
 /// Remove `issue_id`'s worktree: save its plan, run the configured teardown
-/// script inside it, then `git worktree remove` it from main/.
+/// script inside it, then detach it from main/ (`prune::detach_worktree`:
+/// the directory moves to `.bork/trash/` for the caller's
+/// `prune::empty_trash` to delete).
 ///
 /// The plan is saved before the teardown can touch it, and a failed save
 /// stops a safe removal before the teardown runs. A forced removal past a
@@ -336,36 +338,16 @@ pub fn remove_worktree_in(
         .into());
     }
 
-    let worktree_arg = format!("../{}", worktree_dir);
-    let mut args = vec!["worktree", "remove", worktree_arg.as_str()];
-    if force {
-        args.push("--force");
-    }
-
-    let output = crate::external::git_command()
-        .args(&args)
-        .current_dir(&main_dir)
-        .output()
-        .context("Failed to run git worktree remove")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr)
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if stderr.is_empty() {
-            bail!(
-                "git worktree remove failed. The worktree may have uncommitted changes; re-run with --force to discard them."
-            );
+    use crate::prune::DetachError;
+    match crate::prune::detach_worktree(&config.project_root, &main_dir, worktree_dir, force) {
+        Ok(()) => {}
+        Err(DetachError::Uncommitted) => {
+            return Err(ForceRequired::Uncommitted(format!(
+                "'{worktree_dir}' contains modified or untracked files, re-run with --force to discard them"
+            ))
+            .into());
         }
-        // git suggests a single --force only for modified or untracked files;
-        // a locked worktree asks for -f -f, which a force archive does not pass.
-        if !force && stderr.contains("use --force") {
-            return Err(ForceRequired::Uncommitted(stderr).into());
-        }
-        bail!("{stderr}");
+        Err(DetachError::Other(msg)) => bail!("{msg}"),
     }
 
     if let Some(error) = plan_error {
@@ -827,8 +809,8 @@ mod tests {
         ));
         let message = err.to_string();
         assert!(
-            message.starts_with("fatal: ") && message.contains("untracked files"),
-            "expected git's diagnostic first: {message}"
+            message.contains("untracked files") && message.contains("--force"),
+            "expected the reason and the way past it: {message}"
         );
         assert!(project.join("bork-1-fix-bug").exists());
 

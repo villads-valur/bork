@@ -329,25 +329,50 @@ fn remove_worktree(
         };
     }
 
-    match detach_worktree(project_root, main_dir, &target.worktree) {
+    match detach_worktree(project_root, main_dir, &target.worktree, false) {
         Ok(()) => {
             if let Some(error) = plan_error {
                 crate::issue_plan::log_dropped_plan(project_root, &target.worktree, &error);
             }
             RemoveOutcome::Removed
         }
-        Err(msg) => RemoveOutcome::Failed(msg),
+        Err(DetachError::Uncommitted) => RemoveOutcome::Failed(
+            "contains modified or untracked files, commit or stash first".into(),
+        ),
+        Err(DetachError::Other(msg)) => RemoveOutcome::Failed(msg),
+    }
+}
+
+/// Why [`detach_worktree`] kept a worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum DetachError {
+    /// It holds modified or untracked files, which `discard_changes` would
+    /// drop.
+    Uncommitted,
+    Other(String),
+}
+
+impl From<String> for DetachError {
+    fn from(msg: String) -> Self {
+        DetachError::Other(msg)
     }
 }
 
 /// What `git worktree remove` does, minus deleting the files: check the
-/// worktree is clean and unlocked, move it into the trash and drop its
-/// record under `main/.git/worktrees/`.
+/// worktree is clean (unless `discard_changes`, git's `--force`) and
+/// unlocked, move it into the trash and drop its record under
+/// `main/.git/worktrees/`. Shared by prune and archive, whose callers run
+/// [`empty_trash`] afterwards.
 ///
 /// The record is removed directly rather than with `git worktree prune`,
 /// which would also drop every other worktree git can't find (all of them,
 /// after the project folder was moved).
-fn detach_worktree(project_root: &Path, main_dir: &Path, worktree: &str) -> Result<(), String> {
+pub(crate) fn detach_worktree(
+    project_root: &Path,
+    main_dir: &Path,
+    worktree: &str,
+    discard_changes: bool,
+) -> Result<(), DetachError> {
     let worktree_path = project_root.join(worktree);
     // git can't read a worktree whose links broke when the project folder
     // was moved, so repair it and look again.
@@ -355,12 +380,12 @@ fn detach_worktree(project_root: &Path, main_dir: &Path, worktree: &str) -> Resu
         run_git_worktree(main_dir, "repair", &worktree_path).map_err(|_| first_err.clone())?;
         uncommitted_changes(&worktree_path).map_err(|_| first_err)
     })?;
-    if changes {
-        return Err("contains modified or untracked files, commit or stash first".into());
+    if changes && !discard_changes {
+        return Err(DetachError::Uncommitted);
     }
     let record = worktree_record(main_dir, &worktree_path)?;
     if record.join("locked").exists() {
-        return Err("locked, run `git worktree unlock` first".into());
+        return Err("locked, run `git worktree unlock` first".to_string().into());
     }
 
     let trash = trash_dir(project_root);

@@ -472,6 +472,8 @@ fn run_confirmed(
             .collect();
         let summary = format!("{done} {}", count_of(issues.len(), noun));
         let _ = tx.send(combine_results(results, summary));
+        // An archive only moves its worktree into the trash.
+        crate::prune::empty_trash(&config.project_root);
     });
 }
 
