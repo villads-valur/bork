@@ -152,7 +152,7 @@ pub fn handle_action(
     ctx: &ActionContext,
     ch: &ActionChannels<'_>,
 ) -> PostAction {
-    match app.overlay {
+    match app.overlay() {
         Overlay::Confirm(_) => {
             handle_confirm(app, action, ch.action_tx);
             PostAction::None
@@ -1314,8 +1314,7 @@ fn handle_dialog(
     if on_linear {
         match action {
             Action::DialogChar(' ') => {
-                app.picker_tab = ImportSource::Linear;
-                app.open_attach_picker(ctx);
+                app.open_attach_picker(ImportSource::Linear, ctx);
                 return PostAction::None;
             }
             Action::DialogBackspace | Action::DialogDelete => {
@@ -1350,8 +1349,7 @@ fn handle_dialog(
                     app.set_warning(warning);
                     return PostAction::None;
                 }
-                app.picker_tab = ImportSource::LinearProject;
-                app.open_attach_picker(ctx);
+                app.open_attach_picker(ImportSource::LinearProject, ctx);
                 return PostAction::None;
             }
             Action::DialogBackspace | Action::DialogDelete => {
@@ -1369,8 +1367,7 @@ fn handle_dialog(
     if on_github {
         match action {
             Action::DialogChar(' ') => {
-                app.picker_tab = ImportSource::GitHub;
-                app.open_attach_picker(ctx);
+                app.open_attach_picker(ImportSource::GitHub, ctx);
                 return PostAction::None;
             }
             Action::DialogBackspace | Action::DialogDelete => {
@@ -2404,7 +2401,10 @@ fn spawn_prune(
     let project_root = project.config.project_root.clone();
 
     app.begin_busy();
-    app.set_message(format!("Pruning {} worktree(s)...", to_remove.len()));
+    app.set_message(format!(
+        "Pruning {}...",
+        count_of(to_remove.len(), "worktree")
+    ));
 
     let tx = action_tx.clone();
     thread::spawn(move || {
@@ -2440,7 +2440,7 @@ pub fn queue_force_prune(
 /// Normal mode like `show_queued_force_archive`. Returns whether a prompt
 /// opened.
 pub fn show_queued_force_prune(app: &mut App) -> bool {
-    if !matches!(app.overlay, Overlay::None) || app.queued_force_prunes.is_empty() {
+    if !matches!(app.overlay(), Overlay::None) || app.queued_force_prunes.is_empty() {
         return false;
     }
     let (project_id, targets) = app.queued_force_prunes.remove(0);
@@ -2476,10 +2476,10 @@ pub fn show_queued_force_prune(app: &mut App) -> bool {
 }
 
 fn format_prune_result(outcome: &crate::prune::PruneOutcome) -> (String, MessageKind) {
-    let removed = outcome.removed_count();
+    let removed = count_of(outcome.removed_count(), "worktree");
     let failed = outcome.failed_count();
     if failed == 0 {
-        return (format!("Pruned {} worktree(s)", removed), MessageKind::Info);
+        return (format!("Pruned {removed}"), MessageKind::Info);
     }
     let failure_summary: Vec<String> = outcome
         .results
@@ -2494,9 +2494,7 @@ fn format_prune_result(outcome: &crate::prune::PruneOutcome) -> (String, Message
         .collect();
     (
         format!(
-            "Pruned {} worktree(s), {} failed ({}), see .bork/errors.log",
-            removed,
-            failed,
+            "Pruned {removed}, {failed} failed ({}), see .bork/errors.log",
             failure_summary.join("; ")
         ),
         MessageKind::Warning,
@@ -2837,7 +2835,7 @@ pub fn queue_force_archive(app: &mut App, offers: Vec<(ProjectId, String, ForceR
 /// is in a dialog, search or another prompt, so a `y` meant for something
 /// else never forces an archive. Returns whether a prompt opened.
 pub fn show_queued_force_archive(app: &mut App) -> bool {
-    if !matches!(app.overlay, Overlay::None) {
+    if !matches!(app.overlay(), Overlay::None) {
         return false;
     }
     let Some((project_id, _, _)) = app.queued_force_archives.first() else {
@@ -3256,7 +3254,7 @@ mod tests {
         });
         app.project_mut().issues.push(issue.clone());
         app.open_edit_dialog(&issue, 0, &ctx);
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::GitHub, &ctx);
         assert_eq!(
             app.filtered_github_prs()
                 .iter()
@@ -3306,8 +3304,7 @@ mod tests {
         app.open_edit_dialog(&issue, 0, &ctx);
         assert_eq!(app.dialog().unwrap().github_prs, issue.github_pr_links);
         assert!(app.dialog().unwrap().github_available);
-        app.picker_tab = ImportSource::GitHub;
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::GitHub, &ctx);
         assert_eq!(app.input_mode(), InputMode::LinearPicker);
         let entries = app.filtered_github_prs();
         assert_eq!(
@@ -3322,7 +3319,7 @@ mod tests {
             issue.github_pr_links
         );
         app.open_edit_dialog(&issue, 0, &ctx);
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::GitHub, &ctx);
         act(&mut app, Action::LinearPickerSelect);
         app.close_overlay();
         act(&mut app, Action::DialogSubmit);
@@ -3416,7 +3413,7 @@ mod tests {
         });
         app.project_mut().issues.push(issue.clone());
         app.open_edit_dialog(&issue, 0, &ctx);
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::GitHub, &ctx);
         act(&mut app, Action::AttachStack);
         assert_eq!(app.dialog().unwrap().github_stack, Some(42));
         assert_eq!(app.project().issues[0].github_stack, None);
@@ -3424,7 +3421,7 @@ mod tests {
         app.close_overlay();
         assert_eq!(app.project().issues[0], issue);
         app.open_edit_dialog(&issue, 0, &ctx);
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::GitHub, &ctx);
         act(&mut app, Action::AttachStack);
         app.close_overlay();
         act(&mut app, Action::DialogSubmit);
@@ -4750,6 +4747,25 @@ mod tests {
             .map(|p| p.name.as_str())
             .collect();
         assert_eq!(names, vec!["Roadmap"]);
+    }
+
+    #[test]
+    fn the_attach_picker_opens_on_the_tab_asked_for_not_the_remembered_one() {
+        let mut app = test_app();
+        app.tools.linear = true;
+        app.project_mut().live.linear_issues = vec![test_linear_issue("uuid-1", "TEST-1", "First")];
+        app.project_mut().github_available = true;
+        let ctx = app.action_context();
+
+        app.open_dialog(&ctx);
+        app.open_attach_picker(ImportSource::GitHub, &ctx);
+        assert_eq!(app.picker_tab, ImportSource::GitHub);
+        app.close_overlay();
+
+        // GitHub is the remembered tab now, and Linear is still what opens.
+        app.open_attach_picker(ImportSource::Linear, &ctx);
+        assert_eq!(app.input_mode(), InputMode::LinearPicker);
+        assert_eq!(app.picker_tab, ImportSource::Linear);
     }
 
     #[test]
@@ -6720,7 +6736,7 @@ mod tests {
         app.project_mut().live.linear_issues = vec![test_linear_issue("uuid-1", "TEST-1", "First")];
         let ctx = app.action_context();
         app.open_dialog(&ctx);
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::Linear, &ctx);
         assert_eq!(app.input_mode(), InputMode::LinearPicker);
         assert!(app.dialog().is_some());
 
@@ -6728,7 +6744,7 @@ mod tests {
         app.close_overlay();
         assert_eq!(app.input_mode(), InputMode::Dialog);
 
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::Linear, &ctx);
         app.close_overlays();
         assert_eq!(app.input_mode(), InputMode::Normal);
         assert!(app.dialog().is_none());
@@ -7394,7 +7410,39 @@ mod tests {
         assert!(app.prune_dialog().is_none());
         assert!(app
             .message()
-            .is_some_and(|(m, _)| m.contains("Pruning 1 worktree(s)")));
+            .is_some_and(|(m, _)| m.contains("Pruning 1 worktree...")));
+    }
+
+    #[test]
+    fn the_prune_result_counts_worktrees_in_singular_and_plural() {
+        use crate::prune::{PruneOutcome, PruneResult, RemoveOutcome};
+        let result = |worktree: &str, outcome| PruneResult {
+            worktree: worktree.to_string(),
+            outcome,
+        };
+
+        let one = PruneOutcome {
+            results: vec![result("wt-1", RemoveOutcome::Removed)],
+        };
+        assert_eq!(
+            format_prune_result(&one),
+            ("Pruned 1 worktree".to_string(), MessageKind::Info)
+        );
+
+        let mixed = PruneOutcome {
+            results: vec![
+                result("wt-1", RemoveOutcome::Removed),
+                result("wt-2", RemoveOutcome::Removed),
+                result("wt-3", RemoveOutcome::Failed("locked".to_string())),
+            ],
+        };
+        assert_eq!(
+            format_prune_result(&mixed),
+            (
+                "Pruned 2 worktrees, 1 failed (wt-3: locked), see .bork/errors.log".to_string(),
+                MessageKind::Warning
+            )
+        );
     }
 
     #[test]

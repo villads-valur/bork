@@ -247,7 +247,8 @@ impl Project {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppConfig, AppState};
+    use crate::config::AppState;
+    use crate::test_support::test_project;
     use crate::types::{AgentKind, GithubStackPullRequest, LinkedGithubPr, PrStatus};
 
     fn pr(number: u32) -> PrStatus {
@@ -273,14 +274,7 @@ mod tests {
     }
 
     fn project() -> Project {
-        let mut project = Project::new(
-            AppConfig {
-                project_name: "test".into(),
-                project_root: "/tmp/bork-stack-review-test".into(),
-                ..Default::default()
-            },
-            AppState::default(),
-        );
+        let mut project = test_project(vec![]);
         project.live.pr_poll_done = true;
         project.live.review_prs_ready = Some(true);
         project.live.authored_prs_ready = Some(false);

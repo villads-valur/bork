@@ -923,19 +923,50 @@ fn symlink_target(path: &Path) -> PathBuf {
     }
 }
 
-/// A file's text, or an empty string when it doesn't exist. Any other read
-/// error is returned, so a file we can't read is never rewritten as if empty.
-fn read_or_empty(path: &Path) -> anyhow::Result<String> {
+/// A file's text, or `None` when it doesn't exist. Any other read error is
+/// returned, so a file we can't read is never mistaken for a missing one.
+pub fn read_if_exists(path: &Path) -> anyhow::Result<Option<String>> {
     match fs::read_to_string(path) {
-        Ok(contents) => Ok(contents),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Ok(contents) => Ok(Some(contents)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
     }
+}
+
+/// A file's text, or an empty string when it doesn't exist. For files where
+/// missing and empty mean the same, like a config file. Any other read error
+/// is returned, so a file we can't read is never rewritten as if empty.
+pub fn read_or_empty(path: &Path) -> anyhow::Result<String> {
+    Ok(read_if_exists(path)?.unwrap_or_default())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_file_reads_as_absent_or_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.toml");
+        assert_eq!(read_if_exists(&missing).unwrap(), None);
+        assert_eq!(read_or_empty(&missing).unwrap(), "");
+
+        let empty = dir.path().join("empty.toml");
+        fs::write(&empty, "").unwrap();
+        assert_eq!(read_if_exists(&empty).unwrap().as_deref(), Some(""));
+
+        let written = dir.path().join("config.toml");
+        fs::write(&written, "debug = true\n").unwrap();
+        assert_eq!(read_or_empty(&written).unwrap(), "debug = true\n");
+
+        // A path that exists but can't be read as a file is an error that
+        // names it, not an empty file.
+        let error = read_or_empty(dir.path()).unwrap_err();
+        assert!(
+            format!("{error:#}").starts_with(&format!("reading {}", dir.path().display())),
+            "{error:#}"
+        );
+    }
 
     #[test]
     fn multiplexer_setting_reads_the_top_level_key() {

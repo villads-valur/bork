@@ -67,9 +67,9 @@ src/
 ├── main.rs           # Entry point, CLI (clap), event loop, terminal setup, worker management
 ├── app.rs            # App/Project/LiveState/SidebarState structs, navigation, worktree detection
 ├── app/board_filter.rs # BoardFilter: which cards a project's board shows (search, linked issues, needs-you)
+├── app/overlay.rs    # Overlay: what is open over the board (help, sidebar, prompt, dialog, pickers, search) and its data
 ├── agent_config.rs   # Agent preferences from layered config + PATH detection
 ├── toml_lite.rs      # Shared minimal TOML reader and writer (`upsert`, `quote`) for config files
-├── overlay.rs        # Overlay: what is open over the board (help, sidebar, prompt, dialog, pickers, search) and its data
 ├── handler.rs        # Action dispatch, state mutations, dialog submit/confirm
 ├── undo.rs           # Single-slot undo (UndoEntry + Change variants: column moves, deletes; 10s window)
 ├── rex_sync.rs       # Rex only: keeps the Rex sidebar, agent tab names and needs-you records in step with the board
@@ -80,7 +80,7 @@ src/
 ├── poller.rs         # The loop every background poller runs: idle while suspended, poll, send, wait, stop
 ├── types.rs          # Domain types (Issue, Column, AgentKind, IssueKind, PrStatus, etc.)
 ├── text.rs           # Wording helpers for user-facing messages (`count_of`: "1 issue", "3 issues")
-├── test_support.rs   # Test-only fixtures (test_config, test_config_named, test_issue, test_issue_titled); use these instead of new copies
+├── test_support.rs   # Test-only fixtures (test_config, test_config_named, test_issue, test_issue_titled, test_app, test_project) and `wait_until`; use these instead of new copies
 ├── error.rs          # Error types
 ├── init.rs           # `bork init` subcommand (clone repo, scaffold .bork/ directory)
 ├── lock.rs           # Single-instance PID file lock + signal handlers (SIGTERM, SIGHUP) + watchdog that exits when the event loop is stuck on a hung-up terminal
@@ -154,7 +154,7 @@ App
 ├── focused_swimlane: usize         # Which swimlane receives keyboard input (index into the visible swimlanes)
 ├── sidebar: Option<SidebarState>   # None if single project
 │   └── swimlanes: Vec<ProjectId>     # Source of truth for visible swimlanes
-├── overlay: Overlay                # What is open over the board, and so where keys go (overlay.rs)
+├── overlay: Overlay                # What is open over the board, and so where keys go (app/overlay.rs)
 ├── tools: Tools                    # Is Linear / tuicr installed and set up (app-wide, set once by a startup check)
 └── (global UI state: message, undo, etc.)
 
@@ -175,7 +175,7 @@ Key accessors:
 
 `Project::filter` says which cards a board shows, and `Project::issues_in_column(column)` is the only place that applies it. The cursor, the counts, movement and every action read cards through it, so don't pass a search string around or filter `project.issues` by hand for something the user sees. The search is the same on every project: set it only with `App::set_search_query` and read it with `app.search_query()`. The linked-issues and needs-you filters are per project (`filter.linked_to`, `filter.needs_you`). The collapsed Done column (`filter.collapse_done`, `App::toggle_collapse_done`) is the same on every project, and a search unfolds it (`filter.done_collapsed()`).
 
-`App::overlay` is the only record of what is open: help, the sidebar, a y/n prompt, the issue dialog, a picker, search. Each `Overlay` variant owns the data that exists while it is open (the dialog's fields, a picker's selection and what it is for, the prompt's message and action), so don't add an `App` field for it. Read it through the accessors (`app.dialog()`, `app.import_picker()`, `app.confirm()`, `app.sidebar_open()`), and close with `app.close_overlay()`, which goes back to what was underneath (the dialog under an attach picker, the sidebar under a help or prompt opened from it). `app.close_overlays()` drops everything. `InputMode` is derived from the overlay (`app.input_mode()`) and only picks the key map.
+`App::overlay` is the only record of what is open: help, the sidebar, a y/n prompt, the issue dialog, a picker, search. Each `Overlay` variant owns the data that exists while it is open (the dialog's fields, a picker's selection and what it is for, the prompt's message and action), so don't add an `App` field for it. The field is private to the `app` module: open an overlay with its `App` method (`open_dialog`, `open_attach_picker(tab, ctx)`, `start_confirm`, ...), and in a test that needs a state no method builds, use the test-only `app.set_overlay(..)`. Read it through the accessors (`app.dialog()`, `app.import_picker()`, `app.confirm()`, `app.sidebar_open()`, or `app.overlay()` to match on the variant), and close with `app.close_overlay()`, which goes back to what was underneath (the dialog under an attach picker, the sidebar under a help or prompt opened from it). `app.close_overlays()` drops everything. `InputMode` is derived from the overlay (`app.input_mode()`) and only picks the key map.
 
 ## Project Layout
 
@@ -256,8 +256,10 @@ XDG_CONFIG_HOME=/tmp/bork-sandbox/xdg <worktree>/target/debug/bork issue create 
 ## Conventions
 
 - External commands: run them through `external::run` (`run::stdout` to capture, `run::status` when the command owns the terminal or streams to the user), normally via the tool's wrapper: `external::git_stdout(dir, args)`, `github::gh_graphql`, tmux's `tmux_run`/`tmux_stdout`, `rex`. Don't write another `.output()` + status check + lossy decode, and word a failure with `RunError::describe`. Only a streaming child, an `exec`, or a caller that needs the exit code spawns by hand.
-- tmux is only spawned inside `external/tmux.rs`, so tests never hit the user's server. Each test process gets its own (`tmux::test_server`): panes run a plain `/bin/sh`, and a watchdog kills the server when the process ends.- Every tmux `-t`/`-s` value that names a session goes through `tmux::exact_target` (`=name:`, `=name:window`). A plain name also matches a session that only starts with it (`bork-5` hits `bork-51`), and `=name` without the colon falls back to another session for window and pane commands.
+- tmux is only spawned inside `external/tmux.rs`, so tests never hit the user's server. Each test process gets its own (`tmux::test_server`): panes run a plain `/bin/sh`, and a watchdog kills the server when the process ends. A test that creates a session holds a `tmux::KillOnDrop` for it and waits on panes with `test_support::wait_until`.
+- Every tmux `-t`/`-s` value that names a session goes through `tmux::exact_target` (`=name:`, `=name:window`). A plain name also matches a session that only starts with it (`bork-5` hits `bork-51`), and `=name` without the colon falls back to another session for window and pane commands.
 - HTTP goes through `external::curl` (`CurlConfig` + `curl::send`), never a hand-built curl argv.
+- A file that may not exist yet is read with `config::read_or_empty` (missing means empty, like a config file) or `config::read_if_exists` (missing is `None`), not another `NotFound` match. Both return any other read error.
 - `HOME` and `XDG_CONFIG_HOME` are read only in `paths.rs`. An agent's own dir comes from its provider (`agent::claude::config_dir()`, `agent::codex::codex_dir()`, `agent::pi::agent_dir()`, `agent::opencode::config_dir()`).
 - Vim-style navigation: h/j/k/l for column jumping and vertical movement
 - State: {project_root}/.bork/state.json (atomic writes via .tmp.{pid} + rename)

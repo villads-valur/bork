@@ -132,7 +132,7 @@ pub fn install() -> anyhow::Result<()> {
     install_agent_hooks()?;
     install_skills();
     if let Err(e) = crate::external::rex_config::install_board_binding() {
-        eprintln!("  Rex Ctrl+q binding not installed: {e}");
+        eprintln!("  Rex Ctrl+q binding not installed: {e:#}");
     }
     println!("bork hooks installed successfully");
     Ok(())
