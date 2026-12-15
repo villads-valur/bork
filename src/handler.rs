@@ -106,21 +106,44 @@ pub struct IssueEdit {
 const SESSION_RESETTING: &str = "Session is being reset, try again in a moment";
 
 /// At quit: a reset whose kill already started would otherwise lose its edit.
+/// Returns one line per edit that was dropped anyway, because the kill
+/// failed or didn't finish in time.
 pub fn finish_pending_session_resets(
     app: &mut App,
     action_rx: &mpsc::Receiver<ActionResult>,
     timeout: Duration,
-) {
+) -> Vec<String> {
     let deadline = Instant::now() + timeout;
+    let mut dropped = Vec::new();
     while !app.session_resets.is_empty() {
         let wait = deadline.saturating_duration_since(Instant::now());
         let Ok(result) = action_rx.recv_timeout(wait) else {
-            return;
+            break;
         };
-        if let Some(reset) = result.session_reset {
-            finish_session_reset(app, reset);
+        let Some(reset) = result.session_reset else {
+            continue;
+        };
+        if reset.edit.is_none() {
+            dropped.push(dropped_edit(&reset.key.issue_id, &result.message));
         }
+        finish_session_reset(app, reset);
     }
+    let mut unfinished: Vec<&str> = app
+        .session_resets
+        .iter()
+        .map(|key| key.issue_id.as_str())
+        .collect();
+    unfinished.sort_unstable();
+    dropped.extend(
+        unfinished
+            .into_iter()
+            .map(|issue_id| dropped_edit(issue_id, "Its session was still being reset at quit")),
+    );
+    dropped
+}
+
+fn dropped_edit(issue_id: &str, reason: &str) -> String {
+    format!("The edit of {issue_id} was dropped. {reason}")
 }
 
 pub struct SessionReset {
@@ -2592,6 +2615,10 @@ fn handle_sidebar(app: &mut App, action: Action) -> PostAction {
                 return PostAction::None;
             }
             let name = app.project_display_name(&project_id);
+            if app.board_unsaved(&project_id) {
+                app.set_warning(format!("Can't remove '{name}' until its board is saved"));
+                return PostAction::None;
+            }
             app.start_confirm(
                 format!("Remove '{name}' from the project list? Files stay on disk (y/n)"),
                 ConfirmAction::RemoveProject { project_id },
@@ -3163,7 +3190,9 @@ mod tests {
     use super::*;
     use crate::app::{App, DialogField, InputMode};
     use crate::input::Action;
-    use crate::test_support::{test_config, test_config_named, test_issue, test_issue_titled};
+    use crate::test_support::{
+        test_config, test_config_named, test_issue, test_issue_titled, test_linear_issue,
+    };
     use crate::types::Column;
 
     fn test_app() -> App {
@@ -3731,6 +3760,24 @@ mod tests {
     }
 
     #[test]
+    fn opening_the_stack_details_keeps_a_failed_save_in_the_status_bar() {
+        let mut app = stack_test_app(3);
+        app.project_mut().issues.push(Issue {
+            github_stack: Some(42),
+            ..test_issue("bork-1", Column::Todo)
+        });
+        app.project_mut().mark_save_failed(
+            "Couldn't save the bork board: read-only, retrying".into(),
+            Instant::now() + Duration::from_secs(5),
+        );
+
+        act(&mut app, Action::ExpandStack);
+
+        assert!(app.stack_details().is_some());
+        assert!(screen(&app).contains("Couldn't save the bork board: read-only, retrying"));
+    }
+
+    #[test]
     fn stack_details_scrolls_large_stacks_and_handles_removed_issue() {
         let mut app = stack_test_app(120);
         let issue = Issue {
@@ -4269,7 +4316,7 @@ mod tests {
         assert_eq!(issue.current_session_id(), Some("ses_new"));
         assert!(issue.setup_ran);
         assert_eq!(issue.column, Column::InProgress);
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
         assert!(app.launches.is_empty());
     }
 
@@ -4474,22 +4521,6 @@ mod tests {
     // ================================================================
     // Linear picker: import and navigation
     // ================================================================
-
-    fn test_linear_issue(
-        id: &str,
-        identifier: &str,
-        title: &str,
-    ) -> crate::external::linear::LinearIssue {
-        crate::external::linear::LinearIssue {
-            id: id.to_string(),
-            identifier: identifier.to_string(),
-            title: title.to_string(),
-            url: format!("https://linear.app/test/issue/{}", identifier),
-            priority: 2,
-            state_name: "In Progress".to_string(),
-            team_key: "TEST".to_string(),
-        }
-    }
 
     #[test]
     fn linear_picker_import_creates_issue_in_todo() {
@@ -4973,10 +5004,59 @@ mod tests {
         };
         handle_action(&mut app, Action::DialogSubmit, &ctx, &ch);
 
-        finish_pending_session_resets(&mut app, &action_rx, Duration::from_secs(5));
+        let dropped = finish_pending_session_resets(&mut app, &action_rx, Duration::from_secs(5));
 
+        assert_eq!(dropped, Vec::<String>::new());
         assert!(app.session_resets.is_empty());
         assert_eq!(app.project().issues[0].current_session_id(), None);
+    }
+
+    #[test]
+    fn quitting_reports_an_edit_dropped_by_a_failed_session_kill() {
+        let mut app = test_app();
+        app.project_mut().issues.push(issue_with_two_sessions());
+        let key = launch_key(&app, "bork-1");
+        app.session_resets.insert(key.clone());
+        let (action_tx, action_rx) = mpsc::channel();
+        action_tx
+            .send(ActionResult {
+                message: "Failed to reset session: tmux is gone".into(),
+                message_kind: MessageKind::Error,
+                session_reset: Some(SessionReset {
+                    key,
+                    session_name: "bork-bork-1".into(),
+                    edit: None,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let dropped = finish_pending_session_resets(&mut app, &action_rx, Duration::from_secs(5));
+
+        assert_eq!(
+            dropped,
+            ["The edit of bork-1 was dropped. Failed to reset session: tmux is gone"]
+        );
+        assert_eq!(
+            app.project().issues[0].current_session_id(),
+            Some("ses_old")
+        );
+    }
+
+    #[test]
+    fn quitting_reports_an_edit_whose_session_reset_did_not_finish_in_time() {
+        let mut app = test_app();
+        app.project_mut().issues.push(issue_with_two_sessions());
+        let key = launch_key(&app, "bork-1");
+        app.session_resets.insert(key);
+        let (_action_tx, action_rx) = mpsc::channel();
+
+        let dropped = finish_pending_session_resets(&mut app, &action_rx, Duration::ZERO);
+
+        assert_eq!(
+            dropped,
+            ["The edit of bork-1 was dropped. Its session was still being reset at quit"]
+        );
     }
 
     #[test]
@@ -5018,7 +5098,7 @@ mod tests {
             app.project().issues[0].current_session_id(),
             Some("ses_old")
         );
-        assert!(!app.project().state_dirty);
+        assert!(!app.project().is_dirty());
         assert!(app.begin_launch(key, "Title".to_string(), false));
     }
 
@@ -5400,7 +5480,7 @@ mod tests {
         assert_eq!(app.project().issues[0].column, Column::Todo);
         act(&mut app, Action::MoveIssueRight);
         assert_eq!(app.project().issues[0].column, Column::InProgress);
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     #[test]
@@ -5410,7 +5490,7 @@ mod tests {
         assert_eq!(app.project().issues[2].column, Column::InProgress);
         act(&mut app, Action::MoveIssueLeft);
         assert_eq!(app.project().issues[2].column, Column::Todo);
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     #[test]
@@ -5419,7 +5499,7 @@ mod tests {
         act(&mut app, Action::MoveToDone);
         assert_eq!(app.project().issues[0].column, Column::Done);
         assert!(app.project().issues[0].done_at.is_some());
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     #[test]
@@ -5428,7 +5508,7 @@ mod tests {
         app.project_mut().cursor.column = Column::InProgress;
         act(&mut app, Action::MoveToTodo);
         assert_eq!(app.project().issues[2].column, Column::Todo);
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     #[test]
@@ -5438,10 +5518,10 @@ mod tests {
         assert_eq!(app.project().issues[0].column, Column::InProgress);
         assert!(app.message().unwrap().0.contains("u to undo"));
 
-        app.project_mut().state_dirty = false;
+        app.project_mut().mark_saved();
         act(&mut app, Action::Undo);
         assert_eq!(app.project().issues[0].column, Column::Todo);
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
         assert!(app.undo.is_none());
     }
 
@@ -5561,7 +5641,7 @@ mod tests {
         assert_eq!(app.project().issues.len(), 2);
         assert_eq!(app.project().issues[0].id, "bork-2");
         assert_eq!(app.project().deleted_issues[0].issue.id, "bork-1");
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     /// bork-1 is an orchestrator with a Claude session, a PR and links to
@@ -5771,7 +5851,7 @@ mod tests {
         assert_eq!(issue.column, Column::Done);
         assert!(issue.done_at.is_some());
         assert!(issue.worktree.is_none());
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     #[test]
@@ -6916,6 +6996,27 @@ mod tests {
 
         assert_eq!(app.input_mode(), InputMode::Sidebar);
         assert!(app.confirm().is_none());
+    }
+
+    #[test]
+    fn sidebar_remove_blocks_a_project_whose_board_is_not_saved() {
+        let mut app = test_multi_app();
+        app.projects[1].mark_save_failed(
+            "Couldn't save the beta board: read-only, retrying".into(),
+            Instant::now() + Duration::from_secs(5),
+        );
+        open_sidebar(&mut app, 1);
+
+        handle_sidebar(&mut app, Action::SidebarRemove);
+
+        assert!(app.confirm().is_none());
+        assert_eq!(
+            app.message(),
+            Some((
+                "Can't remove 'beta' until its board is saved",
+                MessageKind::Warning
+            ))
+        );
     }
 
     #[test]

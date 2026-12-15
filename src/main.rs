@@ -126,41 +126,36 @@ fn try_flush_project_state(project: &mut Project) -> anyhow::Result<bool> {
 fn merge_and_save(project: &mut Project) -> anyhow::Result<()> {
     project.merge_external_state_if_changed();
     config::save_state(&project.to_state(), &project.config.project_root)?;
-    project.state_dirty = false;
+    project.mark_saved();
     project.update_base_snapshot();
     Ok(())
 }
 
-/// Returns whether the status bar changed.
+/// Returns whether the status bar changed. A failed save is kept on the
+/// project (`SaveState::Failed`), which the status bar shows until a retry
+/// works.
 fn flush_dirty_projects(app: &mut App, now: Instant) -> bool {
-    let mut failure = None;
+    let mut failed = false;
     let mut recovered = false;
     for project in &mut app.projects {
-        if !project.state_dirty || project.save_retry_at.is_some_and(|at| now < at) {
+        if !project.save_due(now) {
             continue;
         }
+        let was_failing = project.save_warning().is_some();
         match try_flush_project_state(project) {
-            Ok(true) => recovered |= project.save_retry_at.take().is_some(),
+            Ok(true) => recovered |= was_failing,
             Ok(false) => {}
             Err(error) => {
-                project.save_retry_at = Some(now + SAVE_RETRY_INTERVAL);
-                failure = Some(save_failure(project, &error));
+                let warning = format!("{}, retrying", save_failure(project, &error));
+                project.mark_save_failed(warning, now + SAVE_RETRY_INTERVAL);
+                failed = true;
             }
         }
-    }
-    if let Some(failure) = failure {
-        let shown_for = SAVE_RETRY_INTERVAL + Duration::from_secs(1);
-        app.show_message_for(
-            format!("{failure}, retrying"),
-            app::MessageKind::Error,
-            shown_for,
-        );
-        return true;
     }
     if recovered {
         app.set_message("Board saved");
     }
-    recovered
+    failed || recovered
 }
 
 fn save_failure(project: &Project, error: &anyhow::Error) -> String {
@@ -174,7 +169,7 @@ fn flush_before_exit(app: &mut App) -> anyhow::Result<()> {
     let failures: Vec<String> = app
         .projects
         .iter_mut()
-        .filter(|project| project.state_dirty)
+        .filter(|project| project.is_dirty())
         .filter_map(|project| {
             let error = flush_project_state(project).err()?;
             Some(save_failure(project, &error))
@@ -2506,11 +2501,11 @@ fn drain_project_workers(
     }
 
     // --- Auto-assign worktrees ---
-    // Runs when git data changed OR when issues changed (state_dirty):
+    // Runs when git data changed OR when issues changed (the board is dirty):
     // a freshly created issue whose worktree already exists must be
     // assigned even if the git poll data is identical. Gated on
     // git_poll_done so an empty pre-poll branch map can't wipe worktrees.
-    if git_data_changed || (project.state_dirty && project.live.git_poll_done) {
+    if git_data_changed || (project.is_dirty() && project.live.git_poll_done) {
         let mut worktree_changed = project.auto_assign_worktrees();
         worktree_changed = project.clear_stale_worktrees() || worktree_changed;
         if worktree_changed {
@@ -2524,7 +2519,7 @@ fn drain_project_workers(
     // skipped, the rest cold. When the classification actually changes (e.g. a
     // card moved columns), wake the worker so a newly-cold worktree's pending
     // edits show immediately instead of waiting out its slow cadence.
-    if git_data_changed || project.state_dirty {
+    if git_data_changed || project.is_dirty() {
         let next = project.worktree_poll_classes();
         let mut classes = workers
             .git_classes
@@ -2812,15 +2807,27 @@ fn run_tui() -> anyhow::Result<()> {
 
     // Tmux auto-wrap: use a dedicated session name that can't collide with project names.
     // Rex hosts the board directly; only tmux needs the wrapper session.
-    if external::mux::backend() == external::mux::Backend::Tmux {
-        match external::tmux::ensure_bork_session(external::tmux::BORK_TUI_SESSION)? {
-            external::tmux::EnsureResult::AlreadyInside => {}
-            external::tmux::EnsureResult::Wrapped { exit_code } => {
-                std::process::exit(exit_code);
-            }
+    let exit_error_path = wrapper_exit_error_path();
+    let on_tmux = external::mux::backend() == external::mux::Backend::Tmux;
+    if on_tmux {
+        let attached = external::tmux::ensure_bork_session(external::tmux::BORK_TUI_SESSION);
+        if let Some(exit_code) = wrapper_exit_code(&exit_error_path, attached)? {
+            std::process::exit(exit_code);
         }
     }
 
+    // An error left by an earlier wrapped board that nobody was attached to.
+    let _ = fs::remove_file(&exit_error_path);
+    let result = run_board(config, state);
+    if let Err(error) = &result {
+        if on_tmux && external::tmux::runs_in_wrapper_session() {
+            record_wrapper_exit_error(&exit_error_path, error);
+        }
+    }
+    result
+}
+
+fn run_board(config: config::AppConfig, state: config::AppState) -> anyhow::Result<()> {
     // --- Single-instance lock (global, not per-project) ---
     let lock_root = global_config::global_config_dir();
     lock::acquire_lock(&lock_root)?;
@@ -2858,19 +2865,11 @@ fn run_tui() -> anyhow::Result<()> {
 
     let mut tui = Tui::start(app, terminal, &lock_root);
     tui.run();
-    let (fatal, saved) = tui.shut_down();
+    let result = tui.shut_down();
 
     // Back to the normal screen before an error is printed.
     drop(session);
-    match fatal {
-        Some(error) => {
-            if let Err(unsaved) = saved {
-                eprintln!("bork: {unsaved:#}");
-            }
-            Err(error)
-        }
-        None => saved,
-    }
+    result
 }
 
 /// Files other bork commands write, as the event loop last saw them. Checked
@@ -3614,11 +3613,11 @@ impl Tui {
     }
 
     /// Stops the workers, waits for what must not be cut off and saves the
-    /// boards. Returns the terminal error that ended the loop, if any, and
-    /// whether the last save worked.
-    fn shut_down(&mut self) -> (Option<anyhow::Error>, anyhow::Result<()>) {
+    /// boards. The error says everything the user has to hear after the
+    /// board is gone.
+    fn shut_down(&mut self) -> anyhow::Result<()> {
         self.shared.shutdown.store(true, Ordering::Relaxed);
-        handler::finish_pending_session_resets(
+        let dropped_edits = handler::finish_pending_session_resets(
             &mut self.app,
             &self.action_rx,
             SESSION_RESET_QUIT_WAIT,
@@ -3626,7 +3625,64 @@ impl Tui {
         finish_backup_before_quit(&mut self.terminal, &mut self.app);
         let saved = flush_before_exit(&mut self.app);
         external::rex::stop_watching_sessions();
-        (self.fatal.take(), saved)
+        exit_report(self.fatal.take(), dropped_edits, saved)
+    }
+}
+
+/// One error for everything that went wrong on the way out: the terminal
+/// error that ended the loop, edits a session reset dropped and boards that
+/// couldn't be saved.
+fn exit_report(
+    fatal: Option<anyhow::Error>,
+    dropped_edits: Vec<String>,
+    saved: anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut lines: Vec<String> = fatal.iter().map(|error| format!("{error:#}")).collect();
+    lines.extend(dropped_edits);
+    if let Err(unsaved) = saved {
+        lines.push(format!("{unsaved:#}"));
+    }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(lines.join("\n"))
+}
+
+const WRAPPER_EXIT_ERROR_FILE: &str = "wrapper-exit-error";
+
+/// Where the board inside the tmux wrapper leaves the error it exits with.
+/// Its pane closes with it, so the `bork` that attached prints it instead.
+fn wrapper_exit_error_path() -> PathBuf {
+    global_config::global_config_dir().join(WRAPPER_EXIT_ERROR_FILE)
+}
+
+fn record_wrapper_exit_error(path: &Path, error: &anyhow::Error) {
+    let _ = fs::write(path, format!("{error:#}"));
+}
+
+/// The file stays until the next board starts, so every terminal that was
+/// attached reports the error.
+fn read_wrapper_exit_error(path: &Path) -> Option<String> {
+    let error = fs::read_to_string(path).ok()?;
+    (!error.trim().is_empty()).then_some(error)
+}
+
+/// The exit code for the `bork` that attached to the wrapper, once tmux
+/// returns: the error the board left, else tmux's own result. `None` when
+/// this process is the board.
+fn wrapper_exit_code(
+    exit_error_path: &Path,
+    attached: Result<external::tmux::EnsureResult, error::AppError>,
+) -> anyhow::Result<Option<i32>> {
+    if matches!(attached, Ok(external::tmux::EnsureResult::AlreadyInside)) {
+        return Ok(None);
+    }
+    if let Some(error) = read_wrapper_exit_error(exit_error_path) {
+        anyhow::bail!(error);
+    }
+    match attached? {
+        external::tmux::EnsureResult::Wrapped { exit_code } => Ok(Some(exit_code)),
+        external::tmux::EnsureResult::AlreadyInside => Ok(None),
     }
 }
 
@@ -3710,8 +3766,7 @@ fn show_agent_session(
     action_tx: &mpsc::Sender<ActionResult>,
 ) -> anyhow::Result<()> {
     app.clear_message();
-    // The popup can stay open for a long time. After the clear, so a failed
-    // save is still shown when the board is back.
+    // The popup can stay open for a long time.
     flush_dirty_projects(app, Instant::now());
     // Rex shows the session full-window; the board keeps the terminal, so
     // there is nothing to hand over.
@@ -4010,7 +4065,7 @@ mod tests {
         let outcome = drain_project_workers(&mut project, &workers, 1_000, false, &HashSet::new());
 
         assert_eq!(project.issues[0].title, "New PR title");
-        assert!(project.state_dirty, "the new title must be saved");
+        assert!(project.is_dirty(), "the new title must be saved");
         assert!(outcome.needs_redraw);
     }
 
@@ -4033,7 +4088,7 @@ mod tests {
         assert!(drain_background_pr_worker(&mut project, &worker));
 
         assert_eq!(project.issues[0].title, "New PR title");
-        assert!(project.state_dirty, "the new title must be saved");
+        assert!(project.is_dirty(), "the new title must be saved");
     }
 
     #[test]
@@ -4207,14 +4262,14 @@ mod tests {
         locked_rx.recv().unwrap();
 
         assert!(!flush_dirty_projects(&mut app, Instant::now()));
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
         assert_eq!(app.message(), None);
 
         finish_tx.send(()).unwrap();
         cli.join().unwrap();
         flush_dirty_projects(&mut app, Instant::now());
 
-        assert!(!app.project().state_dirty);
+        assert!(!app.project().is_dirty());
         let mut saved = saved_issue_ids(&root);
         saved.sort();
         assert_eq!(saved, ["bork-1", "bork-2", "bork-3"]);
@@ -4245,32 +4300,156 @@ mod tests {
 
         assert!(flush_dirty_projects(&mut app, start));
 
-        let (message, kind) = app.message().unwrap();
-        assert_eq!(kind, app::MessageKind::Error);
+        let warning = app.save_warning().unwrap();
         assert!(
-            message.starts_with("Couldn't save the bork board: "),
-            "{message}"
+            warning.starts_with("Couldn't save the bork board: "),
+            "{warning}"
         );
-        assert!(app.project().state_dirty);
+        assert!(warning.ends_with(", retrying"), "{warning}");
+        assert!(app.project().is_dirty());
 
         make_writable(&app);
-        app.clear_message();
         assert!(!flush_dirty_projects(
             &mut app,
             start + Duration::from_millis(50)
         ));
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
 
         assert!(flush_dirty_projects(&mut app, start + SAVE_RETRY_INTERVAL));
         assert_eq!(
             app.message().unwrap(),
             ("Board saved", app::MessageKind::Info)
         );
-        assert!(!app.project().state_dirty);
+        assert!(!app.project().is_dirty());
         assert_eq!(
             saved_issue_ids(&app.project().config.project_root),
             ["bork-1"]
         );
+    }
+
+    fn status_row(app: &App) -> String {
+        ui::test_screen(200, 30, |frame| ui::render(frame, app))
+            .pop()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_failed_save_stays_in_the_status_bar_until_the_board_is_saved() {
+        const WARNING: &str = "Couldn't save the bork board: ";
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut app = app_with_unwritable_board(dir.path());
+        let start = Instant::now();
+        assert!(flush_dirty_projects(&mut app, start));
+        assert!(status_row(&app).contains(WARNING));
+
+        // Opening a session popup clears the message.
+        app.clear_message();
+        assert!(status_row(&app).contains(WARNING));
+
+        app.tools.linear = true;
+        app.project_mut().live.linear_issues = vec![test_support::test_linear_issue(
+            "uuid-1",
+            "TEST-1",
+            "First issue",
+        )];
+        let ctx = app.action_context();
+        app.open_import_picker(&ctx);
+        assert!(app.import_picker().is_some());
+        assert!(status_row(&app).contains(WARNING));
+        app.close_overlay();
+        assert!(status_row(&app).contains(WARNING));
+
+        // Neither a newer message nor a save that isn't due yet hides it.
+        app.set_message("Moved bork-1 to Done");
+        assert!(!flush_dirty_projects(
+            &mut app,
+            start + Duration::from_millis(50)
+        ));
+        assert!(status_row(&app).contains(WARNING));
+
+        make_writable(&app);
+        assert!(flush_dirty_projects(&mut app, start + SAVE_RETRY_INTERVAL));
+        assert_eq!(app.save_warning(), None);
+        let row = status_row(&app);
+        assert!(row.contains("Board saved"), "{row}");
+    }
+
+    #[test]
+    fn a_board_changed_while_its_save_is_failing_keeps_the_warning() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut app = app_with_unwritable_board(dir.path());
+        assert!(flush_dirty_projects(&mut app, Instant::now()));
+
+        app.project_mut().mark_dirty();
+
+        assert!(app.save_warning().is_some());
+    }
+
+    #[test]
+    fn the_exit_report_lists_everything_that_went_wrong() {
+        assert!(exit_report(None, Vec::new(), Ok(())).is_ok());
+
+        let report = exit_report(
+            Some(anyhow::anyhow!("terminal gone")),
+            vec!["The edit of bork-1 was dropped. Failed to reset session: boom".into()],
+            Err(anyhow::anyhow!("Couldn't save the bork board: read-only")),
+        );
+
+        assert_eq!(
+            report.unwrap_err().to_string(),
+            "terminal gone\n\
+             The edit of bork-1 was dropped. Failed to reset session: boom\n\
+             Couldn't save the bork board: read-only"
+        );
+    }
+
+    #[test]
+    fn the_wrapper_fails_with_the_error_its_board_left() {
+        use external::tmux::EnsureResult;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(WRAPPER_EXIT_ERROR_FILE);
+        record_wrapper_exit_error(&path, &anyhow::anyhow!("Couldn't save the bork board"));
+
+        let result = wrapper_exit_code(&path, Ok(EnsureResult::Wrapped { exit_code: 0 }));
+
+        let error = result.unwrap_err().to_string();
+        assert_eq!(error, "Couldn't save the bork board");
+        // A second terminal attached to the same board reports it too.
+        let result = wrapper_exit_code(&path, Ok(EnsureResult::Wrapped { exit_code: 0 }));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Couldn't save the bork board"
+        );
+
+        // The next board removes the file when it starts.
+        fs::remove_file(&path).unwrap();
+        let result = wrapper_exit_code(&path, Ok(EnsureResult::Wrapped { exit_code: 0 }));
+        assert_eq!(result.unwrap(), Some(0));
+    }
+
+    #[test]
+    fn the_wrapper_prefers_the_boards_error_over_a_failed_attach() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(WRAPPER_EXIT_ERROR_FILE);
+        record_wrapper_exit_error(&path, &anyhow::anyhow!("another bork is running"));
+
+        let attach_failed = Err(error::AppError::Tmux("session is gone".into()));
+        let result = wrapper_exit_code(&path, attach_failed);
+
+        assert_eq!(result.unwrap_err().to_string(), "another bork is running");
+    }
+
+    #[test]
+    fn a_board_outside_the_wrapper_never_reads_the_wrappers_error() {
+        use external::tmux::EnsureResult;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(WRAPPER_EXIT_ERROR_FILE);
+        record_wrapper_exit_error(&path, &anyhow::anyhow!("from another board"));
+
+        let result = wrapper_exit_code(&path, Ok(EnsureResult::AlreadyInside));
+
+        assert_eq!(result.unwrap(), None);
+        assert!(path.exists());
     }
 
     #[test]

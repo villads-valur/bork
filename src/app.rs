@@ -237,8 +237,7 @@ pub struct Project {
     pub filter: BoardFilter,
     pub github_available: bool,
     pub live: LiveState,
-    pub state_dirty: bool,
-    pub save_retry_at: Option<Instant>,
+    save: SaveState,
     pub base_issues: Vec<Issue>,
     /// Deleted issues that can still be restored (persisted in state.json).
     pub deleted_issues: Vec<DeletedIssue>,
@@ -312,8 +311,7 @@ impl Project {
             filter: BoardFilter::default(),
             github_available: false,
             live: LiveState::default(),
-            state_dirty: false,
-            save_retry_at: None,
+            save: SaveState::Saved,
             base_issues,
             last_state_mtime,
             last_prune_at,
@@ -388,8 +386,40 @@ impl Project {
         }
     }
 
+    /// A failed save stays failed: its warning and retry time hold until a
+    /// save works.
     pub fn mark_dirty(&mut self) {
-        self.state_dirty = true;
+        if !self.is_dirty() {
+            self.save = SaveState::Dirty;
+        }
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.save = SaveState::Saved;
+    }
+
+    pub fn mark_save_failed(&mut self, warning: String, retry_at: Instant) {
+        self.save = SaveState::Failed { warning, retry_at };
+    }
+
+    /// Whether the board has changes that aren't in state.json.
+    pub fn is_dirty(&self) -> bool {
+        !matches!(self.save, SaveState::Saved)
+    }
+
+    pub fn save_due(&self, now: Instant) -> bool {
+        match &self.save {
+            SaveState::Saved => false,
+            SaveState::Dirty => true,
+            SaveState::Failed { retry_at, .. } => now >= *retry_at,
+        }
+    }
+
+    pub fn save_warning(&self) -> Option<&str> {
+        match &self.save {
+            SaveState::Failed { warning, .. } => Some(warning),
+            SaveState::Saved | SaveState::Dirty => None,
+        }
     }
 
     /// Add a card the user just created or imported: put it on the board,
@@ -454,7 +484,7 @@ impl Project {
         let file_issues = file_state.issues;
         let file_deleted = file_state.deleted_issues;
 
-        if !self.state_dirty {
+        if !self.is_dirty() {
             // No local changes pending, safe to fully replace
             self.issues = file_issues.clone();
             self.base_issues = file_issues;
@@ -2561,6 +2591,18 @@ pub enum MessageKind {
     Error,
 }
 
+/// Whether a board in memory is also in state.json.
+enum SaveState {
+    Saved,
+    Dirty,
+    /// The last save failed, so the changes are still only in memory.
+    Failed {
+        /// Shown in the status bar until a save works.
+        warning: String,
+        retry_at: Instant,
+    },
+}
+
 /// The status bar message together with when it goes away, so a message
 /// can't be shown without its timer or keep a stale one.
 struct StatusMessage {
@@ -2924,6 +2966,25 @@ impl App {
 
     pub fn clear_message(&mut self) {
         self.message = None;
+    }
+
+    /// Why a board isn't saved, while its last save failed. The status bar
+    /// shows it ahead of `message()`, so nothing that sets or clears a
+    /// message can hide it.
+    pub fn save_warning(&self) -> Option<String> {
+        let mut warnings = self.projects.iter().filter_map(Project::save_warning);
+        let first = warnings.next()?;
+        let others = warnings.count();
+        if others == 0 {
+            return Some(first.to_string());
+        }
+        let unsaved = count_of(others + 1, "board");
+        Some(format!("{first} ({unsaved} unsaved)"))
+    }
+
+    pub fn board_unsaved(&self, id: &ProjectId) -> bool {
+        self.find_project(id)
+            .is_some_and(|project| project.save_warning().is_some())
     }
 
     /// Fold a backup worker report in. A new failure from a real check goes
@@ -3569,8 +3630,8 @@ mod tests {
 
     use super::*;
     use crate::test_support::{
-        test_app, test_config, test_config_named, test_issue, test_issue_titled, test_pr,
-        test_project,
+        test_app, test_config, test_config_named, test_issue, test_issue_titled, test_linear_issue,
+        test_pr, test_project,
     };
     use crate::types::{AgentKind, IssueKind, MergeQueueState, PrState, PrStatus};
 
@@ -5631,7 +5692,7 @@ mod tests {
         live.pr_poll_done = true;
         assert!(app.project_mut().sync_prs_as_issues().0);
         assert_eq!(app.project().issues[0].title, "PR #7");
-        app.project_mut().state_dirty = false;
+        app.project_mut().mark_saved();
         app
     }
 
@@ -5677,7 +5738,7 @@ mod tests {
 
         let project = app.project();
         assert_eq!(project.issues[0].title, "Fix the login redirect");
-        assert!(project.state_dirty);
+        assert!(project.is_dirty());
         // Still the card bork imported, so a stack can absorb it later.
         assert!(project.issues[0].is_untouched_pr_import());
     }
@@ -5687,7 +5748,7 @@ mod tests {
         let mut app = board_with_auto_imported_pr();
 
         assert!(!poll_finds_pr_renamed(&mut app, "PR #7", &[]));
-        assert!(!app.project().state_dirty);
+        assert!(!app.project().is_dirty());
     }
 
     #[test]
@@ -5708,7 +5769,7 @@ mod tests {
             ));
 
             assert_eq!(app.project().issues[0].title, "Login bug (mine)");
-            assert!(!app.project().state_dirty);
+            assert!(!app.project().is_dirty());
         }
     }
 
@@ -8430,18 +8491,6 @@ mod tests {
     // Linear picker
     // ================================================================
 
-    fn test_linear_issue(id: &str, identifier: &str, title: &str) -> LinearIssue {
-        LinearIssue {
-            id: id.to_string(),
-            identifier: identifier.to_string(),
-            title: title.to_string(),
-            url: format!("https://linear.app/test/issue/{}", identifier),
-            priority: 2,
-            state_name: "In Progress".to_string(),
-            team_key: "TEST".to_string(),
-        }
-    }
-
     /// A board whose only card was imported from the Linear ticket `lin-1`
     /// while the ticket was titled "Fix login", with that poll applied.
     fn board_with_card_imported_from_linear() -> App {
@@ -8454,7 +8503,7 @@ mod tests {
         });
         let mut app = test_app(vec![issue]);
         linear_poll_finds_title(&mut app, "Fix login", &[]);
-        app.project_mut().state_dirty = false;
+        app.project_mut().mark_saved();
         app
     }
 
@@ -8481,7 +8530,7 @@ mod tests {
         ));
 
         assert_eq!(app.project().issues[0].title, "Fix the login redirect");
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     #[test]
@@ -8491,7 +8540,7 @@ mod tests {
         assert!(!linear_poll_finds_title(&mut app, "Fix login", &[]));
 
         assert_eq!(app.project().issues[0].title, "Fix login");
-        assert!(!app.project().state_dirty);
+        assert!(!app.project().is_dirty());
     }
 
     #[test]
@@ -8512,7 +8561,7 @@ mod tests {
         ));
 
         assert_eq!(app.project().issues[0].title, "Login bug (mine)");
-        assert!(!app.project().state_dirty);
+        assert!(!app.project().is_dirty());
     }
 
     #[test]
@@ -9473,7 +9522,7 @@ mod tests {
         assert_eq!(project.cursor.column, Column::CodeReview);
         assert_eq!(project.cursor.rows[Column::CodeReview.index()], 1);
         assert_eq!(project.selected_issue().map(|i| i.id.as_str()), Some("c"));
-        assert!(project.state_dirty);
+        assert!(project.is_dirty());
     }
 
     #[test]
@@ -9485,7 +9534,7 @@ mod tests {
 
         assert_eq!(project.issues.len(), 2);
         assert_eq!(project.cursor.column, Column::Todo);
-        assert!(project.state_dirty);
+        assert!(project.is_dirty());
     }
 
     #[test]
@@ -9510,7 +9559,7 @@ mod tests {
     #[test]
     fn merge_clean_state_replaces_entirely() {
         let mut project = test_project(vec![test_issue("a", Column::Todo)]);
-        assert!(!project.state_dirty);
+        assert!(!project.is_dirty());
 
         let file_state = AppState {
             last_prune_at: None,
@@ -10138,7 +10187,7 @@ mod tests {
             Ok("Rolled up 2 linked under bork-1, z to show".to_string())
         );
         assert_eq!(visible_ids(&app), ["bork-1", "bork-4", "bork-5", "bork-6"]);
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     #[test]
