@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, HashSet};
 
-use crate::app::{unix_now, Project};
+use crate::app::Project;
+use crate::clock::unix_now;
 use crate::config::DEFAULT_STACK_REVIEW_PROMPT;
 use crate::types::{Column, GithubStack, Issue, PrImportSource, PrState, StackReviewImport};
 

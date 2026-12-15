@@ -55,7 +55,7 @@ pub fn remove_saved_plans(project_root: &Path, issue_id: &str) -> anyhow::Result
 }
 
 #[cfg(test)]
-pub mod test_support {
+pub mod plan_fixtures {
     use std::fs;
     use std::path::{Path, PathBuf};
 
@@ -90,7 +90,7 @@ pub mod test_support {
 mod tests {
     use std::fs;
 
-    use super::test_support::*;
+    use super::plan_fixtures::*;
     use super::*;
 
     fn project() -> tempfile::TempDir {

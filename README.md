@@ -272,8 +272,9 @@ bork update --check   # force a fresh check without pulling
 | `l` | Focus right (within column, then wrap to next) |
 | `Left` | Jump to previous column |
 | `Right` | Jump to next column |
-| `Tab` | Jump to next column (or switch swimlane if multiple visible) |
-| `Shift+Tab` | Jump to previous column (or switch swimlane if multiple visible) |
+| `Tab` | Jump to next column |
+| `Shift+Tab` | Jump to previous column |
+| `Ctrl+j` / `Ctrl+k` | Focus the swimlane below / above (when several are visible) |
 | `g` | Scroll to top |
 | `G` | Scroll to bottom |
 | `Enter` | Open session (resume or launch if none, attach if running) |
@@ -284,6 +285,7 @@ bork update --check   # force a fresh check without pulling
 | `O` | Open all PRs attached to the issue in browser, or a stack's open PRs (with marks: all marked issues' PRs) |
 | `t` | Open project-root terminal in tmux |
 | `/` | Search / filter board |
+| `Shift+Z` | Collapse or expand the Done column (a search expands it while active) |
 | `?` | Show keybinding help overlay |
 | `I` | Import issue from Linear |
 | `i` | Open linked Linear issue in browser (or all marked issues' Linear issues) |
@@ -736,7 +738,7 @@ When you have two or more projects registered, bork enables a project sidebar an
 <p align="center">
   <img src="assets/swimlanes-dark.png" alt="bork swimlane view" width="720">
   <br>
-  <sub>Three projects stacked as swimlanes — Tab switches focus between boards</sub>
+  <sub>Three projects stacked as swimlanes — Ctrl+j/k moves focus between boards</sub>
 </p>
 
 ### Getting Started
@@ -778,7 +780,7 @@ When multiple projects are visible as swimlanes, their kanban boards are stacked
 | 1–2 | Full (5 content lines) | Title, status, up to two PR rows, footer |
 | 3 | Medium (4 content lines) | Title, status, PR summary, footer |
 
-Use **`Tab`** / **`Shift+Tab`** to switch focus between swimlanes. The focused swimlane has a highlighted header and receives all keyboard input (navigation, issue management, etc.).
+Use **`Ctrl+j`** / **`Ctrl+k`** to move focus to the swimlane below / above. The cursor stays in the same column. The focused swimlane has a highlighted header and receives all keyboard input (navigation, issue management, etc.).
 
 The footer shows which swimlane is active and its position (e.g. `legora (2/3)`).
 

@@ -7,7 +7,6 @@ pub fn map_key_to_action(
     key: KeyEvent,
     mode: InputMode,
     dialog_field: Option<DialogField>,
-    swimlane_count: usize,
 ) -> Action {
     let is_ctrl_q = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q');
     if is_ctrl_q && mode == InputMode::Normal {
@@ -20,7 +19,7 @@ pub fn map_key_to_action(
         key
     };
     match mode {
-        InputMode::Normal => map_normal_key(key, swimlane_count),
+        InputMode::Normal => map_normal_key(key),
         InputMode::Confirm => map_confirm_key(key),
         InputMode::Dialog => {
             if dialog_field == Some(DialogField::Prompt) {
@@ -67,9 +66,11 @@ fn map_prune_dialog_key(key: KeyEvent) -> Action {
     }
 }
 
-fn map_normal_key(key: KeyEvent, swimlane_count: usize) -> Action {
+fn map_normal_key(key: KeyEvent) -> Action {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         return match key.code {
+            KeyCode::Char('j') => Action::NextSwimlane,
+            KeyCode::Char('k') => Action::PrevSwimlane,
             KeyCode::Char('c') => Action::Quit,
             KeyCode::Char('p') => Action::ToggleSidebar,
             KeyCode::Char('r') => Action::DebugReset,
@@ -90,8 +91,6 @@ fn map_normal_key(key: KeyEvent, swimlane_count: usize) -> Action {
         KeyCode::Char('h') | KeyCode::Left => Action::JumpColumnLeft,
         KeyCode::Char('l') | KeyCode::Right => Action::JumpColumnRight,
 
-        KeyCode::Tab if swimlane_count > 1 => Action::NextSwimlane,
-        KeyCode::BackTab if swimlane_count > 1 => Action::PrevSwimlane,
         KeyCode::Tab => Action::JumpColumnRight,
         KeyCode::BackTab => Action::JumpColumnLeft,
 
@@ -138,6 +137,7 @@ fn map_normal_key(key: KeyEvent, swimlane_count: usize) -> Action {
         KeyCode::Char('f') => Action::ToggleLinkFilter,
         KeyCode::Char('z') => Action::ToggleRollUp,
         KeyCode::Char('!') => Action::ToggleAttentionFilter,
+        KeyCode::Char('Z') => Action::ToggleCollapseDone,
         KeyCode::Char('c') => Action::OpenLinkPicker,
 
         _ => Action::Noop,
@@ -345,7 +345,7 @@ mod tests {
 
     #[test]
     fn sidebar_edits_need_shift() {
-        let map = |code| map_key_to_action(key(code), InputMode::Sidebar, None, 1);
+        let map = |code| map_key_to_action(key(code), InputMode::Sidebar, None);
         assert_eq!(map(KeyCode::Char('R')), Action::SidebarRename);
         assert_eq!(map(KeyCode::Char('D')), Action::SidebarRemove);
         assert_eq!(map(KeyCode::Char('J')), Action::SidebarMoveDown);
@@ -358,159 +358,114 @@ mod tests {
 
     #[test]
     fn normal_quit() {
-        assert_eq!(map_normal_key(key(KeyCode::Char('q')), 1), Action::Quit);
-        assert_eq!(map_normal_key(ctrl('c'), 1), Action::Quit);
+        assert_eq!(map_normal_key(key(KeyCode::Char('q'))), Action::Quit);
+        assert_eq!(map_normal_key(ctrl('c')), Action::Quit);
     }
 
     #[test]
     fn normal_navigation() {
-        assert_eq!(map_normal_key(key(KeyCode::Char('j')), 1), Action::MoveDown);
-        assert_eq!(map_normal_key(key(KeyCode::Down), 1), Action::MoveDown);
-        assert_eq!(map_normal_key(key(KeyCode::Char('k')), 1), Action::MoveUp);
-        assert_eq!(map_normal_key(key(KeyCode::Up), 1), Action::MoveUp);
+        assert_eq!(map_normal_key(key(KeyCode::Char('j'))), Action::MoveDown);
+        assert_eq!(map_normal_key(key(KeyCode::Down)), Action::MoveDown);
+        assert_eq!(map_normal_key(key(KeyCode::Char('k'))), Action::MoveUp);
+        assert_eq!(map_normal_key(key(KeyCode::Up)), Action::MoveUp);
         assert_eq!(
-            map_normal_key(key(KeyCode::Char('h')), 1),
+            map_normal_key(key(KeyCode::Char('h'))),
             Action::JumpColumnLeft
         );
+        assert_eq!(map_normal_key(key(KeyCode::Left)), Action::JumpColumnLeft);
         assert_eq!(
-            map_normal_key(key(KeyCode::Left), 1),
-            Action::JumpColumnLeft
-        );
-        assert_eq!(
-            map_normal_key(key(KeyCode::Char('l')), 1),
+            map_normal_key(key(KeyCode::Char('l'))),
             Action::JumpColumnRight
         );
-        assert_eq!(
-            map_normal_key(key(KeyCode::Right), 1),
-            Action::JumpColumnRight
-        );
+        assert_eq!(map_normal_key(key(KeyCode::Right)), Action::JumpColumnRight);
     }
 
     #[test]
     fn normal_jump_columns() {
+        assert_eq!(map_normal_key(key(KeyCode::Tab)), Action::JumpColumnRight);
         assert_eq!(
-            map_normal_key(key(KeyCode::Tab), 1),
-            Action::JumpColumnRight
-        );
-        assert_eq!(
-            map_normal_key(key(KeyCode::BackTab), 1),
+            map_normal_key(key(KeyCode::BackTab)),
             Action::JumpColumnLeft
         );
     }
 
     #[test]
     fn normal_session_actions() {
-        assert_eq!(map_normal_key(key(KeyCode::Enter), 1), Action::OpenSession);
+        assert_eq!(map_normal_key(key(KeyCode::Enter)), Action::OpenSession);
         assert_eq!(
-            map_normal_key(key(KeyCode::Char('t')), 1),
+            map_normal_key(key(KeyCode::Char('t'))),
             Action::OpenTerminal
         );
-        assert_eq!(
-            map_normal_key(key(KeyCode::Char('x')), 1),
-            Action::KillSession
-        );
+        assert_eq!(map_normal_key(key(KeyCode::Char('x'))), Action::KillSession);
     }
 
     #[test]
     fn normal_start_session_shift_enter() {
-        assert_eq!(map_normal_key(shift_enter(), 1), Action::StartSession);
+        assert_eq!(map_normal_key(shift_enter()), Action::StartSession);
     }
 
     #[test]
     fn normal_issue_crud() {
-        assert_eq!(
-            map_normal_key(key(KeyCode::Char('n')), 1),
-            Action::CreateIssue
-        );
-        assert_eq!(map_normal_key(key(KeyCode::Char('a')), 1), Action::AddIssue);
-        assert_eq!(
-            map_normal_key(key(KeyCode::Char('e')), 1),
-            Action::EditIssue
-        );
-        assert_eq!(
-            map_normal_key(key(KeyCode::Char('d')), 1),
-            Action::DeleteIssue
-        );
+        assert_eq!(map_normal_key(key(KeyCode::Char('n'))), Action::CreateIssue);
+        assert_eq!(map_normal_key(key(KeyCode::Char('a'))), Action::AddIssue);
+        assert_eq!(map_normal_key(key(KeyCode::Char('e'))), Action::EditIssue);
+        assert_eq!(map_normal_key(key(KeyCode::Char('d'))), Action::DeleteIssue);
     }
 
     #[test]
     fn normal_move_issue() {
         assert_eq!(
-            map_normal_key(key(KeyCode::Char('H')), 1),
+            map_normal_key(key(KeyCode::Char('H'))),
             Action::MoveIssueLeft
         );
         assert_eq!(
-            map_normal_key(key(KeyCode::Char('L')), 1),
+            map_normal_key(key(KeyCode::Char('L'))),
             Action::MoveIssueRight
         );
+        assert_eq!(map_normal_key(key(KeyCode::Char('K'))), Action::MoveIssueUp);
         assert_eq!(
-            map_normal_key(key(KeyCode::Char('K')), 1),
-            Action::MoveIssueUp
-        );
-        assert_eq!(
-            map_normal_key(key(KeyCode::Char('J')), 1),
+            map_normal_key(key(KeyCode::Char('J'))),
             Action::MoveIssueDown
         );
-        assert_eq!(
-            map_normal_key(key(KeyCode::Char('D')), 1),
-            Action::MoveToDone
-        );
-        assert_eq!(
-            map_normal_key(key(KeyCode::Char('T')), 1),
-            Action::MoveToTodo
-        );
+        assert_eq!(map_normal_key(key(KeyCode::Char('D'))), Action::MoveToDone);
+        assert_eq!(map_normal_key(key(KeyCode::Char('T'))), Action::MoveToTodo);
     }
 
     #[test]
     fn normal_scroll() {
+        assert_eq!(map_normal_key(key(KeyCode::Char('g'))), Action::ScrollToTop);
         assert_eq!(
-            map_normal_key(key(KeyCode::Char('g')), 1),
-            Action::ScrollToTop
-        );
-        assert_eq!(
-            map_normal_key(key(KeyCode::Char('G')), 1),
+            map_normal_key(key(KeyCode::Char('G'))),
             Action::ScrollToBottom
         );
     }
 
     #[test]
     fn normal_review() {
+        assert_eq!(map_normal_key(key(KeyCode::Char('r'))), Action::OpenReview);
         assert_eq!(
-            map_normal_key(key(KeyCode::Char('r')), 1),
-            Action::OpenReview
-        );
-        assert_eq!(
-            map_normal_key(key(KeyCode::Char('R')), 1),
+            map_normal_key(key(KeyCode::Char('R'))),
             Action::OpenReviewPR
         );
     }
 
     #[test]
     fn normal_external() {
-        assert_eq!(map_normal_key(key(KeyCode::Char('P')), 1), Action::SyncPRs);
+        assert_eq!(map_normal_key(key(KeyCode::Char('P'))), Action::SyncPRs);
+        assert_eq!(map_normal_key(key(KeyCode::Char('B'))), Action::BackupNow);
+        assert_eq!(map_normal_key(key(KeyCode::Char('o'))), Action::OpenPR);
+        assert_eq!(map_normal_key(key(KeyCode::Char('O'))), Action::OpenAllPRs);
+        assert_eq!(map_normal_key(key(KeyCode::Char('i'))), Action::OpenLinear);
         assert_eq!(
-            map_normal_key(key(KeyCode::Char('B')), 1),
-            Action::BackupNow
-        );
-        assert_eq!(map_normal_key(key(KeyCode::Char('o')), 1), Action::OpenPR);
-        assert_eq!(
-            map_normal_key(key(KeyCode::Char('O')), 1),
-            Action::OpenAllPRs
-        );
-        assert_eq!(
-            map_normal_key(key(KeyCode::Char('i')), 1),
-            Action::OpenLinear
-        );
-        assert_eq!(
-            map_normal_key(key(KeyCode::Char('w')), 1),
+            map_normal_key(key(KeyCode::Char('w'))),
             Action::AssignWorktree
         );
         assert_eq!(
-            map_normal_key(key(KeyCode::Char('W')), 1),
+            map_normal_key(key(KeyCode::Char('W'))),
             Action::OpenPruneDialog
         );
         assert_eq!(
-            map_normal_key(key(KeyCode::Char('I')), 1),
+            map_normal_key(key(KeyCode::Char('I'))),
             Action::OpenLinearPicker
         );
     }
@@ -518,15 +473,15 @@ mod tests {
     #[test]
     fn normal_links() {
         assert_eq!(
-            map_normal_key(key(KeyCode::Char('z')), 1),
+            map_normal_key(key(KeyCode::Char('z'))),
             Action::ToggleRollUp
         );
         assert_eq!(
-            map_normal_key(key(KeyCode::Char('f')), 1),
+            map_normal_key(key(KeyCode::Char('f'))),
             Action::ToggleLinkFilter
         );
         assert_eq!(
-            map_normal_key(key(KeyCode::Char('c')), 1),
+            map_normal_key(key(KeyCode::Char('c'))),
             Action::OpenLinkPicker
         );
     }
@@ -534,8 +489,16 @@ mod tests {
     #[test]
     fn normal_attention_filter() {
         assert_eq!(
-            map_normal_key(key(KeyCode::Char('!')), 1),
+            map_normal_key(key(KeyCode::Char('!'))),
             Action::ToggleAttentionFilter
+        );
+    }
+
+    #[test]
+    fn normal_collapse_done() {
+        assert_eq!(
+            map_normal_key(key(KeyCode::Char('Z'))),
+            Action::ToggleCollapseDone
         );
     }
 
@@ -567,19 +530,16 @@ mod tests {
 
     #[test]
     fn normal_search_and_help() {
-        assert_eq!(
-            map_normal_key(key(KeyCode::Char('/')), 1),
-            Action::SearchStart
-        );
-        assert_eq!(map_normal_key(key(KeyCode::Char('?')), 1), Action::ShowHelp);
-        assert_eq!(map_normal_key(key(KeyCode::Esc), 1), Action::ClearSearch);
+        assert_eq!(map_normal_key(key(KeyCode::Char('/'))), Action::SearchStart);
+        assert_eq!(map_normal_key(key(KeyCode::Char('?'))), Action::ShowHelp);
+        assert_eq!(map_normal_key(key(KeyCode::Esc)), Action::ClearSearch);
     }
 
     #[test]
     fn normal_noop() {
-        assert_eq!(map_normal_key(key(KeyCode::Char('y')), 1), Action::Noop);
-        assert_eq!(map_normal_key(key(KeyCode::F(1)), 1), Action::Noop);
-        assert_eq!(map_normal_key(ctrl('x'), 1), Action::Noop);
+        assert_eq!(map_normal_key(key(KeyCode::Char('y'))), Action::Noop);
+        assert_eq!(map_normal_key(key(KeyCode::F(1))), Action::Noop);
+        assert_eq!(map_normal_key(ctrl('x')), Action::Noop);
     }
 
     // --- Confirm mode ---
@@ -637,9 +597,9 @@ mod tests {
             map_linear_picker_key(key(KeyCode::Enter)),
             Action::LinearPickerSelect
         );
-        assert_eq!(map_normal_key(key(KeyCode::Char('o')), 1), Action::OpenPR);
+        assert_eq!(map_normal_key(key(KeyCode::Char('o'))), Action::OpenPR);
         assert_eq!(
-            map_normal_key(key(KeyCode::Char('R')), 1),
+            map_normal_key(key(KeyCode::Char('R'))),
             Action::OpenReviewPR
         );
     }
@@ -817,16 +777,10 @@ mod tests {
     #[test]
     fn dispatch_by_mode() {
         let k = key(KeyCode::Char('q'));
+        assert_eq!(map_key_to_action(k, InputMode::Normal, None), Action::Quit,);
+        assert_eq!(map_key_to_action(k, InputMode::Confirm, None), Action::Noop,);
         assert_eq!(
-            map_key_to_action(k, InputMode::Normal, None, 1),
-            Action::Quit,
-        );
-        assert_eq!(
-            map_key_to_action(k, InputMode::Confirm, None, 1),
-            Action::Noop,
-        );
-        assert_eq!(
-            map_key_to_action(k, InputMode::Search, None, 1),
+            map_key_to_action(k, InputMode::Search, None),
             Action::SearchChar('q'),
         );
     }
@@ -834,7 +788,7 @@ mod tests {
     #[test]
     fn ctrl_q_asks_to_close_the_window_on_the_bare_board() {
         assert_eq!(
-            map_key_to_action(ctrl('q'), InputMode::Normal, None, 1),
+            map_key_to_action(ctrl('q'), InputMode::Normal, None),
             Action::CloseWindow,
         );
     }
@@ -865,7 +819,7 @@ mod tests {
         ];
         for (mode, field, expected) in cases {
             assert_eq!(
-                map_key_to_action(ctrl('q'), mode, field, 1),
+                map_key_to_action(ctrl('q'), mode, field),
                 expected,
                 "{mode:?}"
             );
@@ -876,29 +830,18 @@ mod tests {
     fn dispatch_dialog_prompt_vs_other_field() {
         let enter = key(KeyCode::Enter);
         assert_eq!(
-            map_key_to_action(enter, InputMode::Dialog, Some(DialogField::Title), 1),
+            map_key_to_action(enter, InputMode::Dialog, Some(DialogField::Title)),
             Action::DialogNextField,
         );
         assert_eq!(
-            map_key_to_action(enter, InputMode::Dialog, Some(DialogField::Prompt), 1),
+            map_key_to_action(enter, InputMode::Dialog, Some(DialogField::Prompt)),
             Action::DialogPromptKey(enter),
         );
     }
 
     #[test]
-    fn tab_switches_swimlane_when_multiple() {
-        assert_eq!(
-            map_normal_key(key(KeyCode::Tab), 1),
-            Action::JumpColumnRight,
-        );
-        assert_eq!(map_normal_key(key(KeyCode::Tab), 2), Action::NextSwimlane,);
-        assert_eq!(
-            map_normal_key(key(KeyCode::BackTab), 1),
-            Action::JumpColumnLeft,
-        );
-        assert_eq!(
-            map_normal_key(key(KeyCode::BackTab), 2),
-            Action::PrevSwimlane,
-        );
+    fn ctrl_j_and_k_switch_swimlane() {
+        assert_eq!(map_normal_key(ctrl('j')), Action::NextSwimlane);
+        assert_eq!(map_normal_key(ctrl('k')), Action::PrevSwimlane);
     }
 }
