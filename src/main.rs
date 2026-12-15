@@ -122,6 +122,8 @@ fn try_flush_project_state(project: &mut Project) -> anyhow::Result<bool> {
     Ok(saved.is_some())
 }
 
+const BOARD_BUSY: &str = "Another bork command is writing the board, try again";
+
 /// Every key's action runs through here. A card created since the last save
 /// is saved first: the save is where it gets its final id (another command
 /// may have taken the one it has), and several keys are handled between
@@ -156,7 +158,7 @@ fn save_new_cards(app: &mut App, ctx: &app::ActionContext) -> bool {
             true
         }
         Ok(false) => {
-            app.set_warning("Another bork command is writing the board, try again");
+            app.set_warning(BOARD_BUSY);
             false
         }
         Err(_) => true,
@@ -4169,7 +4171,7 @@ mod tests {
 
         finish_tx.send(()).unwrap();
         cli.join().unwrap();
-        flush_dirty_projects(&mut app, Instant::now());
+        flush_when_free(&mut app);
 
         assert!(!app.project().state_dirty);
         let mut saved = saved_issue_ids(&root);
@@ -4258,7 +4260,7 @@ mod tests {
             "From the TUI",
             Column::Todo,
         ));
-        let status_changed = flush_dirty_projects(&mut app, Instant::now());
+        let status_changed = flush_when_free(&mut app);
 
         let mut saved: Vec<(String, String)> = config::load_state(&root)
             .issues
@@ -4284,7 +4286,7 @@ mod tests {
         );
     }
 
-    fn press(app: &mut App, action: input::action::Action) {
+    fn press_once(app: &mut App, action: input::action::Action) {
         let (action_tx, _action_rx) = mpsc::channel();
         let (pr_wake_tx, _pr_rx) = mpsc::channel();
         let (linear_wake_tx, _linear_rx) = mpsc::channel();
@@ -4301,6 +4303,33 @@ mod tests {
         };
         let ctx = app.action_context();
         run_action(app, action, &ctx, &ch);
+    }
+
+    // A child another test just spawned can hold a copy of the released
+    // state lock until it execs, so a save right after a command's write
+    // may find the lock taken for a moment.
+    const LOCK_RETRIES: usize = 400;
+
+    fn press(app: &mut App, action: input::action::Action) {
+        for _ in 0..LOCK_RETRIES {
+            press_once(app, action.clone());
+            if !app.message().is_some_and(|message| message.0 == BOARD_BUSY) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn flush_when_free(app: &mut App) -> bool {
+        let mut status_changed = false;
+        for _ in 0..LOCK_RETRIES {
+            status_changed |= flush_dirty_projects(app, Instant::now());
+            if !app.project().state_dirty {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        status_changed
     }
 
     fn cards(project_root: &Path) -> Vec<(String, String, Column)> {
@@ -4352,7 +4381,7 @@ mod tests {
         // Still in the same pass of the event loop, so nothing was saved.
         press(&mut app, Action::MoveIssueRight);
         press(&mut app, Action::Undo);
-        flush_dirty_projects(&mut app, Instant::now());
+        flush_when_free(&mut app);
 
         assert_eq!(
             cards(root),
@@ -4380,7 +4409,7 @@ mod tests {
         // Lands in To Do above the new card, where the cursor is.
         ops::move_issue(root, "bork-2", Column::Todo).unwrap();
         press(&mut app, Action::MoveIssueRight);
-        flush_dirty_projects(&mut app, Instant::now());
+        flush_when_free(&mut app);
 
         assert_eq!(
             cards(root),
@@ -4405,15 +4434,12 @@ mod tests {
         press(&mut app, Action::DialogSubmit);
 
         config::with_state_lock(&root, || {
-            press(&mut app, Action::MoveIssueRight);
+            press_once(&mut app, Action::MoveIssueRight);
             Ok(())
         })
         .unwrap();
         assert_eq!(app.project().issues[1].column, Column::Todo);
-        assert_eq!(
-            app.message().unwrap().0,
-            "Another bork command is writing the board, try again"
-        );
+        assert_eq!(app.message().unwrap().0, BOARD_BUSY);
 
         press(&mut app, Action::MoveIssueRight);
         assert_eq!(app.project().issues[1].column, Column::InProgress);
