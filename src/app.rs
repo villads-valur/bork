@@ -465,7 +465,21 @@ impl Project {
         }
     }
 
+    /// Merge the board another command saved into this one. The cursor
+    /// stays on its card, also when cards arrive above it or it is
+    /// renumbered: the next key must act on the card the user was on.
     pub fn merge_external_state(&mut self, file_state: AppState) {
+        let selected = self.selected_issue().map(|issue| issue.id.clone());
+        let renumbered = self.merge_state(file_state);
+        let selected = selected.map(|id| {
+            let renumbered_to = renumbered.iter().find(|(old_id, _)| *old_id == id);
+            renumbered_to.map_or(id, |(_, new_id)| new_id.clone())
+        });
+        self.select_in_column(selected.as_deref());
+    }
+
+    /// Returns the `(old id, new id)` of the cards it renumbered.
+    fn merge_state(&mut self, file_state: AppState) -> Vec<(String, String)> {
         // Timestamps only move forward, so the later value wins regardless
         // of whether it came from memory or an external writer.
         self.last_prune_at = self.last_prune_at.max(file_state.last_prune_at);
@@ -480,11 +494,10 @@ impl Project {
             self.base_deleted_issues = file_deleted;
             self.clear_stale_link_filter();
             self.clear_stale_marks();
-            self.clamp_all_rows();
-            return;
+            return Vec::new();
         }
 
-        self.renumber_new_issues_taken_in(&file_issues, &file_deleted);
+        let renumbered = self.renumber_new_issues_taken_in(&file_issues, &file_deleted);
 
         // 3-way merge: base (last known disk state) vs memory vs file
         let file_ids: HashSet<&str> = file_issues.iter().map(|i| i.id.as_str()).collect();
@@ -533,7 +546,7 @@ impl Project {
         self.base_deleted_issues = file_deleted;
         self.clear_stale_link_filter();
         self.clear_stale_marks();
-        self.clamp_all_rows();
+        renumbered
     }
 
     /// A card created here and one another command created since the last
@@ -550,7 +563,7 @@ impl Project {
         &mut self,
         file_issues: &[Issue],
         file_deleted: &[DeletedIssue],
-    ) {
+    ) -> Vec<(String, String)> {
         let project_name = self.config.project_name.clone();
         let ids = |issues: &[Issue], deleted: &[DeletedIssue]| -> HashSet<String> {
             issues
@@ -569,11 +582,12 @@ impl Project {
             .cloned()
             .collect();
         if created_here.is_empty() {
-            return;
+            return Vec::new();
         }
         let file_ids = ids(file_issues, file_deleted);
         let used = ids(&self.issues, &self.deleted_issues);
         let taken = created_here.into_iter().filter(|id| file_ids.contains(id));
+        let mut renumbered = Vec::new();
         for (offset, old_id) in taken.enumerate() {
             let new_id = crate::ops::next_issue_id_past(
                 used.iter().chain(&file_ids).map(String::as_str),
@@ -581,8 +595,12 @@ impl Project {
                 offset as u32,
             );
             self.renumber_issue(&old_id, &new_id);
-            self.renumbered_issue = Some((old_id, new_id));
+            renumbered.push((old_id, new_id));
         }
+        if let Some(last) = renumbered.last() {
+            self.renumbered_issue = Some(last.clone());
+        }
+        renumbered
     }
 
     fn renumber_issue(&mut self, old_id: &str, new_id: &str) {
@@ -2075,16 +2093,20 @@ impl Project {
     fn keep_selected_issue<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
         let selected = self.selected_issue().map(|issue| issue.id.clone());
         let result = change(self);
+        self.select_in_column(selected.as_deref());
+        result
+    }
 
+    /// Put the cursor on the card with `id` if the selected column shows it.
+    fn select_in_column(&mut self, id: Option<&str>) {
         let row = self
             .issues_in_column(self.cursor.column)
             .iter()
-            .position(|(_, issue)| Some(&issue.id) == selected.as_ref());
+            .position(|(_, issue)| Some(issue.id.as_str()) == id);
         if let Some(row) = row {
             *self.cursor.row_mut() = row;
         }
         self.clamp_all_rows();
-        result
     }
 
     fn leave_collapsed_done(&mut self) {

@@ -4384,6 +4384,34 @@ mod tests {
     }
 
     #[test]
+    fn a_key_queued_behind_a_create_stays_on_the_new_card_when_one_lands_above_it() {
+        use input::action::Action;
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let mut on_disk = state_with(&["bork-1", "bork-2"]);
+        on_disk.issues[1].column = Column::InProgress;
+        config::save_state(&on_disk, root).unwrap();
+        let mut app = App::new(config_rooted_at(root), on_disk);
+        press(&mut app, Action::CreateIssue);
+        press(&mut app, Action::DialogChar('x'));
+        press(&mut app, Action::DialogSubmit);
+
+        // Lands in To Do above the new card, where the cursor is.
+        ops::move_issue(root, "bork-2", Column::Todo).unwrap();
+        press(&mut app, Action::MoveIssueRight);
+        flush_dirty_projects(&mut app, Instant::now());
+
+        assert_eq!(
+            cards(root),
+            [
+                ("bork-1".into(), "Test issue bork-1".into(), Column::Todo),
+                ("bork-2".into(), "Test issue bork-2".into(), Column::Todo),
+                ("bork-3".into(), "x".into(), Column::InProgress),
+            ]
+        );
+    }
+
+    #[test]
     fn a_key_waits_while_another_command_is_writing_the_board_a_new_card_is_on() {
         use input::action::Action;
         let dir = tempfile::TempDir::new().unwrap();
