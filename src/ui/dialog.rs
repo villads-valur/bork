@@ -373,9 +373,8 @@ fn render_tag_field(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{DialogState, Overlay};
-    use crate::config::AppState;
-    use crate::test_support::{test_config, test_issue_titled};
+    use crate::app::DialogState;
+    use crate::test_support::{test_app, test_issue_titled};
     use crate::types::{AgentKind, Column, LinkedGithubPr};
 
     fn row_of(width: u16, draw: impl FnOnce(&mut Frame, Rect)) -> String {
@@ -481,8 +480,9 @@ mod tests {
     }
 
     fn app_with_dialog(dialog: DialogState) -> App {
-        let mut app = App::new(test_config(), AppState::default());
-        app.overlay = Overlay::Dialog(Box::new(dialog));
+        let mut app = test_app(vec![]);
+        app.open_dialog(&app.action_context());
+        *app.dialog_mut().unwrap() = dialog;
         app
     }
 

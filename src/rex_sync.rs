@@ -316,10 +316,7 @@ mod tests {
     }
 
     fn app_with(issues: Vec<Issue>, live: &[&str]) -> App {
-        let config = crate::config::AppConfig {
-            project_name: "proj".into(),
-            ..Default::default()
-        };
+        let config = crate::test_support::test_config_named("proj");
         let state = crate::config::AppState {
             issues,
             ..Default::default()

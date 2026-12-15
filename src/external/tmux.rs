@@ -620,17 +620,22 @@ pub(super) fn capture_pane(target: &str) -> String {
     tmux_stdout(&["capture-pane", "-p", "-t", &exact_target(target)]).unwrap_or_default()
 }
 
+/// Kills a test's session when dropped, so a failed assertion doesn't leave
+/// it on the test server.
+#[cfg(test)]
+pub(super) struct KillOnDrop<'a>(pub &'a str);
+
+#[cfg(test)]
+impl Drop for KillOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = kill_session(self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct KillOnDrop<'a>(&'a str);
-
-    impl Drop for KillOnDrop<'_> {
-        fn drop(&mut self) {
-            let _ = kill_session(self.0);
-        }
-    }
+    use crate::test_support::wait_until;
 
     fn wait_for_history(
         session: &str,
@@ -638,15 +643,20 @@ mod tests {
         what: &str,
         found: impl Fn(&str) -> bool,
     ) -> String {
-        let mut history = String::new();
-        for _ in 0..50 {
-            history = capture_pane_history(session, lines);
-            if found(&history) {
-                return history;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        panic!("timed out waiting for {what} in session '{session}', pane shows:\n{history}");
+        let history = std::cell::RefCell::new(String::new());
+        wait_until(
+            || {
+                format!(
+                    "{what} in session '{session}', pane shows:\n{}",
+                    history.borrow()
+                )
+            },
+            || {
+                history.replace(capture_pane_history(session, lines));
+                found(&history.borrow())
+            },
+        );
+        history.into_inner()
     }
 
     /// Like issue 51's session next to a missing one for issue 5.

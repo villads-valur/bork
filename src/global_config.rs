@@ -236,12 +236,9 @@ pub fn list_projects() -> Vec<ProjectEntry> {
 /// callers where "no projects" must not be mistaken for a read failure.
 pub fn try_list_projects() -> anyhow::Result<Vec<ProjectEntry>> {
     let path = global_config_path();
-    let contents = match fs::read_to_string(&path) {
-        Ok(contents) => contents,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => {
-            return Err(anyhow::Error::new(err).context(format!("reading {}", path.display())))
-        }
+    // Only a missing file is "no projects": an empty one is corrupt.
+    let Some(contents) = crate::config::read_if_exists(&path)? else {
+        return Ok(Vec::new());
     };
     let config: GlobalConfig = serde_json::from_str(&contents)
         .map_err(|err| anyhow::anyhow!("parsing {}: {err}", path.display()))?;
