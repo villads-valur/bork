@@ -164,6 +164,9 @@ pub struct LiveState {
     pub review_stack_fallback: HashSet<u32>,
     pub github_user: Option<String>,
     pub tuicr_drafts: crate::external::tuicr::DraftComments,
+    /// Main checkout's position behind `origin/<base_branch>`, from the git
+    /// poll. `None` until known (or when the remote branch does not exist).
+    pub base_sync: Option<crate::external::git::BaseSync>,
     pub git_poll_done: bool,
     pub pr_poll_done: bool,
     /// The PR worker finished a poll cycle since startup, so PR states are
@@ -246,6 +249,7 @@ pub struct Project {
     pub attention_filter: bool,
     /// How each card looked at the last hook check, see `collect_hook_runs`.
     pub hook_snapshots: HookSnapshots,
+    pub collapse_done: bool,
     pub github_available: bool,
     pub live: LiveState,
     pub state_dirty: bool,
@@ -313,6 +317,7 @@ impl Project {
             link_filter: None,
             attention_filter: false,
             hook_snapshots: HookSnapshots::default(),
+            collapse_done: false,
             github_available: false,
             live: LiveState::default(),
             state_dirty: false,
@@ -654,8 +659,18 @@ impl Project {
         }
     }
 
+    /// A search unfolds Done, so matches there still show.
+    pub fn done_collapsed(&self, query: &str) -> bool {
+        self.collapse_done && query.is_empty()
+    }
+
     pub fn jump_column_right(&mut self, query: &str) {
-        if let Some(column) = self.cursor.column.next() {
+        let next = self
+            .cursor
+            .column
+            .next()
+            .filter(|column| *column != Column::Done || !self.done_collapsed(query));
+        if let Some(column) = next {
             self.cursor.column = column;
             self.clamp_row(query);
         }
@@ -1862,6 +1877,14 @@ impl Project {
         result
     }
 
+    /// Not part of `clamp_all_rows`: board refreshes call that with an empty
+    /// query while a search may still have the cursor in Done.
+    fn leave_collapsed_done(&mut self, query: &str) {
+        if self.done_collapsed(query) && self.cursor.column == Column::Done {
+            self.cursor.column = Column::CodeReview;
+        }
+    }
+
     pub fn clamp_all_rows(&mut self, query: &str) {
         for column in Column::ALL {
             self.clamp_row_in(column, query);
@@ -2487,7 +2510,9 @@ impl App {
     }
 
     pub fn add_background_project(&mut self, config: AppConfig, state: AppState) {
-        self.projects.push(Project::new(config, state));
+        let mut project = Project::new(config, state);
+        project.collapse_done = self.projects.iter().any(|other| other.collapse_done);
+        self.projects.push(project);
     }
 
     pub fn enable_sidebar(&mut self) {
@@ -3178,13 +3203,21 @@ impl App {
         let p = self.context_project_mut(ctx);
         p.clamp_all_rows(&query);
         p.focus_first_match(&query);
+        if query.is_empty() {
+            self.reset_search_query();
+        }
     }
 
-    pub fn cancel_search(&mut self) {
+    fn reset_search_query(&mut self) {
         self.search_query.clear();
         for project in &mut self.projects {
             project.clamp_all_rows("");
+            project.leave_collapsed_done("");
         }
+    }
+
+    pub fn cancel_search(&mut self) {
+        self.reset_search_query();
         self.close_overlay();
     }
 
@@ -3202,12 +3235,7 @@ impl App {
             self.set_attention_filter(false);
             return;
         }
-        if !self.search_query.is_empty() {
-            self.search_query.clear();
-            for project in &mut self.projects {
-                project.clamp_all_rows("");
-            }
-        }
+        self.reset_search_query();
     }
 
     pub fn has_active_search(&self) -> bool {
@@ -3271,6 +3299,19 @@ impl App {
             if let Some(project) = self.find_project_mut(&id) {
                 project.keep_selected_issue(&query, |project| project.attention_filter = on);
             }
+        }
+    }
+
+    /// Applies to every board, so swimlanes stay aligned.
+    pub fn toggle_collapse_done(&mut self) {
+        let collapse = !self.active_project().collapse_done;
+        let query = self.search_query.clone();
+        for project in &mut self.projects {
+            project.collapse_done = collapse;
+            project.leave_collapsed_done(&query);
+        }
+        if collapse && !query.is_empty() {
+            self.set_message("Done collapses once the search is cleared");
         }
     }
 
@@ -3356,7 +3397,9 @@ mod tests {
     use std::path::PathBuf;
 
     use super::*;
-    use crate::test_support::{test_config, test_config_named, test_issue, test_issue_titled};
+    use crate::test_support::{
+        test_app, test_config, test_config_named, test_issue, test_issue_titled,
+    };
     use crate::types::{AgentKind, IssueKind, MergeQueueState, PrState, PrStatus};
 
     mod event_hooks;
@@ -3424,15 +3467,6 @@ mod tests {
         );
         let _ = memory.set_kind(IssueKind::Orchestrator);
         assert_eq!(memory.github_stack, None);
-    }
-
-    fn test_app(issues: Vec<Issue>) -> App {
-        let state = AppState {
-            issues,
-            last_prune_at: None,
-            deleted_issues: Vec::new(),
-        };
-        App::new(test_config(), state)
     }
 
     fn test_pr(number: u32, branch: &str) -> PrStatus {
@@ -6941,6 +6975,102 @@ mod tests {
         app.search_query = "zzzzz".to_string();
         let q = app.search_query.clone();
         assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 0);
+    }
+
+    #[test]
+    fn collapsed_done_is_skipped_by_column_navigation() {
+        let mut app = test_app(vec![test_issue("bork-1", Column::Done)]);
+        app.project_mut().cursor.column = Column::CodeReview;
+        app.toggle_collapse_done();
+
+        app.project_mut().jump_column_right("");
+        assert_eq!(app.project().cursor.column, Column::CodeReview);
+
+        app.toggle_collapse_done();
+        app.project_mut().jump_column_right("");
+        assert_eq!(app.project().cursor.column, Column::Done);
+    }
+
+    #[test]
+    fn collapsing_done_moves_the_cursor_out_of_it() {
+        let mut app = test_app(vec![test_issue("bork-1", Column::Done)]);
+        app.project_mut().cursor.column = Column::Done;
+
+        app.toggle_collapse_done();
+
+        assert_eq!(app.project().cursor.column, Column::CodeReview);
+    }
+
+    #[test]
+    fn search_expands_collapsed_done_and_selects_a_match_there() {
+        let mut app = test_app(vec![
+            test_issue_titled("bork-1", "Add feature", Column::Todo),
+            test_issue_titled("bork-2", "Fix timeout", Column::Done),
+        ]);
+        let ctx = app.action_context();
+        app.toggle_collapse_done();
+        assert!(app.project().done_collapsed(&app.search_query));
+
+        app.start_search();
+        app.search_push_char('f', &ctx);
+        app.search_push_char('i', &ctx);
+        app.search_push_char('x', &ctx);
+        app.close_overlay();
+
+        let q = app.search_query.clone();
+        assert!(!app.project().done_collapsed(&q));
+        assert_eq!(app.project().selected_issue(&q).unwrap().id, "bork-2");
+    }
+
+    #[test]
+    fn clearing_the_search_collapses_done_again() {
+        let mut app = test_app(vec![test_issue_titled(
+            "bork-1",
+            "Fix timeout",
+            Column::Done,
+        )]);
+        let ctx = app.action_context();
+        app.toggle_collapse_done();
+        app.start_search();
+        app.search_push_char('f', &ctx);
+        app.close_overlay();
+        assert_eq!(app.project().cursor.column, Column::Done);
+
+        app.clear_search(&ctx);
+
+        assert!(app.project().done_collapsed(&app.search_query));
+        assert_eq!(app.project().cursor.column, Column::CodeReview);
+    }
+
+    #[test]
+    fn an_external_board_change_keeps_the_cursor_on_a_search_match_in_done() {
+        let done = test_issue_titled("bork-1", "Fix timeout", Column::Done);
+        let mut app = test_app(vec![done.clone()]);
+        let ctx = app.action_context();
+        app.toggle_collapse_done();
+        app.start_search();
+        app.search_push_char('f', &ctx);
+        app.close_overlay();
+
+        app.project_mut().merge_external_state(AppState {
+            issues: vec![done, test_issue("bork-2", Column::Todo)],
+            ..AppState::default()
+        });
+
+        assert_eq!(app.project().cursor.column, Column::Done);
+    }
+
+    #[test]
+    fn deleting_the_last_search_character_moves_the_cursor_out_of_collapsed_done() {
+        let mut app = test_app(vec![test_issue_titled("bork-1", "Fix", Column::Done)]);
+        let ctx = app.action_context();
+        app.toggle_collapse_done();
+        app.start_search();
+        app.search_push_char('f', &ctx);
+
+        app.search_delete_char(&ctx);
+
+        assert_eq!(app.project().cursor.column, Column::CodeReview);
     }
 
     #[test]

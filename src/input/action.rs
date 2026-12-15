@@ -25,6 +25,8 @@ pub enum Action {
     ScrollToBottom,
     SyncPRs,
     BackupNow,
+    /// Fast-forward the main checkout to its base branch's remote.
+    PullBase,
     OpenPR,
     OpenAllPRs,
     OpenLinear,
@@ -77,6 +79,7 @@ pub enum Action {
     StackUp,
     ToggleLinkFilter,
     ToggleAttentionFilter,
+    ToggleCollapseDone,
     OpenLinkPicker,
     LinkPickerDown,
     LinkPickerUp,

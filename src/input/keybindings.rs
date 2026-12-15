@@ -122,6 +122,7 @@ fn map_normal_key(key: KeyEvent) -> Action {
 
         KeyCode::Char('P') => Action::SyncPRs,
         KeyCode::Char('B') => Action::BackupNow,
+        KeyCode::Char('p') => Action::PullBase,
         KeyCode::Char('o') => Action::OpenPR,
         KeyCode::Char('O') => Action::OpenAllPRs,
         KeyCode::Char('s') => Action::ExpandStack,
@@ -136,6 +137,7 @@ fn map_normal_key(key: KeyEvent) -> Action {
 
         KeyCode::Char('f') => Action::ToggleLinkFilter,
         KeyCode::Char('!') => Action::ToggleAttentionFilter,
+        KeyCode::Char('Z') => Action::ToggleCollapseDone,
         KeyCode::Char('c') => Action::OpenLinkPicker,
 
         _ => Action::Noop,
@@ -451,6 +453,7 @@ mod tests {
     fn normal_external() {
         assert_eq!(map_normal_key(key(KeyCode::Char('P'))), Action::SyncPRs);
         assert_eq!(map_normal_key(key(KeyCode::Char('B'))), Action::BackupNow);
+        assert_eq!(map_normal_key(key(KeyCode::Char('p'))), Action::PullBase);
         assert_eq!(map_normal_key(key(KeyCode::Char('o'))), Action::OpenPR);
         assert_eq!(map_normal_key(key(KeyCode::Char('O'))), Action::OpenAllPRs);
         assert_eq!(map_normal_key(key(KeyCode::Char('i'))), Action::OpenLinear);
@@ -485,6 +488,14 @@ mod tests {
         assert_eq!(
             map_normal_key(key(KeyCode::Char('!'))),
             Action::ToggleAttentionFilter
+        );
+    }
+
+    #[test]
+    fn normal_collapse_done() {
+        assert_eq!(
+            map_normal_key(key(KeyCode::Char('Z'))),
+            Action::ToggleCollapseDone
         );
     }
 
