@@ -1097,6 +1097,36 @@ fn handle_normal(
             PostAction::None
         }
 
+        Action::PullBase => {
+            let main_dir = app.context_project(ctx).config.project_root.join("main");
+
+            app.begin_busy();
+            app.set_message("Pulling the main checkout...");
+            let tx = ch.action_tx.clone();
+            let git_wake_tx = ch.git_wake_tx.clone();
+
+            thread::spawn(move || {
+                let outcome = crate::external::git::pull_base(&main_dir);
+                // Refresh the behind-count (and worktree statuses) right away
+                // rather than waiting out the poll interval.
+                let _ = git_wake_tx.send(());
+                let result = match outcome {
+                    Ok(message) => ActionResult {
+                        message,
+                        ..Default::default()
+                    },
+                    Err(message) => ActionResult {
+                        message,
+                        message_kind: MessageKind::Warning,
+                        ..Default::default()
+                    },
+                };
+                let _ = tx.send(result);
+            });
+
+            PostAction::None
+        }
+
         // One PR opens straight away; several open the picker, so `o` never
         // floods the browser. `O` is the deliberate "open them all".
         Action::OpenPR => {

@@ -163,6 +163,9 @@ pub struct LiveState {
     pub review_stack_fallback: HashSet<u32>,
     pub github_user: Option<String>,
     pub tuicr_drafts: crate::external::tuicr::DraftComments,
+    /// Main checkout's position behind `origin/<base_branch>`, from the git
+    /// poll. `None` until known (or when the remote branch does not exist).
+    pub base_sync: Option<crate::external::git::BaseSync>,
     pub git_poll_done: bool,
     pub pr_poll_done: bool,
     pub pr_loading_more: bool,
