@@ -148,6 +148,19 @@ fn render_text_input(frame: &mut Frame, area: Rect, text: &str) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
+fn render_message(frame: &mut Frame, area: Rect, message: &str, kind: MessageKind) {
+    let color = match kind {
+        MessageKind::Info => styles::DIM,
+        MessageKind::Warning => ratatui::style::Color::Yellow,
+        MessageKind::Error => ratatui::style::Color::Red,
+    };
+    let line = Line::from(Span::styled(
+        format!(" {message}"),
+        Style::default().fg(color),
+    ));
+    frame.render_widget(Paragraph::new(line), area);
+}
+
 fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
     match &app.overlay {
         Overlay::Confirm(confirm) => {
@@ -185,25 +198,27 @@ fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
             );
             return;
         }
-        // These draw their own footer.
+        // These draw their own footer, so this row only says that a board
+        // isn't saved.
         Overlay::Dialog(_)
         | Overlay::StackDetails(_)
         | Overlay::ImportPicker(_)
         | Overlay::LinkPicker(_)
         | Overlay::Help { .. }
-        | Overlay::DebugInspector(_) => return,
+        | Overlay::DebugInspector(_) => {
+            if let Some(warning) = app.save_warning() {
+                render_message(frame, area, warning, MessageKind::Error);
+            }
+            return;
+        }
         Overlay::None | Overlay::PruneDialog(_) => {}
     }
 
-    // Temporary message
-    if let Some((msg, kind)) = app.message() {
-        let color = match kind {
-            MessageKind::Info => styles::DIM,
-            MessageKind::Warning => ratatui::style::Color::Yellow,
-            MessageKind::Error => ratatui::style::Color::Red,
-        };
-        let left = Line::from(Span::styled(format!(" {msg}"), Style::default().fg(color)));
-        frame.render_widget(Paragraph::new(left), area);
+    let unsaved = app
+        .save_warning()
+        .map(|warning| (warning, MessageKind::Error));
+    if let Some((msg, kind)) = unsaved.or(app.message()) {
+        render_message(frame, area, msg, kind);
         render_right_indicators(frame, app, area);
         return;
     }

@@ -106,21 +106,41 @@ pub struct IssueEdit {
 const SESSION_RESETTING: &str = "Session is being reset, try again in a moment";
 
 /// At quit: a reset whose kill already started would otherwise lose its edit.
+/// Returns one line per edit that was dropped anyway, because the kill
+/// failed or didn't finish in time.
 pub fn finish_pending_session_resets(
     app: &mut App,
     action_rx: &mpsc::Receiver<ActionResult>,
     timeout: Duration,
-) {
+) -> Vec<String> {
     let deadline = Instant::now() + timeout;
+    let mut dropped = Vec::new();
     while !app.session_resets.is_empty() {
         let wait = deadline.saturating_duration_since(Instant::now());
         let Ok(result) = action_rx.recv_timeout(wait) else {
-            return;
+            break;
         };
-        if let Some(reset) = result.session_reset {
-            finish_session_reset(app, reset);
+        let Some(reset) = result.session_reset else {
+            continue;
+        };
+        if reset.edit.is_none() {
+            dropped.push(format!(
+                "The edit of {} was dropped. {}",
+                reset.key.issue_id, result.message
+            ));
         }
+        finish_session_reset(app, reset);
     }
+    let mut unfinished: Vec<&str> = app
+        .session_resets
+        .iter()
+        .map(|key| key.issue_id.as_str())
+        .collect();
+    unfinished.sort_unstable();
+    dropped.extend(unfinished.into_iter().map(|issue_id| {
+        format!("The edit of {issue_id} was dropped. Its session was still being reset at quit")
+    }));
+    dropped
 }
 
 pub struct SessionReset {
@@ -3759,6 +3779,30 @@ mod tests {
     }
 
     #[test]
+    fn opening_the_stack_details_keeps_a_failed_save_in_the_status_bar() {
+        let mut app = stack_test_app(3);
+        app.project_mut().issues.push(Issue {
+            github_stack: Some(42),
+            ..test_issue("bork-1", Column::Todo)
+        });
+        app.project_mut().mark_save_failed(
+            "Couldn't save the bork board: read-only, retrying".into(),
+            Instant::now() + Duration::from_secs(5),
+        );
+
+        act(&mut app, Action::ExpandStack);
+
+        assert!(app.stack_details().is_some());
+        let status_row = crate::ui::test_screen(120, 30, |frame| crate::ui::render(frame, &app))
+            .pop()
+            .unwrap();
+        assert!(
+            status_row.contains("Couldn't save the bork board: read-only, retrying"),
+            "{status_row}"
+        );
+    }
+
+    #[test]
     fn stack_details_scrolls_large_stacks_and_handles_removed_issue() {
         let mut app = stack_test_app(120);
         let issue = Issue {
@@ -4298,7 +4342,7 @@ mod tests {
         assert_eq!(issue.current_session_id(), Some("ses_new"));
         assert!(issue.setup_ran);
         assert_eq!(issue.column, Column::InProgress);
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
         assert!(app.launches.is_empty());
     }
 
@@ -4959,10 +5003,59 @@ mod tests {
         };
         handle_action(&mut app, Action::DialogSubmit, &ctx, &ch);
 
-        finish_pending_session_resets(&mut app, &action_rx, Duration::from_secs(5));
+        let dropped = finish_pending_session_resets(&mut app, &action_rx, Duration::from_secs(5));
 
+        assert_eq!(dropped, Vec::<String>::new());
         assert!(app.session_resets.is_empty());
         assert_eq!(app.project().issues[0].current_session_id(), None);
+    }
+
+    #[test]
+    fn quitting_reports_an_edit_dropped_by_a_failed_session_kill() {
+        let mut app = test_app();
+        app.project_mut().issues.push(issue_with_two_sessions());
+        let key = launch_key(&app, "bork-1");
+        app.session_resets.insert(key.clone());
+        let (action_tx, action_rx) = mpsc::channel();
+        action_tx
+            .send(ActionResult {
+                message: "Failed to reset session: tmux is gone".into(),
+                message_kind: MessageKind::Error,
+                session_reset: Some(SessionReset {
+                    key,
+                    session_name: "bork-bork-1".into(),
+                    edit: None,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let dropped = finish_pending_session_resets(&mut app, &action_rx, Duration::from_secs(5));
+
+        assert_eq!(
+            dropped,
+            ["The edit of bork-1 was dropped. Failed to reset session: tmux is gone"]
+        );
+        assert_eq!(
+            app.project().issues[0].current_session_id(),
+            Some("ses_old")
+        );
+    }
+
+    #[test]
+    fn quitting_reports_an_edit_whose_session_reset_did_not_finish_in_time() {
+        let mut app = test_app();
+        app.project_mut().issues.push(issue_with_two_sessions());
+        let key = launch_key(&app, "bork-1");
+        app.session_resets.insert(key);
+        let (_action_tx, action_rx) = mpsc::channel();
+
+        let dropped = finish_pending_session_resets(&mut app, &action_rx, Duration::ZERO);
+
+        assert_eq!(
+            dropped,
+            ["The edit of bork-1 was dropped. Its session was still being reset at quit"]
+        );
     }
 
     #[test]
@@ -5004,7 +5097,7 @@ mod tests {
             app.project().issues[0].current_session_id(),
             Some("ses_old")
         );
-        assert!(!app.project().state_dirty);
+        assert!(!app.project().is_dirty());
         assert!(app.begin_launch(key, "Title".to_string(), false));
     }
 
@@ -5386,7 +5479,7 @@ mod tests {
         assert_eq!(app.project().issues[0].column, Column::Todo);
         act(&mut app, Action::MoveIssueRight);
         assert_eq!(app.project().issues[0].column, Column::InProgress);
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     #[test]
@@ -5396,7 +5489,7 @@ mod tests {
         assert_eq!(app.project().issues[2].column, Column::InProgress);
         act(&mut app, Action::MoveIssueLeft);
         assert_eq!(app.project().issues[2].column, Column::Todo);
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     #[test]
@@ -5405,7 +5498,7 @@ mod tests {
         act(&mut app, Action::MoveToDone);
         assert_eq!(app.project().issues[0].column, Column::Done);
         assert!(app.project().issues[0].done_at.is_some());
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     #[test]
@@ -5414,7 +5507,7 @@ mod tests {
         app.project_mut().cursor.column = Column::InProgress;
         act(&mut app, Action::MoveToTodo);
         assert_eq!(app.project().issues[2].column, Column::Todo);
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     #[test]
@@ -5424,10 +5517,10 @@ mod tests {
         assert_eq!(app.project().issues[0].column, Column::InProgress);
         assert!(app.message().unwrap().0.contains("u to undo"));
 
-        app.project_mut().state_dirty = false;
+        app.project_mut().mark_saved();
         act(&mut app, Action::Undo);
         assert_eq!(app.project().issues[0].column, Column::Todo);
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
         assert!(app.undo.is_none());
     }
 
@@ -5547,7 +5640,7 @@ mod tests {
         assert_eq!(app.project().issues.len(), 2);
         assert_eq!(app.project().issues[0].id, "bork-2");
         assert_eq!(app.project().deleted_issues[0].issue.id, "bork-1");
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     /// bork-1 is an orchestrator with a Claude session, a PR and links to
@@ -5757,7 +5850,7 @@ mod tests {
         assert_eq!(issue.column, Column::Done);
         assert!(issue.done_at.is_some());
         assert!(issue.worktree.is_none());
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     #[test]
