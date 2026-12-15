@@ -33,6 +33,13 @@ pub struct AppConfig {
     /// Shell command run inside a worktree right before it is removed by
     /// `bork issue archive` (e.g. stopping services, dropping databases).
     pub teardown_script: Option<String>,
+    /// Branch whose remote counterpart the header tracks and `p` pulls.
+    /// The git poller fetches `origin/<base_branch>` every
+    /// `base_fetch_interval_secs` and the header shows how far the main
+    /// checkout is behind it. The indicator stays hidden when the remote
+    /// branch does not exist.
+    pub base_branch: String,
+    pub base_fetch_interval_secs: u64,
     pub done_session_ttl: u64,
     pub debug: bool,
     /// Auto-create issues from PRs the user has been requested to review.
@@ -103,6 +110,10 @@ pub const DEFAULT_DONE_SESSION_TTL: u64 = 300;
 pub const DEFAULT_PRUNE_THRESHOLD: u64 = 10;
 pub const DEFAULT_AUTO_PRUNE_CHECK_INTERVAL: u64 = 86_400;
 pub const DEFAULT_KEEP_DELETED_DAYS: u64 = 30;
+pub const DEFAULT_BASE_BRANCH: &str = "main";
+/// A fetch is network I/O on the poll thread; 15 minutes keeps the indicator
+/// honest without turning the poller into a fetch loop.
+pub const DEFAULT_BASE_FETCH_INTERVAL_SECS: u64 = 900;
 
 pub const DEFAULT_PROMPT_FALLBACK: &str = "The source code is in main/. Use `bork issue start \"Title\" --project <name-or-path> --prompt \"Details...\"` to spin off new issues with their own worktrees and agents.";
 
@@ -134,6 +145,8 @@ impl AppConfig {
             orchestrator_prompt: None,
             setup_script: None,
             teardown_script: None,
+            base_branch: DEFAULT_BASE_BRANCH.to_string(),
+            base_fetch_interval_secs: DEFAULT_BASE_FETCH_INTERVAL_SECS,
             done_session_ttl: DEFAULT_DONE_SESSION_TTL,
             debug: false,
             auto_import_reviews: true,
@@ -484,6 +497,11 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     ),
     ConfigKey::new("setup_script", Field::Text(slot!(setup_script))),
     ConfigKey::new("teardown_script", Field::Text(slot!(teardown_script))),
+    ConfigKey::new("base_branch", Field::Name(slot!(base_branch))),
+    ConfigKey::new(
+        "base_fetch_interval_secs",
+        Field::U64(slot!(base_fetch_interval_secs)),
+    ),
     ConfigKey::new(
         "auto_import_reviews",
         Field::Bool(slot!(auto_import_reviews)),
@@ -981,6 +999,8 @@ mod tests {
                 "docker compose down",
                 "docker compose down",
             ),
+            ("base_branch", "develop", "develop"),
+            ("base_fetch_interval_secs", "60", "60"),
             ("auto_import_reviews", "false", "false"),
             ("auto_import_authored_prs", "false", "false"),
             ("done_session_ttl", "600", "600"),
