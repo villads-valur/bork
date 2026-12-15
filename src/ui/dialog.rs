@@ -518,7 +518,7 @@ mod tests {
 
     fn app_with_dialog(dialog: DialogState) -> App {
         let mut app = App::new(test_config(), AppState::default());
-        app.overlay = Overlay::Dialog(Box::new(dialog));
+        app.set_overlay(Overlay::Dialog(Box::new(dialog)));
         app
     }
 

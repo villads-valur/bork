@@ -16,7 +16,6 @@ mod input;
 mod issue_plan;
 mod lock;
 mod ops;
-mod overlay;
 mod paths;
 mod poller;
 mod prune;
@@ -4068,7 +4067,7 @@ mod tests {
 
     #[test]
     fn the_prune_hint_shows_from_the_threshold_up() {
-        let mut project = Project::new(test_support::test_config(), config::AppState::default());
+        let mut project = test_support::test_project(vec![]);
         project.config.prune_threshold = 5;
 
         assert_eq!(auto_prune_hint(&project, 4), None);

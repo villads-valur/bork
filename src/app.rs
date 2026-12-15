@@ -2295,10 +2295,11 @@ impl ImportSource {
 }
 
 pub use crate::dialog_state::{DialogField, DialogState};
-pub use crate::overlay::{Overlay, PickerPurpose};
-
 mod board_filter;
 pub use board_filter::BoardFilter;
+
+mod overlay;
+pub use overlay::{Overlay, PickerPurpose};
 
 /// 3-way merge of the deleted list, keyed by id and delete time. An entry
 /// either side added since base is kept; one either side removed since base
@@ -2560,7 +2561,7 @@ pub struct App {
     pub focused_swimlane: usize,
     pub sidebar: Option<SidebarState>,
     /// What is open over the board, and so where key presses go.
-    pub overlay: Overlay,
+    overlay: Overlay,
     /// Archives that stopped short and wait to be offered as a force archive
     /// once the board is back in Normal mode.
     pub queued_force_archives: Vec<(ProjectId, String, ForceRequired)>,
@@ -3197,12 +3198,14 @@ impl App {
         }
     }
 
-    /// Open the picker over the issue dialog, to attach what is picked to it.
-    pub fn open_attach_picker(&mut self, ctx: &ActionContext) {
+    /// Open the picker over the issue dialog on `tab`, to attach what is
+    /// picked to it. Falls back to the first tab that has something to pick.
+    pub fn open_attach_picker(&mut self, tab: ImportSource, ctx: &ActionContext) {
         let Overlay::Dialog(dialog) = &self.overlay else {
             return;
         };
         let projects_allowed = dialog.kind.links_linear_projects();
+        self.picker_tab = tab;
         if !self.choose_picker_tab(projects_allowed, ctx) {
             return;
         }
@@ -3543,7 +3546,7 @@ mod tests {
 
     use super::*;
     use crate::test_support::{
-        test_app, test_config, test_config_named, test_issue, test_issue_titled,
+        test_app, test_config, test_config_named, test_issue, test_issue_titled, test_project,
     };
     use crate::types::{AgentKind, IssueKind, MergeQueueState, PrState, PrStatus};
 
@@ -9136,19 +9139,6 @@ mod tests {
     // ---------------------------------------------------------------
     // merge_external_state (full Project-level merge)
     // ---------------------------------------------------------------
-
-    fn test_project(issues: Vec<Issue>) -> Project {
-        let state = AppState {
-            last_prune_at: None,
-            deleted_issues: Vec::new(),
-            issues: issues.clone(),
-        };
-        let mut project = Project::new(test_config(), state);
-        // base_issues is set by new(), but last_state_mtime will be None
-        // since /tmp/test-bork/.bork/state.json doesn't exist. That's fine for tests.
-        project.base_issues = issues;
-        project
-    }
 
     #[test]
     fn add_issue_selects_the_new_card_and_marks_the_state_dirty() {

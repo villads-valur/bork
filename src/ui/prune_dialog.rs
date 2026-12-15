@@ -182,7 +182,7 @@ mod tests {
             .collect();
         let mut dialog = PruneDialogState::new(app.active_project().id(), candidates);
         dialog.selected = 24;
-        app.overlay = Overlay::PruneDialog(dialog);
+        app.set_overlay(Overlay::PruneDialog(dialog));
 
         let screen =
             crate::ui::test_screen(100, 30, |frame| render_prune_dialog(frame, &app)).join("\n");

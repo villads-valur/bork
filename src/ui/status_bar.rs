@@ -149,7 +149,7 @@ fn render_text_input(frame: &mut Frame, area: Rect, text: &str) {
 }
 
 fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
-    match &app.overlay {
+    match app.overlay() {
         Overlay::Confirm(confirm) => {
             let line = Line::from(Span::styled(
                 format!(" {}", confirm.message),
