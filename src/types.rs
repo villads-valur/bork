@@ -402,7 +402,7 @@ pub struct Issue {
     pub stack_review_import: Option<StackReviewImport>,
     /// The title a card imported from Linear last took from its ticket or
     /// project, so a title the user edited since can be told apart. Missing
-    /// until the first poll after the import, and in older states.
+    /// in older states, where the first poll that matches fills it in.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub linear_title: Option<String>,
 
