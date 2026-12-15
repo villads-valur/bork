@@ -225,9 +225,7 @@ pub struct LaunchOutcome {
 /// so bulk launches, which run one after another, can't pick up each
 /// other's ids.
 pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome, AppError> {
-    // Before attaching: a session with this name may be another project's.
-    crate::global_config::ensure_name_free(&config.project_name, &config.project_root)
-        .map_err(|err| AppError::Launch(format!("{err:#}")))?;
+    name_is_this_projects(&config.project_name, &config.project_root)?;
     let session_name = issue.session_name(&config.project_name);
     let cwd = &config.project_root;
 
@@ -525,7 +523,18 @@ fn setup_result(status: std::process::ExitStatus) -> Result<(), AppError> {
 ///
 /// Returns whether a live tmux session was killed. An already-absent session
 /// is a successful no-op.
+/// A session is found by its name alone, so one named after a project that
+/// another registered project is also called may be the other project's.
+fn name_is_this_projects(project_name: &str, project_root: &Path) -> Result<(), AppError> {
+    crate::global_config::ensure_name_free(project_name, project_root)
+        .map_err(|err| AppError::Launch(format!("{err:#}")))
+}
+
 pub fn terminate_session(project_root: &Path, session_name: &str) -> Result<bool, AppError> {
+    name_is_this_projects(
+        &config::load_config_from(project_root).project_name,
+        project_root,
+    )?;
     let process_sessions = capture_process_sessions(session_name)?;
     let killed = kill_tmux_session(session_name)?;
 
@@ -1032,6 +1041,13 @@ mod tests {
                 Err(err) => err.to_string(),
             };
             assert!(refused.contains("already registered"), "{refused}");
+
+            let kill = terminate_session(second_dir.path(), &session);
+            assert!(kill.is_err(), "the second project killed the session");
+            assert_eq!(
+                terminate_session(first_dir.path(), &session).ok(),
+                Some(false)
+            );
         });
     }
 
