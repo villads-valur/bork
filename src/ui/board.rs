@@ -29,7 +29,6 @@ pub fn render_board(
     is_focused_lane: bool,
 ) {
     let swimlane_count = app.visible_swimlane_count();
-    let search_query = &app.search_query;
 
     if swimlane_count > 1 {
         if area.height < MIN_SWIMLANE_HEIGHT {
@@ -60,23 +59,9 @@ pub fn render_board(
         ]);
         frame.render_widget(Paragraph::new(header_line), header_area);
 
-        render_columns(
-            frame,
-            project,
-            board_area,
-            card_size,
-            is_focused_lane,
-            search_query,
-        );
+        render_columns(frame, project, board_area, card_size, is_focused_lane);
     } else {
-        render_columns(
-            frame,
-            project,
-            area,
-            card_size,
-            is_focused_lane,
-            search_query,
-        );
+        render_columns(frame, project, area, card_size, is_focused_lane);
     }
 }
 
@@ -86,9 +71,8 @@ fn render_columns(
     area: Rect,
     card_size: CardSize,
     is_focused_lane: bool,
-    search_query: &str,
 ) {
-    let done_collapsed = project.done_collapsed(search_query);
+    let done_collapsed = project.filter.done_collapsed();
     let constraints = Column::ALL.map(|column| {
         if done_collapsed && column == Column::Done {
             Constraint::Length(COLLAPSED_COLUMN_WIDTH)
@@ -100,7 +84,7 @@ fn render_columns(
 
     for (col_idx, column) in Column::ALL.iter().enumerate() {
         if done_collapsed && *column == Column::Done {
-            render_collapsed_column(frame, project, *column, columns[col_idx], search_query);
+            render_collapsed_column(frame, project, *column, columns[col_idx]);
             continue;
         }
         let is_selected_col = is_focused_lane && *column == project.cursor.column;
@@ -111,19 +95,12 @@ fn render_columns(
             columns[col_idx],
             is_selected_col,
             card_size,
-            search_query,
         );
     }
 }
 
-fn render_collapsed_column(
-    frame: &mut Frame,
-    project: &Project,
-    column: Column,
-    area: Rect,
-    search_query: &str,
-) {
-    let count = project.issues_in_column(column, search_query).len();
+fn render_collapsed_column(frame: &mut Frame, project: &Project, column: Column, area: Rect) {
+    let count = project.issues_in_column(column).len();
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(styles::card_border_style(false, false, false))
@@ -144,9 +121,8 @@ fn render_column(
     area: Rect,
     is_selected_col: bool,
     card_size: CardSize,
-    search_query: &str,
 ) {
-    let issues = project.issues_in_column(column, search_query);
+    let issues = project.issues_in_column(column);
     let count = issues.len();
     let selected_row = project.cursor.rows[column.index()];
     let card_h = effective_card_height(card_size);
@@ -234,7 +210,6 @@ fn render_column(
             pr,
             project,
             ports: project.listening_ports_for(issue),
-            search_query,
         };
 
         card::render_card(frame, &ctx, card_area, card_size);
@@ -275,9 +250,42 @@ mod tests {
                 frame.area(),
                 true,
                 CardSize::Full,
-                "",
             )
         })
+    }
+
+    #[test]
+    fn a_search_draws_only_the_matching_cards_and_counts_them() {
+        use crate::test_support::test_issue_titled;
+        let state = AppState {
+            issues: vec![
+                test_issue_titled("bork-1", "Fix login", Column::Todo),
+                test_issue_titled("bork-2", "Add feature", Column::Todo),
+                test_issue_titled("bork-3", "Fix crash", Column::Todo),
+            ],
+            ..AppState::default()
+        };
+        let mut app = App::new(test_config(), state);
+        app.set_search_query("fix");
+
+        let rows = crate::ui::test_screen(160, 30, |frame| {
+            render_board(
+                frame,
+                app.project(),
+                &app,
+                frame.area(),
+                CardSize::Full,
+                true,
+            )
+        });
+        let screen = rows.join("\n");
+
+        assert!(screen.contains("bork-1"), "{screen}");
+        assert!(screen.contains("bork-3"), "{screen}");
+        assert!(!screen.contains("bork-2"), "{screen}");
+        let shown = app.project().issues_in_column(Column::Todo).len();
+        assert_eq!(shown, 2);
+        assert!(screen.contains("(2)"), "{screen}");
     }
 
     #[test]
@@ -354,7 +362,7 @@ mod tests {
         let mut app = app_with_done_issue();
         app.toggle_collapse_done();
 
-        app.search_query = "shipped".to_string();
+        app.set_search_query("shipped");
 
         assert!(board_text(&app).contains("Shipped thing"));
     }

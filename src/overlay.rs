@@ -21,8 +21,9 @@ pub enum Overlay {
     /// Nothing open: keys go to the board.
     #[default]
     None,
-    /// Typing a board search. The query lives on `App`, since it keeps
-    /// filtering the board after the search field closes.
+    /// Typing a board search. The query lives in each project's
+    /// `BoardFilter`, since it keeps filtering the board after the search
+    /// field closes.
     Search,
     /// The project sidebar is open and has the keys.
     Sidebar,

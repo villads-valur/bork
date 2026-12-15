@@ -237,13 +237,8 @@ pub struct Project {
     pub available_agents: Vec<AgentKind>,
     pub cursor: BoardCursor,
     pub marked_issues: HashSet<String>,
-    /// When set, the board shows only the connected component of links that
-    /// contains this issue id (the anchor itself plus everything reachable
-    /// through `linked_issues`). Cleared with the same key or Esc.
-    pub link_filter: Option<String>,
-    /// Show only cards that need their owner (see `attention_for`).
-    pub attention_filter: bool,
-    pub collapse_done: bool,
+    /// Which cards the board shows. Applied in `issues_in_column`.
+    pub filter: BoardFilter,
     pub github_available: bool,
     pub live: LiveState,
     pub state_dirty: bool,
@@ -264,6 +259,14 @@ pub struct Project {
     /// when the fingerprint changes, so they never need explicit invalidation
     /// from mutation paths. See `RenderCache`.
     render_cache: RefCell<RenderCache>,
+}
+
+/// Whether `Project::cards_in` narrows the cards by the board search.
+#[derive(Clone, Copy)]
+enum Search {
+    Applied,
+    /// Only for placing the cursor on a card the user just added.
+    Ignored,
 }
 
 /// Memoized results for hot read-only queries used by the render path. Each
@@ -308,9 +311,7 @@ impl Project {
             available_agents: Vec::new(),
             cursor: BoardCursor::default(),
             marked_issues: HashSet::new(),
-            link_filter: None,
-            attention_filter: false,
-            collapse_done: false,
+            filter: BoardFilter::default(),
             github_available: false,
             live: LiveState::default(),
             state_dirty: false,
@@ -395,15 +396,19 @@ impl Project {
 
     /// Add a card the user just created or imported: put it on the board,
     /// move the cursor to it (the last row of its column) and mark the state
-    /// dirty. The cursor stays put when the board's filters hide the column's
-    /// cards. Cards added in the background (auto-imports, merges) push to
-    /// `issues` directly, so they don't move the cursor.
+    /// dirty. The cursor stays put when the link or needs-you filter hides the
+    /// column's cards. A search doesn't hold it back: the cursor goes to the
+    /// card's column even when the search hides the card, so the card is
+    /// selected once the search is cleared. Cards added in the background
+    /// (auto-imports, merges) push to `issues` directly, so they don't move
+    /// the cursor.
     pub fn add_issue(&mut self, issue: Issue) {
         let column = issue.column;
         self.issues.push(issue);
-        let count = self.issues_in_column(column, "").len();
+        let count = self.cards_in(column, Search::Ignored).len();
         if count > 0 {
             self.cursor.place(column, count - 1);
+            self.clamp_row_in(column);
         }
         self.mark_dirty();
     }
@@ -459,7 +464,7 @@ impl Project {
             self.base_deleted_issues = file_deleted;
             self.clear_stale_link_filter();
             self.clear_stale_marks();
-            self.clamp_all_rows("");
+            self.clamp_all_rows();
             return;
         }
 
@@ -510,21 +515,21 @@ impl Project {
         self.base_deleted_issues = file_deleted;
         self.clear_stale_link_filter();
         self.clear_stale_marks();
-        self.clamp_all_rows("");
+        self.clamp_all_rows();
     }
 
     /// Drop the link filter when its anchor issue no longer exists (e.g. it was
     /// deleted via the CLI while the filter was active), so the board doesn't
     /// get stuck showing nothing.
-    fn clear_stale_link_filter(&mut self) {
-        let stale = self.link_filter.as_deref().is_some_and(|anchor| {
+    pub(crate) fn clear_stale_link_filter(&mut self) {
+        let stale = self.filter.linked_to.as_deref().is_some_and(|anchor| {
             !self
                 .issues
                 .iter()
                 .any(|i| i.id.eq_ignore_ascii_case(anchor))
         });
         if stale {
-            self.link_filter = None;
+            self.filter.linked_to = None;
         }
     }
 
@@ -533,18 +538,29 @@ impl Project {
         self.marked_issues.retain(|id| ids.contains(id));
     }
 
-    pub fn issues_in_column(&self, column: Column, query: &str) -> Vec<(usize, &Issue)> {
-        let query = query.to_lowercase();
+    /// The cards the board shows in `column`, top to bottom, each with its
+    /// index in `issues`. This is the only place the board filter is
+    /// applied, so everything that reads cards through it (the drawn board,
+    /// the cursor, counts, moves) agrees on what is visible.
+    pub fn issues_in_column(&self, column: Column) -> Vec<(usize, &Issue)> {
+        self.cards_in(column, Search::Applied)
+    }
+
+    fn cards_in(&self, column: Column, search: Search) -> Vec<(usize, &Issue)> {
+        let needle = match search {
+            Search::Applied => self.filter.query().to_lowercase(),
+            Search::Ignored => String::new(),
+        };
         let matches: Vec<(usize, &Issue)> = self
             .issues
             .iter()
             .enumerate()
             .filter(|(_, issue)| {
-                issue.column == column && (query.is_empty() || self.issue_matches(issue, &query))
+                issue.column == column && (needle.is_empty() || self.matches_search(issue, &needle))
             })
-            .filter(|(_, issue)| !self.attention_filter || self.needs_you(issue))
+            .filter(|(_, issue)| !self.filter.needs_you || self.needs_you(issue))
             .collect();
-        let Some(anchor) = self.link_filter.as_deref() else {
+        let Some(anchor) = self.filter.linked_to.as_deref() else {
             return matches;
         };
         // Resolve the component once (cached) instead of per-issue, then filter.
@@ -592,41 +608,45 @@ impl Project {
         xor_fingerprint(self.issues.iter().map(|i| (&i.id, &i.linked_issues)))
     }
 
-    fn issue_matches(&self, issue: &Issue, query: &str) -> bool {
-        issue.title.to_lowercase().contains(query)
-            || issue.id.to_lowercase().contains(query)
+    /// Whether a card matches a search. `needle` is the lowercased search,
+    /// looked for anywhere in the card's title, id, Linear identifiers, PR
+    /// numbers (`#12`), stack (`stack #12` and its PRs' numbers), branch and
+    /// PR title.
+    fn matches_search(&self, issue: &Issue, needle: &str) -> bool {
+        issue.title.to_lowercase().contains(needle)
+            || issue.id.to_lowercase().contains(needle)
             || issue
                 .linear_links
                 .iter()
-                .any(|l| l.identifier.to_lowercase().contains(query))
+                .any(|l| l.identifier.to_lowercase().contains(needle))
             || issue
                 .github_pr_links
                 .iter()
-                .any(|link| format!("#{}", link.number).contains(query))
+                .any(|link| format!("#{}", link.number).contains(needle))
             || issue
                 .github_stack
-                .is_some_and(|number| format!("stack #{number}").contains(query))
+                .is_some_and(|number| format!("stack #{number}").contains(needle))
             || self.attached_stack(issue).is_some_and(|stack| {
                 stack
                     .pull_requests
                     .iter()
-                    .any(|pr| format!("#{}", pr.number).contains(query))
+                    .any(|pr| format!("#{}", pr.number).contains(needle))
             })
             || self
                 .branch_for(issue)
-                .is_some_and(|b| b.to_lowercase().contains(query))
+                .is_some_and(|b| b.to_lowercase().contains(needle))
             || self
                 .pr_for(issue)
-                .is_some_and(|pr| pr.title.to_lowercase().contains(query))
+                .is_some_and(|pr| pr.title.to_lowercase().contains(needle))
     }
 
-    pub fn selected_issue(&self, query: &str) -> Option<&Issue> {
-        let items = self.issues_in_column(self.cursor.column, query);
+    pub fn selected_issue(&self) -> Option<&Issue> {
+        let items = self.issues_in_column(self.cursor.column);
         items.get(self.cursor.row()).map(|(_, issue)| *issue)
     }
 
-    pub fn selected_issue_index(&self, query: &str) -> Option<usize> {
-        let items = self.issues_in_column(self.cursor.column, query);
+    pub fn selected_issue_index(&self) -> Option<usize> {
+        let items = self.issues_in_column(self.cursor.column);
         items.get(self.cursor.row()).map(|(idx, _)| *idx)
     }
 
@@ -637,63 +657,58 @@ impl Project {
         }
     }
 
-    pub fn move_selection_down(&mut self, query: &str) {
-        let count = self.column_count(self.cursor.column, query);
+    pub fn move_selection_down(&mut self) {
+        let count = self.column_count(self.cursor.column);
         let row = self.cursor.row_mut();
         if count > 0 && *row < count - 1 {
             *row += 1;
         }
     }
 
-    pub fn jump_column_left(&mut self, query: &str) {
+    pub fn jump_column_left(&mut self) {
         if let Some(column) = self.cursor.column.prev() {
             self.cursor.column = column;
-            self.clamp_row(query);
+            self.clamp_row();
         }
     }
 
-    /// A search unfolds Done, so matches there still show.
-    pub fn done_collapsed(&self, query: &str) -> bool {
-        self.collapse_done && query.is_empty()
-    }
-
-    pub fn jump_column_right(&mut self, query: &str) {
+    pub fn jump_column_right(&mut self) {
         let next = self
             .cursor
             .column
             .next()
-            .filter(|column| *column != Column::Done || !self.done_collapsed(query));
+            .filter(|column| *column != Column::Done || !self.filter.done_collapsed());
         if let Some(column) = next {
             self.cursor.column = column;
-            self.clamp_row(query);
+            self.clamp_row();
         }
     }
 
-    fn column_count(&self, column: Column, query: &str) -> usize {
-        self.issues_in_column(column, query).len()
+    fn column_count(&self, column: Column) -> usize {
+        self.issues_in_column(column).len()
     }
 
     pub fn scroll_to_top(&mut self) {
         *self.cursor.row_mut() = 0;
     }
 
-    pub fn scroll_to_bottom(&mut self, query: &str) {
-        let count = self.column_count(self.cursor.column, query);
+    pub fn scroll_to_bottom(&mut self) {
+        let count = self.column_count(self.cursor.column);
         if count > 0 {
             *self.cursor.row_mut() = count - 1;
         }
     }
 
-    pub fn toggle_mark(&mut self, query: &str) -> Option<usize> {
-        let issue_id = self.selected_issue(query)?.id.to_lowercase();
+    pub fn toggle_mark(&mut self) -> Option<usize> {
+        let issue_id = self.selected_issue()?.id.to_lowercase();
         if !self.marked_issues.insert(issue_id.clone()) {
             self.marked_issues.remove(&issue_id);
         }
         Some(self.marked_issues.len())
     }
 
-    pub fn mark_linked_component(&mut self, query: &str) -> Option<usize> {
-        let issue_id = self.selected_issue(query)?.id.clone();
+    pub fn mark_linked_component(&mut self) -> Option<usize> {
+        let issue_id = self.selected_issue()?.id.clone();
         for linked_id in self.linked_component(&issue_id) {
             self.marked_issues.insert(linked_id);
         }
@@ -715,9 +730,9 @@ impl Project {
 
     /// Issues an action applies to: every marked issue, or else the one under
     /// the cursor.
-    pub(crate) fn target_issues(&self, query: &str) -> Vec<&Issue> {
+    pub(crate) fn target_issues(&self) -> Vec<&Issue> {
         if self.marked_issues.is_empty() {
-            return self.selected_issue(query).into_iter().collect();
+            return self.selected_issue().into_iter().collect();
         }
         self.marked_issue_indices()
             .into_iter()
@@ -725,38 +740,38 @@ impl Project {
             .collect()
     }
 
-    pub fn move_issue_right(&mut self, query: &str) -> usize {
+    pub fn move_issue_right(&mut self) -> usize {
         if !self.marked_issues.is_empty() {
-            return self.move_marked(query, |column| column.next());
+            return self.move_marked(|column| column.next());
         }
-        self.move_selected(query, |column| column.next())
+        self.move_selected(|column| column.next())
     }
 
-    pub fn move_issue_left(&mut self, query: &str) -> usize {
+    pub fn move_issue_left(&mut self) -> usize {
         if !self.marked_issues.is_empty() {
-            return self.move_marked(query, |column| column.prev());
+            return self.move_marked(|column| column.prev());
         }
-        self.move_selected(query, |column| column.prev())
+        self.move_selected(|column| column.prev())
     }
 
-    pub fn move_to_done(&mut self, query: &str) -> usize {
+    pub fn move_to_done(&mut self) -> usize {
         if !self.marked_issues.is_empty() {
-            return self.move_marked(query, |_| Some(Column::Done));
+            return self.move_marked(|_| Some(Column::Done));
         }
-        self.move_selected(query, |_| Some(Column::Done))
+        self.move_selected(|_| Some(Column::Done))
     }
 
-    pub fn move_to_todo(&mut self, query: &str) -> usize {
+    pub fn move_to_todo(&mut self) -> usize {
         if !self.marked_issues.is_empty() {
-            return self.move_marked(query, |_| Some(Column::Todo));
+            return self.move_marked(|_| Some(Column::Todo));
         }
-        self.move_selected(query, |_| Some(Column::Todo))
+        self.move_selected(|_| Some(Column::Todo))
     }
 
     /// Move the selected issue to the column produced by `target`. Returns the
     /// number of issues moved (0 or 1).
-    fn move_selected(&mut self, query: &str, target: impl Fn(Column) -> Option<Column>) -> usize {
-        let Some(idx) = self.selected_issue_index(query) else {
+    fn move_selected(&mut self, target: impl Fn(Column) -> Option<Column>) -> usize {
+        let Some(idx) = self.selected_issue_index() else {
             return 0;
         };
         let Some(target) = target(self.issues[idx].column) else {
@@ -769,7 +784,7 @@ impl Project {
     /// Move every marked issue to the column produced by `target`, skipping any
     /// that have no valid target. Clears the marks afterward and returns the
     /// number of issues actually moved.
-    fn move_marked(&mut self, query: &str, target: impl Fn(Column) -> Option<Column>) -> usize {
+    fn move_marked(&mut self, target: impl Fn(Column) -> Option<Column>) -> usize {
         let mut moved = 0;
         for idx in self.marked_issue_indices() {
             let column = self.issues[idx].column;
@@ -780,20 +795,20 @@ impl Project {
             moved += 1;
         }
         self.clear_marks();
-        self.clamp_all_rows(query);
+        self.clamp_all_rows();
         moved
     }
 
-    pub fn move_issue_up(&mut self, query: &str) {
-        self.reorder_issue(query, -1);
+    pub fn move_issue_up(&mut self) {
+        self.reorder_issue(-1);
     }
 
-    pub fn move_issue_down(&mut self, query: &str) {
-        self.reorder_issue(query, 1);
+    pub fn move_issue_down(&mut self) {
+        self.reorder_issue(1);
     }
 
-    fn reorder_issue(&mut self, query: &str, direction: isize) {
-        let items = self.issues_in_column(self.cursor.column, query);
+    fn reorder_issue(&mut self, direction: isize) {
+        let items = self.issues_in_column(self.cursor.column);
         let row = self.cursor.row();
         if row >= items.len() {
             return;
@@ -1312,7 +1327,7 @@ impl Project {
         if !removable.is_empty() {
             self.issues.retain(|issue| !removable.contains(&issue.id));
             self.clear_stale_link_filter();
-            self.clamp_all_rows("");
+            self.clamp_all_rows();
         }
         removable.len()
     }
@@ -1843,11 +1858,11 @@ impl Project {
     /// With the needs-you filter on, cards drop in and out on every poll, so
     /// the selected card is found again by id; the filter turns itself off
     /// once nothing needs you, rather than leave an empty board.
-    pub fn keep_selection<T>(&mut self, query: &str, refresh: impl FnOnce(&mut Self) -> T) -> T {
-        self.keep_selected_issue(query, |project| {
+    pub fn keep_selection<T>(&mut self, refresh: impl FnOnce(&mut Self) -> T) -> T {
+        self.keep_selected_issue(|project| {
             let result = refresh(project);
-            if project.attention_filter && project.attention_count() == 0 {
-                project.attention_filter = false;
+            if project.filter.needs_you && project.attention_count() == 0 {
+                project.filter.needs_you = false;
             }
             result
         })
@@ -1855,48 +1870,46 @@ impl Project {
 
     /// Run `change` (e.g. a filter toggle) and put the cursor back on the card
     /// it was on, if that card is still visible in the selected column.
-    fn keep_selected_issue<T>(&mut self, query: &str, change: impl FnOnce(&mut Self) -> T) -> T {
-        let selected = self.selected_issue(query).map(|issue| issue.id.clone());
+    fn keep_selected_issue<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
+        let selected = self.selected_issue().map(|issue| issue.id.clone());
         let result = change(self);
 
         let row = self
-            .issues_in_column(self.cursor.column, query)
+            .issues_in_column(self.cursor.column)
             .iter()
             .position(|(_, issue)| Some(&issue.id) == selected.as_ref());
         if let Some(row) = row {
             *self.cursor.row_mut() = row;
         }
-        self.clamp_all_rows(query);
+        self.clamp_all_rows();
         result
     }
 
-    /// Not part of `clamp_all_rows`: board refreshes call that with an empty
-    /// query while a search may still have the cursor in Done.
-    fn leave_collapsed_done(&mut self, query: &str) {
-        if self.done_collapsed(query) && self.cursor.column == Column::Done {
+    fn leave_collapsed_done(&mut self) {
+        if self.filter.done_collapsed() && self.cursor.column == Column::Done {
             self.cursor.column = Column::CodeReview;
         }
     }
 
-    pub fn clamp_all_rows(&mut self, query: &str) {
+    pub fn clamp_all_rows(&mut self) {
         for column in Column::ALL {
-            self.clamp_row_in(column, query);
+            self.clamp_row_in(column);
         }
     }
 
-    fn clamp_row(&mut self, query: &str) {
-        self.clamp_row_in(self.cursor.column, query);
+    fn clamp_row(&mut self) {
+        self.clamp_row_in(self.cursor.column);
     }
 
-    fn clamp_row_in(&mut self, column: Column, query: &str) {
-        let count = self.column_count(column, query);
+    fn clamp_row_in(&mut self, column: Column) {
+        let count = self.column_count(column);
         let row = &mut self.cursor.rows[column.index()];
         *row = (*row).min(count.saturating_sub(1));
     }
 
-    fn focus_first_match(&mut self, query: &str) {
+    fn focus_first_match(&mut self) {
         for column in Column::ALL {
-            if self.column_count(column, query) > 0 {
+            if self.column_count(column) > 0 {
                 self.cursor.place(column, 0);
                 return;
             }
@@ -2168,6 +2181,9 @@ impl ImportSource {
 pub use crate::dialog_state::{DialogField, DialogState};
 pub use crate::overlay::{Overlay, PickerPurpose};
 
+mod board_filter;
+pub use board_filter::BoardFilter;
+
 /// 3-way merge of the deleted list, keyed by id and delete time. An entry
 /// either side added since base is kept; one either side removed since base
 /// (restored or purged) stays removed. An entry on both sides only changes
@@ -2423,7 +2439,6 @@ pub struct App {
     pub sidebar: Option<SidebarState>,
     /// What is open over the board, and so where key presses go.
     pub overlay: Overlay,
-    pub search_query: String,
     /// Archives that stopped short and wait to be offered as a force archive
     /// once the board is back in Normal mode.
     pub queued_force_archives: Vec<(ProjectId, String, ForceRequired)>,
@@ -2479,7 +2494,6 @@ impl App {
             focused_swimlane: 0,
             sidebar: None,
             overlay: Overlay::None,
-            search_query: String::new(),
             queued_force_archives: Vec::new(),
             queued_force_prunes: Vec::new(),
             should_quit: false,
@@ -2504,7 +2518,10 @@ impl App {
 
     pub fn add_background_project(&mut self, config: AppConfig, state: AppState) {
         let mut project = Project::new(config, state);
-        project.collapse_done = self.projects.iter().any(|other| other.collapse_done);
+        // The search and the collapsed Done column apply to every board,
+        // also one added later.
+        project.filter.set_query(self.search_query());
+        project.filter.collapse_done = self.projects.iter().any(|other| other.filter.collapse_done);
         self.projects.push(project);
     }
 
@@ -2708,7 +2725,7 @@ impl App {
         vec![self.focused_project.clone()]
     }
 
-    pub fn focus_swimlane(&mut self, lane: usize, query: &str) {
+    pub fn focus_swimlane(&mut self, lane: usize) {
         let Some(target_id) = self.visible_swimlanes().get(lane).cloned() else {
             return;
         };
@@ -2716,7 +2733,7 @@ impl App {
         self.focused_swimlane = lane;
         if let Some(project) = self.find_project_mut(&target_id) {
             project.cursor.column = column;
-            project.clamp_row(query);
+            project.clamp_row();
         }
     }
 
@@ -3178,39 +3195,57 @@ impl App {
         self.overlay = Overlay::Search;
     }
 
-    pub fn search_push_char(&mut self, c: char, ctx: &ActionContext) {
-        self.search_query.push(c);
-        let query = self.search_query.clone();
+    /// The board search as typed. It is the same on every project.
+    pub fn search_query(&self) -> &str {
+        self.projects
+            .first()
+            .map_or("", |project| project.filter.query())
+    }
+
+    /// Set the board search. A search filters every swimlane and stays on
+    /// when switching project, so every project gets it.
+    pub fn set_search_query(&mut self, query: &str) {
+        for project in &mut self.projects {
+            project.filter.set_query(query);
+        }
+    }
+
+    fn drop_search_query(&mut self) {
+        self.set_search_query("");
+        for project in &mut self.projects {
+            project.clamp_all_rows();
+            project.leave_collapsed_done();
+        }
+    }
+
+    /// Search for what was typed and put the cursor on the first match.
+    fn search_for(&mut self, query: &str, ctx: &ActionContext) {
+        self.set_search_query(query);
         let p = self.context_project_mut(ctx);
-        p.clamp_all_rows(&query);
-        p.focus_first_match(&query);
+        p.clamp_all_rows();
+        p.focus_first_match();
+    }
+
+    pub fn search_push_char(&mut self, c: char, ctx: &ActionContext) {
+        let mut query = self.search_query().to_string();
+        query.push(c);
+        self.search_for(&query, ctx);
     }
 
     pub fn search_delete_char(&mut self, ctx: &ActionContext) {
-        if self.search_query.is_empty() {
+        let mut query = self.search_query().to_string();
+        if query.pop().is_none() {
             self.cancel_search();
             return;
         }
-        self.search_query.pop();
-        let query = self.search_query.clone();
-        let p = self.context_project_mut(ctx);
-        p.clamp_all_rows(&query);
-        p.focus_first_match(&query);
+        self.search_for(&query, ctx);
         if query.is_empty() {
-            self.reset_search_query();
-        }
-    }
-
-    fn reset_search_query(&mut self) {
-        self.search_query.clear();
-        for project in &mut self.projects {
-            project.clamp_all_rows("");
-            project.leave_collapsed_done("");
+            self.drop_search_query();
         }
     }
 
     pub fn cancel_search(&mut self) {
-        self.reset_search_query();
+        self.drop_search_query();
         self.close_overlay();
     }
 
@@ -3220,7 +3255,7 @@ impl App {
             return;
         }
         // Esc peels off one active board filter at a time.
-        if self.active_project().link_filter.is_some() {
+        if self.active_project().filter.linked_to.is_some() {
             self.clear_link_filter(ctx);
             return;
         }
@@ -3228,22 +3263,21 @@ impl App {
             self.set_attention_filter(false);
             return;
         }
-        self.reset_search_query();
+        self.drop_search_query();
     }
 
     pub fn has_active_search(&self) -> bool {
-        !self.search_query.is_empty()
+        !self.search_query().is_empty()
     }
 
     /// Toggle the board filter to the selected issue's connected link component.
     /// Pressing it again on a filtered board clears the filter.
     pub fn toggle_link_filter(&mut self, ctx: &ActionContext) {
-        let query = self.search_query.clone();
-        if self.context_project(ctx).link_filter.is_some() {
+        if self.context_project(ctx).filter.linked_to.is_some() {
             self.clear_link_filter(ctx);
             return;
         }
-        let anchor = match self.context_project(ctx).selected_issue(&query) {
+        let anchor = match self.context_project(ctx).selected_issue() {
             Some(issue) if issue.has_links() => issue.id.clone(),
             Some(_) => {
                 self.set_warning("Issue has no links to filter by");
@@ -3252,7 +3286,7 @@ impl App {
             None => return,
         };
         self.context_project_mut(ctx)
-            .keep_selected_issue(&query, |project| project.link_filter = Some(anchor));
+            .keep_selected_issue(|project| project.filter.linked_to = Some(anchor));
     }
 
     /// Cards that need you across the visible swimlanes only.
@@ -3267,7 +3301,7 @@ impl App {
     pub fn attention_filter_active(&self) -> bool {
         self.visible_swimlanes().iter().any(|id| {
             self.find_project(id)
-                .is_some_and(|project| project.attention_filter)
+                .is_some_and(|project| project.filter.needs_you)
         })
     }
 
@@ -3287,36 +3321,32 @@ impl App {
     }
 
     fn set_attention_filter(&mut self, on: bool) {
-        let query = self.search_query.clone();
         for id in self.visible_swimlanes() {
             if let Some(project) = self.find_project_mut(&id) {
-                project.keep_selected_issue(&query, |project| project.attention_filter = on);
+                project.keep_selected_issue(|project| project.filter.needs_you = on);
             }
         }
     }
 
     /// Applies to every board, so swimlanes stay aligned.
     pub fn toggle_collapse_done(&mut self) {
-        let collapse = !self.active_project().collapse_done;
-        let query = self.search_query.clone();
+        let collapse = !self.active_project().filter.collapse_done;
         for project in &mut self.projects {
-            project.collapse_done = collapse;
-            project.leave_collapsed_done(&query);
+            project.filter.collapse_done = collapse;
+            project.leave_collapsed_done();
         }
-        if collapse && !query.is_empty() {
+        if collapse && self.has_active_search() {
             self.set_message("Done collapses once the search is cleared");
         }
     }
 
     pub fn clear_link_filter(&mut self, ctx: &ActionContext) {
-        let query = self.search_query.clone();
         self.context_project_mut(ctx)
-            .keep_selected_issue(&query, |project| project.link_filter = None);
+            .keep_selected_issue(|project| project.filter.linked_to = None);
     }
 
     pub fn open_link_picker(&mut self, ctx: &ActionContext) {
-        let query = self.search_query.clone();
-        let Some(issue) = self.context_project(ctx).selected_issue(&query) else {
+        let Some(issue) = self.context_project(ctx).selected_issue() else {
             return;
         };
         let anchor_id = issue.id.clone();
@@ -3460,6 +3490,12 @@ mod tests {
         assert_eq!(memory.github_stack, None);
     }
 
+    /// The cards `column` shows while searching for `query`.
+    fn searched<'a>(app: &'a mut App, column: Column, query: &str) -> Vec<(usize, &'a Issue)> {
+        app.set_search_query(query);
+        app.project().issues_in_column(column)
+    }
+
     fn test_pr(number: u32, branch: &str) -> PrStatus {
         PrStatus {
             number,
@@ -3557,9 +3593,9 @@ mod tests {
             test_issue("bork-2", Column::CodeReview),
         ]);
         app.project_mut().live.user_prs = vec![own_pr_in_queue(MergeQueueState::Failed)];
-        app.project_mut().attention_filter = true;
+        app.project_mut().filter.needs_you = true;
 
-        let visible = app.project().issues_in_column(Column::CodeReview, "");
+        let visible = app.project().issues_in_column(Column::CodeReview);
 
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].1.id, "bork-1");
@@ -3778,9 +3814,9 @@ mod tests {
             issue_linked_to_pr("bork-2", 8, None),
         ]);
         app.project_mut().live.user_prs = vec![test_pr(7, "feature")];
-        app.project_mut().attention_filter = true;
+        app.project_mut().filter.needs_you = true;
 
-        let visible = app.project().issues_in_column(Column::CodeReview, "");
+        let visible = app.project().issues_in_column(Column::CodeReview);
 
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].1.id, "bork-1");
@@ -3794,7 +3830,7 @@ mod tests {
 
         app.toggle_attention_filter();
 
-        assert!(!app.project().attention_filter);
+        assert!(!app.project().filter.needs_you);
     }
 
     #[test]
@@ -3809,7 +3845,7 @@ mod tests {
         let column = Column::CodeReview.index();
         app.project_mut().cursor.column = Column::CodeReview;
         app.project_mut().cursor.rows[column] = 3;
-        let selected = |app: &App| app.project().selected_issue("").unwrap().id.clone();
+        let selected = |app: &App| app.project().selected_issue().unwrap().id.clone();
         assert_eq!(selected(&app), "bork-4");
 
         app.toggle_attention_filter();
@@ -3819,7 +3855,7 @@ mod tests {
         assert_eq!(selected(&app), "bork-2");
 
         app.toggle_attention_filter();
-        assert!(!app.project().attention_filter);
+        assert!(!app.project().filter.needs_you);
         assert_eq!(selected(&app), "bork-2");
     }
 
@@ -3831,8 +3867,8 @@ mod tests {
 
         app.toggle_attention_filter();
 
-        assert!(app.find_project(&ids[0]).unwrap().attention_filter);
-        assert!(app.find_project(&ids[1]).unwrap().attention_filter);
+        assert!(app.find_project(&ids[0]).unwrap().filter.needs_you);
+        assert!(app.find_project(&ids[1]).unwrap().filter.needs_you);
     }
 
     #[test]
@@ -3841,11 +3877,11 @@ mod tests {
         app.project_mut().live.user_prs = vec![test_pr(7, "feature")];
         let ctx = app.action_context();
         app.toggle_attention_filter();
-        assert!(app.project().attention_filter);
+        assert!(app.project().filter.needs_you);
 
         app.clear_search(&ctx);
 
-        assert!(!app.project().attention_filter);
+        assert!(!app.project().filter.needs_you);
     }
 
     fn attention_app(names: &[&str]) -> (App, Vec<ProjectId>) {
@@ -3875,9 +3911,9 @@ mod tests {
 
         app.toggle_attention_filter();
 
-        assert!(app.find_project(&ids[0]).unwrap().attention_filter);
-        assert!(app.find_project(&ids[1]).unwrap().attention_filter);
-        assert!(!app.find_project(&ids[2]).unwrap().attention_filter);
+        assert!(app.find_project(&ids[0]).unwrap().filter.needs_you);
+        assert!(app.find_project(&ids[1]).unwrap().filter.needs_you);
+        assert!(!app.find_project(&ids[2]).unwrap().filter.needs_you);
     }
 
     #[test]
@@ -3891,7 +3927,7 @@ mod tests {
         app.toggle_attention_filter();
 
         assert!(!app.attention_filter_active());
-        assert!(!app.find_project(&ids[1]).unwrap().attention_filter);
+        assert!(!app.find_project(&ids[1]).unwrap().filter.needs_you);
     }
 
     fn header_text(app: &App) -> String {
@@ -4250,20 +4286,20 @@ mod tests {
     fn esc_peels_the_link_filter_before_the_attention_filter() {
         let mut app = test_app(vec![issue_linked_to_pr("bork-1", 7, None)]);
         app.project_mut().live.user_prs = vec![test_pr(7, "feature")];
-        app.project_mut().link_filter = Some("bork-1".into());
-        app.project_mut().attention_filter = true;
+        app.project_mut().filter.linked_to = Some("bork-1".into());
+        app.project_mut().filter.needs_you = true;
         let ctx = app.action_context();
         assert!(footer_text(&app).contains("linked: bork-1"));
 
         app.clear_search(&ctx);
 
-        assert_eq!(app.project().link_filter, None);
-        assert!(app.project().attention_filter);
+        assert_eq!(app.project().filter.linked_to, None);
+        assert!(app.project().filter.needs_you);
         assert!(footer_text(&app).contains("needs you"));
 
         app.clear_search(&ctx);
 
-        assert!(!app.project().attention_filter);
+        assert!(!app.project().filter.needs_you);
     }
 
     #[test]
@@ -4278,31 +4314,31 @@ mod tests {
             test_pr(8, "second"),
             test_pr(9, "third"),
         ];
-        app.project_mut().attention_filter = true;
+        app.project_mut().filter.needs_you = true;
         app.project_mut().cursor.column = Column::CodeReview;
         app.project_mut().cursor.rows[Column::CodeReview.index()] = 1;
-        assert_eq!(app.project().selected_issue("").unwrap().id, "bork-2");
+        assert_eq!(app.project().selected_issue().unwrap().id, "bork-2");
 
-        app.project_mut().keep_selection("", |project| {
+        app.project_mut().keep_selection(|project| {
             project.live.user_prs[0].checks = Some(ChecksStatus::Pending);
         });
 
-        assert_eq!(app.project().selected_issue("").unwrap().id, "bork-2");
+        assert_eq!(app.project().selected_issue().unwrap().id, "bork-2");
     }
 
     #[test]
     fn a_refresh_that_leaves_nothing_needing_you_turns_the_filter_off() {
         let mut app = test_app(vec![issue_linked_to_pr("bork-1", 7, None)]);
         app.project_mut().live.user_prs = vec![test_pr(7, "feature")];
-        app.project_mut().attention_filter = true;
+        app.project_mut().filter.needs_you = true;
         app.project_mut().cursor.column = Column::CodeReview;
 
-        app.project_mut().keep_selection("", |project| {
+        app.project_mut().keep_selection(|project| {
             project.live.user_prs[0].checks = Some(ChecksStatus::Pending);
         });
 
-        assert!(!app.project().attention_filter);
-        assert_eq!(app.project().selected_issue("").unwrap().id, "bork-1");
+        assert!(!app.project().filter.needs_you);
+        assert_eq!(app.project().selected_issue().unwrap().id, "bork-1");
     }
 
     #[test]
@@ -4575,9 +4611,9 @@ mod tests {
             ]);
             set_agent_status(&mut app, "bork-bork-1", status);
             set_agent_status(&mut app, "bork-bork-2", AgentStatus::Busy);
-            app.project_mut().attention_filter = true;
+            app.project_mut().filter.needs_you = true;
 
-            let visible = app.project().issues_in_column(Column::InProgress, "");
+            let visible = app.project().issues_in_column(Column::InProgress);
 
             assert_eq!(
                 attention_of(&app),
@@ -6209,7 +6245,7 @@ mod tests {
     fn move_issue_right_from_todo_goes_to_in_progress() {
         let mut app = test_app(vec![test_issue("bork-1", Column::Todo)]);
         app.project_mut().cursor.column = Column::Todo;
-        app.project_mut().move_issue_right("");
+        app.project_mut().move_issue_right();
         assert_eq!(app.project().issues[0].column, Column::InProgress);
     }
 
@@ -6217,7 +6253,7 @@ mod tests {
     fn move_issue_right_from_done_stays_in_done() {
         let mut app = test_app(vec![test_issue("bork-1", Column::Done)]);
         app.project_mut().cursor.column = Column::Done;
-        app.project_mut().move_issue_right("");
+        app.project_mut().move_issue_right();
         assert_eq!(app.project().issues[0].column, Column::Done);
     }
 
@@ -6225,7 +6261,7 @@ mod tests {
     fn move_issue_left_from_in_progress_goes_to_todo() {
         let mut app = test_app(vec![test_issue("bork-1", Column::InProgress)]);
         app.project_mut().cursor.column = Column::InProgress;
-        app.project_mut().move_issue_left("");
+        app.project_mut().move_issue_left();
         assert_eq!(app.project().issues[0].column, Column::Todo);
     }
 
@@ -6233,7 +6269,7 @@ mod tests {
     fn move_issue_to_done_sets_done_at() {
         let mut app = test_app(vec![test_issue("bork-1", Column::CodeReview)]);
         app.project_mut().cursor.column = Column::CodeReview;
-        app.project_mut().move_issue_right("");
+        app.project_mut().move_issue_right();
         assert_eq!(app.project().issues[0].column, Column::Done);
         assert!(app.project().issues[0].done_at.is_some());
     }
@@ -6244,7 +6280,7 @@ mod tests {
         issue.done_at = Some(1700000000);
         let mut app = test_app(vec![issue]);
         app.project_mut().cursor.column = Column::Done;
-        app.project_mut().move_issue_left("");
+        app.project_mut().move_issue_left();
         assert_eq!(app.project().issues[0].column, Column::CodeReview);
         assert_eq!(app.project().issues[0].done_at, None);
     }
@@ -6253,10 +6289,10 @@ mod tests {
     fn move_issue_within_non_done_columns_keeps_done_at_none() {
         let mut app = test_app(vec![test_issue("bork-1", Column::Todo)]);
         app.project_mut().cursor.column = Column::Todo;
-        app.project_mut().move_issue_right(""); // Todo -> InProgress
+        app.project_mut().move_issue_right(); // Todo -> InProgress
         assert_eq!(app.project().issues[0].done_at, None);
         app.project_mut().cursor.column = Column::InProgress;
-        app.project_mut().move_issue_right(""); // InProgress -> CodeReview
+        app.project_mut().move_issue_right(); // InProgress -> CodeReview
         assert_eq!(app.project().issues[0].done_at, None);
     }
 
@@ -6314,7 +6350,7 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        app.project_mut().move_issue_right(""); // -> Done
+        app.project_mut().move_issue_right(); // -> Done
         let after = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -6880,7 +6916,7 @@ mod tests {
             test_issue("bork-2", Column::InProgress),
             test_issue("bork-3", Column::Todo),
         ]);
-        let todo = app.project().issues_in_column(Column::Todo, "");
+        let todo = app.project().issues_in_column(Column::Todo);
         assert_eq!(todo.len(), 2);
         assert_eq!(todo[0].1.id, "bork-1");
         assert_eq!(todo[1].1.id, "bork-3");
@@ -6897,9 +6933,8 @@ mod tests {
             test_issue_titled("bork-2", "Add dark mode", Column::Todo),
             test_issue_titled("bork-3", "Fix logout crash", Column::Todo),
         ]);
-        app.search_query = "fix".to_string();
-        let q = app.search_query.clone();
-        let results = app.project().issues_in_column(Column::Todo, &q);
+        app.set_search_query("fix");
+        let results = app.project().issues_in_column(Column::Todo);
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].1.id, "bork-1");
         assert_eq!(results[1].1.id, "bork-3");
@@ -6912,13 +6947,11 @@ mod tests {
             "Fix Login Bug",
             Column::Todo,
         )]);
-        app.search_query = "fix login".to_string();
-        let q = app.search_query.clone();
-        assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 1);
+        app.set_search_query("fix login");
+        assert_eq!(app.project().issues_in_column(Column::Todo).len(), 1);
 
-        app.search_query = "FIX LOGIN".to_string();
-        let q = app.search_query.clone();
-        assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 1);
+        app.set_search_query("FIX LOGIN");
+        assert_eq!(app.project().issues_in_column(Column::Todo).len(), 1);
     }
 
     #[test]
@@ -6927,9 +6960,8 @@ mod tests {
             test_issue_titled("bork-1", "Fix login bug", Column::Todo),
             test_issue_titled("bork-2", "Add dark mode", Column::Todo),
         ]);
-        app.search_query = "bork-2".to_string();
-        let q = app.search_query.clone();
-        let results = app.project().issues_in_column(Column::Todo, &q);
+        app.set_search_query("bork-2");
+        let results = app.project().issues_in_column(Column::Todo);
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].1.id, "bork-2");
     }
@@ -6940,9 +6972,8 @@ mod tests {
             test_issue_titled("bork-1", "Fix login", Column::Todo),
             test_issue_titled("bork-12", "Add feature", Column::Todo),
         ]);
-        app.search_query = "bork-1".to_string();
-        let q = app.search_query.clone();
-        let results = app.project().issues_in_column(Column::Todo, &q);
+        app.set_search_query("bork-1");
+        let results = app.project().issues_in_column(Column::Todo);
         assert_eq!(results.len(), 2, "bork-1 and bork-12 both contain 'bork-1'");
     }
 
@@ -6952,8 +6983,8 @@ mod tests {
             test_issue("bork-1", Column::Todo),
             test_issue("bork-2", Column::Todo),
         ]);
-        app.search_query = String::new();
-        assert_eq!(app.project().issues_in_column(Column::Todo, "").len(), 2);
+        app.set_search_query("");
+        assert_eq!(app.project().issues_in_column(Column::Todo).len(), 2);
     }
 
     #[test]
@@ -6963,9 +6994,8 @@ mod tests {
             "Fix login bug",
             Column::Todo,
         )]);
-        app.search_query = "zzzzz".to_string();
-        let q = app.search_query.clone();
-        assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 0);
+        app.set_search_query("zzzzz");
+        assert_eq!(app.project().issues_in_column(Column::Todo).len(), 0);
     }
 
     #[test]
@@ -6974,11 +7004,11 @@ mod tests {
         app.project_mut().cursor.column = Column::CodeReview;
         app.toggle_collapse_done();
 
-        app.project_mut().jump_column_right("");
+        app.project_mut().jump_column_right();
         assert_eq!(app.project().cursor.column, Column::CodeReview);
 
         app.toggle_collapse_done();
-        app.project_mut().jump_column_right("");
+        app.project_mut().jump_column_right();
         assert_eq!(app.project().cursor.column, Column::Done);
     }
 
@@ -7000,7 +7030,7 @@ mod tests {
         ]);
         let ctx = app.action_context();
         app.toggle_collapse_done();
-        assert!(app.project().done_collapsed(&app.search_query));
+        assert!(app.project().filter.done_collapsed());
 
         app.start_search();
         app.search_push_char('f', &ctx);
@@ -7008,9 +7038,8 @@ mod tests {
         app.search_push_char('x', &ctx);
         app.close_overlay();
 
-        let q = app.search_query.clone();
-        assert!(!app.project().done_collapsed(&q));
-        assert_eq!(app.project().selected_issue(&q).unwrap().id, "bork-2");
+        assert!(!app.project().filter.done_collapsed());
+        assert_eq!(app.project().selected_issue().unwrap().id, "bork-2");
     }
 
     #[test]
@@ -7029,7 +7058,7 @@ mod tests {
 
         app.clear_search(&ctx);
 
-        assert!(app.project().done_collapsed(&app.search_query));
+        assert!(app.project().filter.done_collapsed());
         assert_eq!(app.project().cursor.column, Column::CodeReview);
     }
 
@@ -7072,18 +7101,11 @@ mod tests {
             test_issue_titled("bork-3", "Add feature", Column::Todo),
             test_issue_titled("bork-4", "Fix timeout", Column::Done),
         ]);
-        app.search_query = "fix".to_string();
-        let q = app.search_query.clone();
-        assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 1);
-        assert_eq!(
-            app.project().issues_in_column(Column::InProgress, &q).len(),
-            1
-        );
-        assert_eq!(
-            app.project().issues_in_column(Column::CodeReview, &q).len(),
-            0
-        );
-        assert_eq!(app.project().issues_in_column(Column::Done, &q).len(), 1);
+        app.set_search_query("fix");
+        assert_eq!(app.project().issues_in_column(Column::Todo).len(), 1);
+        assert_eq!(app.project().issues_in_column(Column::InProgress).len(), 1);
+        assert_eq!(app.project().issues_in_column(Column::CodeReview).len(), 0);
+        assert_eq!(app.project().issues_in_column(Column::Done).len(), 1);
     }
 
     #[test]
@@ -7093,9 +7115,8 @@ mod tests {
             test_issue_titled("bork-2", "Fix bug", Column::Todo),
             test_issue_titled("bork-3", "Fix crash", Column::Todo),
         ]);
-        app.search_query = "fix".to_string();
-        let q = app.search_query.clone();
-        let results = app.project().issues_in_column(Column::Todo, &q);
+        app.set_search_query("fix");
+        let results = app.project().issues_in_column(Column::Todo);
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].0, 1, "global index of bork-2 should be 1");
         assert_eq!(results[1].0, 2, "global index of bork-3 should be 2");
@@ -7108,13 +7129,17 @@ mod tests {
     #[test]
     fn start_search_preserves_existing_query() {
         let mut app = test_app(vec![]);
-        app.search_query = "fix".to_string();
+        app.set_search_query("fix");
         app.close_overlay();
         assert_eq!(app.input_mode(), InputMode::Normal);
 
         app.start_search();
         assert_eq!(app.input_mode(), InputMode::Search);
-        assert_eq!(app.search_query, "fix", "/ should preserve existing query");
+        assert_eq!(
+            app.search_query(),
+            "fix",
+            "/ should preserve existing query"
+        );
     }
 
     // ================================================================
@@ -7129,7 +7154,11 @@ mod tests {
         app.search_push_char('f', &ctx);
         app.close_overlay();
         assert_eq!(app.input_mode(), InputMode::Normal);
-        assert_eq!(app.search_query, "f", "filter should remain after confirm");
+        assert_eq!(
+            app.search_query(),
+            "f",
+            "filter should remain after confirm"
+        );
     }
 
     // ================================================================
@@ -7145,7 +7174,7 @@ mod tests {
         app.search_push_char('i', &ctx);
         app.cancel_search();
         assert_eq!(app.input_mode(), InputMode::Normal);
-        assert!(app.search_query.is_empty());
+        assert!(app.search_query().is_empty());
     }
 
     // ================================================================
@@ -7158,14 +7187,13 @@ mod tests {
             test_issue_titled("bork-1", "Fix login", Column::Todo),
             test_issue_titled("bork-2", "Add feature", Column::Todo),
         ]);
-        app.search_query = "fix".to_string();
-        let q = app.search_query.clone();
-        assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 1);
+        app.set_search_query("fix");
+        assert_eq!(app.project().issues_in_column(Column::Todo).len(), 1);
 
         let ctx = app.action_context();
         app.clear_search(&ctx);
-        assert!(app.search_query.is_empty());
-        assert_eq!(app.project().issues_in_column(Column::Todo, "").len(), 2);
+        assert!(app.search_query().is_empty());
+        assert_eq!(app.project().issues_in_column(Column::Todo).len(), 2);
     }
 
     #[test]
@@ -7173,8 +7201,8 @@ mod tests {
         let mut app = test_app(vec![test_issue("bork-1", Column::Todo)]);
         let ctx = app.action_context();
         app.clear_search(&ctx);
-        assert!(app.search_query.is_empty());
-        assert_eq!(app.project().issues_in_column(Column::Todo, "").len(), 1);
+        assert!(app.search_query().is_empty());
+        assert_eq!(app.project().issues_in_column(Column::Todo).len(), 1);
     }
 
     // ================================================================
@@ -7190,7 +7218,7 @@ mod tests {
     #[test]
     fn has_active_search_true_when_query_set() {
         let mut app = test_app(vec![]);
-        app.search_query = "test".to_string();
+        app.set_search_query("test");
         assert!(app.has_active_search());
     }
 
@@ -7204,11 +7232,11 @@ mod tests {
         let ctx = app.action_context();
         app.start_search();
         app.search_push_char('f', &ctx);
-        assert_eq!(app.search_query, "f");
+        assert_eq!(app.search_query(), "f");
         app.search_push_char('i', &ctx);
-        assert_eq!(app.search_query, "fi");
+        assert_eq!(app.search_query(), "fi");
         app.search_push_char('x', &ctx);
-        assert_eq!(app.search_query, "fix");
+        assert_eq!(app.search_query(), "fix");
     }
 
     #[test]
@@ -7282,7 +7310,7 @@ mod tests {
         app.search_push_char('i', &ctx);
         app.search_push_char('x', &ctx);
         app.search_delete_char(&ctx);
-        assert_eq!(app.search_query, "fi");
+        assert_eq!(app.search_query(), "fi");
     }
 
     #[test]
@@ -7294,7 +7322,7 @@ mod tests {
 
         app.search_delete_char(&ctx);
         assert_eq!(app.input_mode(), InputMode::Normal);
-        assert!(app.search_query.is_empty());
+        assert!(app.search_query().is_empty());
     }
 
     #[test]
@@ -7306,7 +7334,7 @@ mod tests {
         app.search_delete_char(&ctx);
 
         assert_eq!(app.input_mode(), InputMode::Search);
-        assert!(app.search_query.is_empty());
+        assert!(app.search_query().is_empty());
     }
 
     #[test]
@@ -7353,8 +7381,7 @@ mod tests {
         app.search_push_char('x', &ctx);
 
         // Only 2 results remain (bork-1 and bork-2), row 2 is out of bounds
-        let q = app.search_query.clone();
-        let count = app.project().issues_in_column(Column::Todo, &q).len();
+        let count = app.project().issues_in_column(Column::Todo).len();
         assert_eq!(count, 2);
         assert!(
             app.project_mut().cursor.rows[0] < count,
@@ -7373,8 +7400,7 @@ mod tests {
         app.search_push_char('z', &ctx);
         app.search_push_char('z', &ctx);
 
-        let q = app.search_query.clone();
-        assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 0);
+        assert_eq!(app.project().issues_in_column(Column::Todo).len(), 0);
         assert_eq!(app.project().cursor.rows[0], 0);
     }
 
@@ -7398,28 +7424,20 @@ mod tests {
         app.search_push_char('f', &ctx);
         app.search_push_char('i', &ctx);
         app.search_push_char('x', &ctx);
-        let q = app.search_query.clone();
-        assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 1);
-        assert_eq!(
-            app.project().issues_in_column(Column::InProgress, &q).len(),
-            0
-        );
+        assert_eq!(app.project().issues_in_column(Column::Todo).len(), 1);
+        assert_eq!(app.project().issues_in_column(Column::InProgress).len(), 0);
 
         // Confirm — filter stays, back to normal
         app.close_overlay();
         assert_eq!(app.input_mode(), InputMode::Normal);
-        assert_eq!(app.search_query, "fix");
-        let q = app.search_query.clone();
-        assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 1);
+        assert_eq!(app.search_query(), "fix");
+        assert_eq!(app.project().issues_in_column(Column::Todo).len(), 1);
 
         // Clear — all issues visible again
         app.clear_search(&ctx);
-        assert!(app.search_query.is_empty());
-        assert_eq!(app.project().issues_in_column(Column::Todo, "").len(), 1);
-        assert_eq!(
-            app.project().issues_in_column(Column::InProgress, "").len(),
-            1
-        );
+        assert!(app.search_query().is_empty());
+        assert_eq!(app.project().issues_in_column(Column::Todo).len(), 1);
+        assert_eq!(app.project().issues_in_column(Column::InProgress).len(), 1);
     }
 
     #[test]
@@ -7433,14 +7451,13 @@ mod tests {
         app.start_search();
         app.search_push_char('f', &ctx);
         app.search_push_char('i', &ctx);
-        let q = app.search_query.clone();
-        assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 1);
+        assert_eq!(app.project().issues_in_column(Column::Todo).len(), 1);
 
         // Cancel — clears query, all issues back
         app.cancel_search();
         assert_eq!(app.input_mode(), InputMode::Normal);
-        assert!(app.search_query.is_empty());
-        assert_eq!(app.project().issues_in_column(Column::Todo, "").len(), 2);
+        assert!(app.search_query().is_empty());
+        assert_eq!(app.project().issues_in_column(Column::Todo).len(), 2);
     }
 
     #[test]
@@ -7457,26 +7474,23 @@ mod tests {
         app.search_push_char('i', &ctx);
         app.search_push_char('x', &ctx);
         app.close_overlay();
-        let q = app.search_query.clone();
-        assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 2);
+        assert_eq!(app.project().issues_in_column(Column::Todo).len(), 2);
 
         // Re-enter: query still "fix", refine to "fix log"
         app.start_search();
-        assert_eq!(app.search_query, "fix");
+        assert_eq!(app.search_query(), "fix");
         app.search_push_char(' ', &ctx);
         app.search_push_char('l', &ctx);
         app.search_push_char('o', &ctx);
         app.search_push_char('g', &ctx);
-        let q = app.search_query.clone();
-        assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 2);
+        assert_eq!(app.project().issues_in_column(Column::Todo).len(), 2);
 
         // Refine further to "fix login"
         app.search_push_char('i', &ctx);
         app.search_push_char('n', &ctx);
-        let q = app.search_query.clone();
-        assert_eq!(app.project().issues_in_column(Column::Todo, &q).len(), 1);
+        assert_eq!(app.project().issues_in_column(Column::Todo).len(), 1);
         assert_eq!(
-            app.project().issues_in_column(Column::Todo, &q)[0].1.id,
+            app.project().issues_in_column(Column::Todo)[0].1.id,
             "bork-1"
         );
     }
@@ -7490,23 +7504,20 @@ mod tests {
         ]);
         app.project_mut().cursor.column = Column::Todo;
 
-        app.search_query = "fix".to_string();
-        let q = app.search_query.clone();
-        app.project_mut().clamp_all_rows(&q);
+        app.set_search_query("fix");
+        app.project_mut().clamp_all_rows();
         app.project_mut().cursor.rows[0] = 0;
 
-        let q = app.search_query.clone();
         let issue = app
             .project()
-            .selected_issue(&q)
+            .selected_issue()
             .expect("should have selected issue");
         assert_eq!(issue.id, "bork-2", "first filtered result should be bork-2");
 
         app.project_mut().cursor.rows[0] = 1;
-        let q = app.search_query.clone();
         let issue = app
             .project()
-            .selected_issue(&q)
+            .selected_issue()
             .expect("should have selected issue");
         assert_eq!(
             issue.id, "bork-3",
@@ -7522,15 +7533,13 @@ mod tests {
         ]);
         app.project_mut().cursor.column = Column::Todo;
 
-        app.search_query = "fix".to_string();
-        let q = app.search_query.clone();
-        app.project_mut().clamp_all_rows(&q);
+        app.set_search_query("fix");
+        app.project_mut().clamp_all_rows();
         app.project_mut().cursor.rows[0] = 0;
 
-        let q = app.search_query.clone();
         let idx = app
             .project()
-            .selected_issue_index(&q)
+            .selected_issue_index()
             .expect("should have index");
         assert_eq!(idx, 1, "global index of 'Fix bug' is 1, not 0");
     }
@@ -7595,8 +7604,8 @@ mod tests {
             url: "https://linear.app/issue/VIL-123".into(),
             imported: false,
         });
-        let app = test_app(vec![issue]);
-        let results = app.project().issues_in_column(Column::Todo, "vil-123");
+        let mut app = test_app(vec![issue]);
+        let results = searched(&mut app, Column::Todo, "vil-123");
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].1.id, "bork-1");
     }
@@ -7610,8 +7619,8 @@ mod tests {
             url: "https://linear.app/issue/VIL-123".into(),
             imported: false,
         });
-        let app = test_app(vec![issue]);
-        let results = app.project().issues_in_column(Column::Todo, "vil");
+        let mut app = test_app(vec![issue]);
+        let results = searched(&mut app, Column::Todo, "vil");
         assert_eq!(results.len(), 1);
     }
 
@@ -7624,17 +7633,17 @@ mod tests {
             url: "https://linear.app/issue/VIL-123".into(),
             imported: false,
         });
-        let app = test_app(vec![issue]);
-        assert_eq!(app.project().issues_in_column(Column::Todo, "VIL").len(), 1);
-        assert_eq!(app.project().issues_in_column(Column::Todo, "vil").len(), 1);
+        let mut app = test_app(vec![issue]);
+        assert_eq!(searched(&mut app, Column::Todo, "VIL").len(), 1);
+        assert_eq!(searched(&mut app, Column::Todo, "vil").len(), 1);
     }
 
     #[test]
     fn search_skips_none_linear_identifier() {
         let issue = test_issue_titled("bork-1", "Some feature", Column::Todo);
         assert!(issue.linear_links.is_empty());
-        let app = test_app(vec![issue]);
-        let results = app.project().issues_in_column(Column::Todo, "vil");
+        let mut app = test_app(vec![issue]);
+        let results = searched(&mut app, Column::Todo, "vil");
         assert_eq!(results.len(), 0);
     }
 
@@ -7647,7 +7656,7 @@ mod tests {
             "bork-5-dark-mode".to_string(),
             "bork-5/dark-mode".to_string(),
         );
-        let results = app.project().issues_in_column(Column::Todo, "dark-mode");
+        let results = searched(&mut app, Column::Todo, "dark-mode");
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].1.id, "bork-5");
     }
@@ -7661,7 +7670,7 @@ mod tests {
             "bork-5-feat".to_string(),
             "bork-5/feature-dark-mode".to_string(),
         );
-        let results = app.project().issues_in_column(Column::Todo, "feat");
+        let results = searched(&mut app, Column::Todo, "feat");
         assert_eq!(results.len(), 1);
     }
 
@@ -7679,7 +7688,7 @@ mod tests {
             .pr_statuses
             .insert("bork-1/task".to_string(), test_pr(42, "bork-1/task"));
         // PR title from test_pr is "PR #42", search for it
-        let results = app.project().issues_in_column(Column::InProgress, "PR #42");
+        let results = searched(&mut app, Column::InProgress, "PR #42");
         assert_eq!(results.len(), 1);
     }
 
@@ -7720,7 +7729,7 @@ mod tests {
             .live
             .worktree_branches
             .insert("bork-1-wt".to_string(), "bork-1/task".to_string());
-        let results = app.project().issues_in_column(Column::InProgress, "refact");
+        let results = searched(&mut app, Column::InProgress, "refact");
         assert_eq!(results.len(), 1);
     }
 
@@ -7733,8 +7742,8 @@ mod tests {
             url: "https://a".into(),
             imported: false,
         });
-        let app = test_app(vec![issue]);
-        let results = app.project().issues_in_column(Column::Todo, "vil");
+        let mut app = test_app(vec![issue]);
+        let results = searched(&mut app, Column::Todo, "vil");
         assert_eq!(results.len(), 1);
     }
 
@@ -7747,9 +7756,9 @@ mod tests {
             url: "https://a".into(),
             imported: false,
         });
-        let app = test_app(vec![issue]);
+        let mut app = test_app(vec![issue]);
         // "fix" matches both title, id, and linear_identifier
-        let results = app.project().issues_in_column(Column::Todo, "fix");
+        let results = searched(&mut app, Column::Todo, "fix");
         assert_eq!(results.len(), 1, "issue should appear exactly once");
     }
 
@@ -7786,34 +7795,27 @@ mod tests {
         let beta_id = app.projects[1].id();
         app.sidebar.as_mut().unwrap().swimlanes = vec![alpha_id.clone(), beta_id.clone()];
 
-        app.search_query = "fix".to_string();
+        app.set_search_query("fix");
 
         let alpha = app.find_project(&alpha_id).unwrap();
-        assert_eq!(
-            alpha
-                .issues_in_column(Column::Todo, &app.search_query)
-                .len(),
-            1
-        );
+        assert_eq!(alpha.issues_in_column(Column::Todo).len(), 1);
 
         let beta = app.find_project(&beta_id).unwrap();
-        assert_eq!(
-            beta.issues_in_column(Column::Todo, &app.search_query).len(),
-            1
-        );
+        assert_eq!(beta.issues_in_column(Column::Todo).len(), 1);
     }
 
     #[test]
-    fn search_query_lives_on_app_not_project() {
+    fn every_project_gets_the_same_search() {
         let mut app = test_multi_app();
-        app.search_query = "test".to_string();
+        app.set_search_query("test");
 
         let alpha = &app.projects[0];
         let beta = &app.projects[1];
+        assert_eq!(alpha.filter.query(), "test");
+        assert_eq!(beta.filter.query(), "test");
 
-        // Both projects use the same query from App
-        let alpha_results = alpha.issues_in_column(Column::Todo, &app.search_query);
-        let beta_results = beta.issues_in_column(Column::Todo, &app.search_query);
+        let alpha_results = alpha.issues_in_column(Column::Todo);
+        let beta_results = beta.issues_in_column(Column::Todo);
 
         // test_multi_app creates issues with titles like "Test issue alpha-1"
         // so "test" should match them
@@ -7855,12 +7857,11 @@ mod tests {
         app.search_push_char('i', &ctx);
         app.search_push_char('x', &ctx);
 
-        let q = &app.search_query;
         let alpha = app.find_project(&alpha_id).unwrap();
-        assert_eq!(alpha.issues_in_column(Column::Todo, q).len(), 1);
+        assert_eq!(alpha.issues_in_column(Column::Todo).len(), 1);
 
         let beta = app.find_project(&beta_id).unwrap();
-        assert_eq!(beta.issues_in_column(Column::Todo, q).len(), 1);
+        assert_eq!(beta.issues_in_column(Column::Todo).len(), 1);
     }
 
     #[test]
@@ -7896,11 +7897,11 @@ mod tests {
         app.search_push_char('x', &ctx);
         app.cancel_search();
 
-        assert!(app.search_query.is_empty());
+        assert!(app.search_query().is_empty());
         let alpha = app.find_project(&alpha_id).unwrap();
-        assert_eq!(alpha.issues_in_column(Column::Todo, "").len(), 2);
+        assert_eq!(alpha.issues_in_column(Column::Todo).len(), 2);
         let beta = app.find_project(&beta_id).unwrap();
-        assert_eq!(beta.issues_in_column(Column::Todo, "").len(), 1);
+        assert_eq!(beta.issues_in_column(Column::Todo).len(), 1);
     }
 
     #[test]
@@ -7929,15 +7930,15 @@ mod tests {
         let beta_id = app.projects[1].id();
         app.sidebar.as_mut().unwrap().swimlanes = vec![alpha_id.clone(), beta_id.clone()];
 
-        app.search_query = "fix".to_string();
+        app.set_search_query("fix");
         let ctx = app.action_context();
         app.clear_search(&ctx);
 
-        assert!(app.search_query.is_empty());
+        assert!(app.search_query().is_empty());
         let alpha = app.find_project(&alpha_id).unwrap();
-        assert_eq!(alpha.issues_in_column(Column::Todo, "").len(), 2);
+        assert_eq!(alpha.issues_in_column(Column::Todo).len(), 2);
         let beta = app.find_project(&beta_id).unwrap();
-        assert_eq!(beta.issues_in_column(Column::Todo, "").len(), 1);
+        assert_eq!(beta.issues_in_column(Column::Todo).len(), 1);
     }
 
     // ================================================================
@@ -7953,18 +7954,15 @@ mod tests {
         ]);
         app.project_mut().cursor.column = Column::Todo;
         app.project_mut().cursor.rows[0] = 0;
-        app.search_query = "fix".to_string();
-        let q = app.search_query.clone();
-        app.project_mut().clamp_all_rows(&q);
+        app.set_search_query("fix");
+        app.project_mut().clamp_all_rows();
 
         // Only 2 "fix" results, move down once
-        let q = app.search_query.clone();
-        app.project_mut().move_selection_down(&q);
+        app.project_mut().move_selection_down();
         assert_eq!(app.project().cursor.rows[0], 1);
 
         // Moving down again should not go past the filtered count
-        let q = app.search_query.clone();
-        app.project_mut().move_selection_down(&q);
+        app.project_mut().move_selection_down();
         assert_eq!(app.project().cursor.rows[0], 1);
     }
 
@@ -7976,14 +7974,184 @@ mod tests {
             test_issue_titled("bork-3", "Fix crash", Column::Todo),
         ]);
         app.project_mut().cursor.column = Column::Todo;
-        app.search_query = "fix".to_string();
-        let q = app.search_query.clone();
-        app.project_mut().scroll_to_bottom(&q);
+        app.set_search_query("fix");
+        app.project_mut().scroll_to_bottom();
         assert_eq!(
             app.project().cursor.rows[0],
             1,
             "should scroll to last filtered item (index 1 of 2 fix results)"
         );
+    }
+
+    /// Three cards in To Do, of which the first and last match "fix", with
+    /// the search on and the cursor on the last match.
+    fn app_searching_fix_on_the_last_match() -> App {
+        let mut app = test_app(vec![
+            test_issue_titled("bork-1", "Fix login", Column::Todo),
+            test_issue_titled("bork-2", "Add feature", Column::Todo),
+            test_issue_titled("bork-3", "Fix crash", Column::Todo),
+        ]);
+        app.set_search_query("fix");
+        app.project_mut().cursor.place(Column::Todo, 1);
+        app
+    }
+
+    fn shown_ids(project: &Project, column: Column) -> Vec<&str> {
+        project
+            .issues_in_column(column)
+            .iter()
+            .map(|(_, issue)| issue.id.as_str())
+            .collect()
+    }
+
+    fn selected_id(app: &App) -> Option<&str> {
+        app.project().selected_issue().map(|i| i.id.as_str())
+    }
+
+    #[test]
+    fn moving_a_card_under_a_search_moves_the_one_under_the_cursor() {
+        let mut app = app_searching_fix_on_the_last_match();
+        assert_eq!(selected_id(&app), Some("bork-3"));
+
+        assert_eq!(app.project_mut().move_issue_right(), 1);
+
+        let project = app.project();
+        assert_eq!(shown_ids(project, Column::Todo), ["bork-1"]);
+        assert_eq!(shown_ids(project, Column::InProgress), ["bork-3"]);
+        assert_eq!(project.issues[1].column, Column::Todo, "hidden card stays");
+    }
+
+    #[test]
+    fn reordering_under_a_search_swaps_with_the_shown_neighbour() {
+        let mut app = app_searching_fix_on_the_last_match();
+
+        app.project_mut().move_issue_up();
+
+        assert_eq!(shown_ids(app.project(), Column::Todo), ["bork-3", "bork-1"]);
+        assert_eq!(selected_id(&app), Some("bork-3"));
+    }
+
+    #[test]
+    fn marking_under_a_search_marks_the_card_under_the_cursor() {
+        let mut app = app_searching_fix_on_the_last_match();
+
+        app.project_mut().toggle_mark();
+
+        let marked: Vec<&String> = app.project().marked_issues.iter().collect();
+        assert_eq!(marked, ["bork-3"]);
+    }
+
+    #[test]
+    fn a_new_card_that_matches_the_search_gets_the_cursor() {
+        let mut app = app_searching_fix_on_the_last_match();
+
+        app.project_mut()
+            .add_issue(test_issue_titled("bork-4", "Fix typo", Column::Todo));
+
+        assert_eq!(selected_id(&app), Some("bork-4"));
+    }
+
+    #[test]
+    fn a_new_card_the_search_hides_leaves_the_cursor_on_a_shown_card() {
+        let mut app = app_searching_fix_on_the_last_match();
+
+        app.project_mut()
+            .add_issue(test_issue_titled("bork-4", "Add docs", Column::Todo));
+
+        assert_eq!(selected_id(&app), Some("bork-3"));
+    }
+
+    #[test]
+    fn a_new_card_the_search_hides_is_selected_once_the_search_is_cleared() {
+        let mut app = test_app(vec![test_issue_titled(
+            "bork-1",
+            "Fix login",
+            Column::InProgress,
+        )]);
+        app.set_search_query("fix");
+        app.project_mut().cursor.place(Column::InProgress, 0);
+
+        app.project_mut()
+            .add_issue(test_issue_titled("bork-2", "Add docs", Column::Todo));
+        assert_eq!(selected_id(&app), None);
+
+        let ctx = app.action_context();
+        app.clear_search(&ctx);
+        assert_eq!(selected_id(&app), Some("bork-2"));
+    }
+
+    #[test]
+    fn an_outside_change_keeps_the_cursor_on_a_card_the_search_shows() {
+        let mut app = app_searching_fix_on_the_last_match();
+        let mut file_state = app.project().to_state();
+        file_state.issues.retain(|issue| issue.id != "bork-3");
+
+        app.project_mut().merge_external_state(file_state);
+
+        assert_eq!(shown_ids(app.project(), Column::Todo), ["bork-1"]);
+        assert_eq!(selected_id(&app), Some("bork-1"));
+    }
+
+    #[test]
+    fn a_project_added_during_a_search_is_searched_too() {
+        let mut app = test_app(vec![]);
+        app.set_search_query("fix");
+
+        app.add_background_project(
+            test_config_named("beta"),
+            AppState {
+                issues: vec![
+                    test_issue_titled("beta-1", "Fix crash", Column::Todo),
+                    test_issue_titled("beta-2", "Dark mode", Column::Todo),
+                ],
+                ..AppState::default()
+            },
+        );
+
+        assert_eq!(shown_ids(&app.projects[1], Column::Todo), ["beta-1"]);
+    }
+
+    #[test]
+    fn search_and_the_other_filters_narrow_the_board_together() {
+        let mut linked = linked_issue("bork-1", &["bork-2"]);
+        linked.title = "Fix login".into();
+        let mut other = linked_issue("bork-2", &["bork-1"]);
+        other.title = "Add feature".into();
+        let mut app = test_app(vec![
+            linked,
+            other,
+            test_issue_titled("bork-3", "Fix crash", Column::Todo),
+        ]);
+
+        app.project_mut().filter.linked_to = Some("bork-1".into());
+        assert_eq!(shown_ids(app.project(), Column::Todo), ["bork-1", "bork-2"]);
+
+        app.set_search_query("fix");
+        assert_eq!(shown_ids(app.project(), Column::Todo), ["bork-1"]);
+    }
+
+    #[test]
+    fn search_matches_pr_and_stack_numbers() {
+        let mut with_pr = test_issue_titled("bork-1", "Some task", Column::Todo);
+        with_pr.github_pr_links.push(crate::types::LinkedGithubPr {
+            number: 412,
+            imported: false,
+            import_source: None,
+        });
+        let mut with_stack = test_issue_titled("bork-2", "Other task", Column::Todo);
+        with_stack.github_stack = Some(77);
+        let mut app = test_app(vec![with_pr, with_stack]);
+
+        for (query, expected) in [
+            ("#412", vec!["bork-1"]),
+            ("412", vec!["bork-1"]),
+            ("stack #77", vec!["bork-2"]),
+            ("STACK #77", vec!["bork-2"]),
+            ("#9", vec![]),
+        ] {
+            app.set_search_query(query);
+            assert_eq!(shown_ids(app.project(), Column::Todo), expected, "{query}");
+        }
     }
 
     // ================================================================
@@ -8365,12 +8533,12 @@ mod tests {
         app.focused_swimlane = 0;
         let ctx = app.action_context();
         app.search_push_char('x', &ctx);
-        assert_eq!(app.search_query, "x");
+        assert_eq!(app.search_query(), "x");
 
         app.focused_swimlane = 1;
         let ctx = app.action_context();
         app.search_push_char('y', &ctx);
-        assert_eq!(app.search_query, "xy");
+        assert_eq!(app.search_query(), "xy");
     }
 
     #[test]
@@ -8872,14 +9040,14 @@ mod tests {
         assert_eq!(project.issues.len(), 3);
         assert_eq!(project.cursor.column, Column::CodeReview);
         assert_eq!(project.cursor.rows[Column::CodeReview.index()], 1);
-        assert_eq!(project.selected_issue("").map(|i| i.id.as_str()), Some("c"));
+        assert_eq!(project.selected_issue().map(|i| i.id.as_str()), Some("c"));
         assert!(project.state_dirty);
     }
 
     #[test]
     fn add_issue_keeps_the_cursor_when_a_filter_hides_the_column() {
         let mut project = test_project(vec![test_issue("a", Column::Todo)]);
-        project.link_filter = Some("a".into());
+        project.filter.linked_to = Some("a".into());
 
         project.add_issue(test_issue("b", Column::CodeReview));
 
@@ -9434,10 +9602,13 @@ mod tests {
         let ctx = app.action_context();
 
         app.toggle_link_filter(&ctx);
-        assert_eq!(app.active_project().link_filter.as_deref(), Some("bork-1"));
+        assert_eq!(
+            app.active_project().filter.linked_to.as_deref(),
+            Some("bork-1")
+        );
 
         app.toggle_link_filter(&ctx);
-        assert!(app.active_project().link_filter.is_none());
+        assert!(app.active_project().filter.linked_to.is_none());
     }
 
     #[test]
@@ -9446,7 +9617,7 @@ mod tests {
         let ctx = app.action_context();
 
         app.toggle_link_filter(&ctx);
-        assert!(app.active_project().link_filter.is_none());
+        assert!(app.active_project().filter.linked_to.is_none());
         assert!(app.message().is_some());
     }
 
@@ -9460,7 +9631,7 @@ mod tests {
         ]);
         let ctx = app.action_context();
         app.context_project_mut(&ctx).cursor.rows[Column::Todo.index()] = 3;
-        let selected = |app: &App| app.active_project().selected_issue("").unwrap().id.clone();
+        let selected = |app: &App| app.active_project().selected_issue().unwrap().id.clone();
         assert_eq!(selected(&app), "bork-4");
 
         app.toggle_link_filter(&ctx);
@@ -9470,7 +9641,7 @@ mod tests {
         assert_eq!(selected(&app), "bork-2");
 
         app.toggle_link_filter(&ctx);
-        assert!(app.active_project().link_filter.is_none());
+        assert!(app.active_project().filter.linked_to.is_none());
         assert_eq!(selected(&app), "bork-2");
     }
 
@@ -9484,7 +9655,7 @@ mod tests {
         let ctx = app.action_context();
         app.toggle_link_filter(&ctx);
 
-        let visible = app.active_project().issues_in_column(Column::Todo, "");
+        let visible = app.active_project().issues_in_column(Column::Todo);
         let ids: Vec<&str> = visible.iter().map(|(_, i)| i.id.as_str()).collect();
         assert!(ids.contains(&"bork-1"));
         assert!(ids.contains(&"bork-2"));
@@ -9499,7 +9670,7 @@ mod tests {
         ]);
         let ctx = app.action_context();
         app.toggle_link_filter(&ctx);
-        assert!(app.active_project().link_filter.is_some());
+        assert!(app.active_project().filter.linked_to.is_some());
 
         // Simulate the anchor being deleted externally (e.g. `bork issue delete`).
         let remaining = vec![linked_issue("bork-2", &[])];
@@ -9509,7 +9680,7 @@ mod tests {
                 ..Default::default()
             });
 
-        assert!(app.active_project().link_filter.is_none());
+        assert!(app.active_project().filter.linked_to.is_none());
     }
 
     #[test]
@@ -9531,7 +9702,10 @@ mod tests {
                 ..Default::default()
             });
 
-        assert_eq!(app.active_project().link_filter.as_deref(), Some("bork-1"));
+        assert_eq!(
+            app.active_project().filter.linked_to.as_deref(),
+            Some("bork-1")
+        );
     }
 
     #[test]

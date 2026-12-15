@@ -25,7 +25,6 @@ pub struct CardContext<'a> {
     pub pr: Option<&'a PrStatus>,
     pub project: &'a Project,
     pub ports: Option<&'a Vec<u16>>,
-    pub search_query: &'a str,
 }
 
 pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: CardSize) {
@@ -55,7 +54,7 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
         &id_text,
         (area.width as usize).saturating_sub(Span::raw(type_label).width() + 3),
     );
-    let mut title = highlight_spans(&id_text, ctx.search_query, title_style);
+    let mut title = highlight_spans(&id_text, ctx.project.filter.query(), title_style);
     if !type_label.is_empty() {
         title.push(Span::styled(type_label, type_style));
     }
@@ -74,7 +73,11 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
     let max_width = inner.width as usize;
 
     let title_text = styles::truncate(&ctx.issue.title, max_width);
-    let title_line = Line::from(highlight_spans(&title_text, ctx.search_query, title_style));
+    let title_line = Line::from(highlight_spans(
+        &title_text,
+        ctx.project.filter.query(),
+        title_style,
+    ));
 
     let compact = card_size == CardSize::Medium;
     let pr_row_limit = if compact {
