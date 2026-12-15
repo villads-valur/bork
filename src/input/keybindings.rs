@@ -136,6 +136,7 @@ fn map_normal_key(key: KeyEvent) -> Action {
         KeyCode::Char('I') => Action::OpenLinearPicker,
 
         KeyCode::Char('f') => Action::ToggleLinkFilter,
+        KeyCode::Char('z') => Action::ToggleRollUp,
         KeyCode::Char('!') => Action::ToggleAttentionFilter,
         KeyCode::Char('Z') => Action::ToggleCollapseDone,
         KeyCode::Char('c') => Action::OpenLinkPicker,
@@ -474,6 +475,10 @@ mod tests {
     #[test]
     fn normal_links() {
         assert_eq!(
+            map_normal_key(key(KeyCode::Char('z'))),
+            Action::ToggleRollUp
+        );
+        assert_eq!(
             map_normal_key(key(KeyCode::Char('f'))),
             Action::ToggleLinkFilter
         );
@@ -534,7 +539,7 @@ mod tests {
 
     #[test]
     fn normal_noop() {
-        assert_eq!(map_normal_key(key(KeyCode::Char('z'))), Action::Noop);
+        assert_eq!(map_normal_key(key(KeyCode::Char('y'))), Action::Noop);
         assert_eq!(map_normal_key(key(KeyCode::F(1))), Action::Noop);
         assert_eq!(map_normal_key(ctrl('x')), Action::Noop);
     }

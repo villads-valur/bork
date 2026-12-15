@@ -855,6 +855,13 @@ fn handle_normal(
             app.toggle_link_filter(ctx);
             PostAction::None
         }
+        Action::ToggleRollUp => {
+            match app.context_project_mut(ctx).toggle_roll_up() {
+                Ok(message) => app.set_message(message),
+                Err(reason) => app.set_warning(reason),
+            }
+            PostAction::None
+        }
         Action::ToggleAttentionFilter => {
             app.toggle_attention_filter();
             PostAction::None
@@ -1933,6 +1940,7 @@ fn toggle_selected_link(app: &mut App, ctx: &ActionContext) {
     };
     let link = !anchor.is_linked_to(&candidate_id);
     if crate::ops::set_linked(&mut project.issues, &anchor_id, &candidate_id, link).is_ok() {
+        project.drop_marks_hidden_by_roll_up();
         project.mark_dirty();
     }
 }
