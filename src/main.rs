@@ -2473,28 +2473,12 @@ fn drain_project_workers(
             continue;
         }
         pr_data_changed = true;
-
-        // Rewrite imported issue titles from the fresh PR titles.
-        let pr_titles: Vec<(u32, String)> = project
-            .live
-            .pr_statuses
-            .values()
-            .chain(project.live.review_requested_prs.iter())
-            .map(|pr| (pr.number, pr.title.clone()))
-            .collect();
-        for issue in &mut project.issues {
-            if let Some(pr_num) = issue.pr_number {
-                if issue.pr_imported {
-                    if let Some((_, title)) = pr_titles.iter().find(|(n, _)| *n == pr_num) {
-                        issue.title = title.clone();
-                    }
-                }
-            }
-        }
     }
 
-    // --- Auto-import open PRs as issues (only when new PR data arrived) ---
+    // --- Retitle imported cards and auto-import open PRs as issues (only
+    // when new PR data arrived) ---
     if pr_data_changed {
+        project.refresh_imported_pr_titles();
         let stack_changed = project.sync_stack_reviews(protected_imports);
         let reconciled = project.reconcile_stack_imports(&refreshed_stacks, protected_imports);
         let (changed, msg) = project.sync_prs_as_issues();
@@ -3968,6 +3952,64 @@ mod tests {
     fn saved_issue_ids(project_root: &Path) -> Vec<String> {
         let state = config::load_state(project_root);
         state.issues.into_iter().map(|issue| issue.id).collect()
+    }
+
+    /// A board's workers with no pollers behind them: the test sends the PR
+    /// polls itself.
+    fn workers_fed_by_test(
+        project: &Project,
+    ) -> (ProjectWorkers, mpsc::Sender<github_poll::Snapshot>) {
+        let (_, session_rx) = mpsc::channel();
+        let (session_wake_tx, _) = mpsc::channel();
+        let (_, git_rx) = mpsc::channel();
+        let (git_wake_tx, _) = mpsc::channel();
+        let (pr_tx, pr_rx) = mpsc::channel();
+        let (pr_wake_tx, _) = mpsc::channel();
+        let workers = ProjectWorkers {
+            session_rx,
+            session_wake_tx,
+            git_rx,
+            git_wake_tx,
+            git_classes: Arc::new(Mutex::new(project.worktree_poll_classes())),
+            pr_rx,
+            pr_wake_tx,
+            linked_prs: Arc::new(Mutex::new(github_poll::Targets::for_project(project))),
+        };
+        (workers, pr_tx)
+    }
+
+    #[test]
+    fn a_pr_poll_retitles_the_card_imported_from_a_renamed_pr() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut project = Project::new(
+            config_rooted_at(dir.path()),
+            config::AppState {
+                issues: vec![types::Issue {
+                    github_pr_links: vec![types::LinkedGithubPr {
+                        number: 7,
+                        imported: true,
+                        import_source: Some(types::PrImportSource::Authored),
+                    }],
+                    ..test_support::test_issue_titled("bork-1", "Old PR title", Column::CodeReview)
+                }],
+                ..Default::default()
+            },
+        );
+        let (workers, pr_tx) = workers_fed_by_test(&project);
+        let mut renamed = test_support::test_pr(7, "feature/login");
+        renamed.title = "New PR title".into();
+        pr_tx
+            .send(github_poll::Snapshot {
+                prs_by_number: HashMap::from([(7, renamed)]),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let outcome = drain_project_workers(&mut project, &workers, 1_000, false, &HashSet::new());
+
+        assert_eq!(project.issues[0].title, "New PR title");
+        assert!(project.state_dirty, "the new title must be saved");
+        assert!(outcome.needs_redraw);
     }
 
     #[test]

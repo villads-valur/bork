@@ -1448,6 +1448,29 @@ impl Project {
         removable.len()
     }
 
+    /// Retitles the cards imported from a PR whose title changed on GitHub
+    /// (the rule is `Issue::follow_imported_pr_title`). Marks the board
+    /// dirty and returns true when a title changed.
+    pub fn refresh_imported_pr_titles(&mut self) -> bool {
+        let fresh_titles: Vec<(usize, String)> = self
+            .issues
+            .iter()
+            .enumerate()
+            .filter_map(|(index, issue)| {
+                let pr = self.pr_by_number(issue.imported_pr_number()?)?;
+                (pr.title != issue.title).then(|| (index, pr.title.clone()))
+            })
+            .collect();
+        let mut changed = false;
+        for (index, title) in fresh_titles {
+            changed |= self.issues[index].follow_imported_pr_title(&title);
+        }
+        if changed {
+            self.mark_dirty();
+        }
+        changed
+    }
+
     pub fn sync_prs_as_issues(&mut self) -> (bool, Option<String>) {
         if !self.live.pr_poll_done {
             return (false, None);
@@ -3543,7 +3566,7 @@ mod tests {
 
     use super::*;
     use crate::test_support::{
-        test_app, test_config, test_config_named, test_issue, test_issue_titled,
+        test_app, test_config, test_config_named, test_issue, test_issue_titled, test_pr,
     };
     use crate::types::{AgentKind, IssueKind, MergeQueueState, PrState, PrStatus};
 
@@ -3616,28 +3639,6 @@ mod tests {
     fn searched<'a>(app: &'a mut App, column: Column, query: &str) -> Vec<(usize, &'a Issue)> {
         app.set_search_query(query);
         app.project().issues_in_column(column)
-    }
-
-    fn test_pr(number: u32, branch: &str) -> PrStatus {
-        PrStatus {
-            number,
-            title: format!("PR #{}", number),
-            url: format!("https://github.com/test/repo/pull/{}", number),
-            author: "testuser".into(),
-            state: PrState::Open,
-            is_draft: false,
-            checks: Some(crate::types::ChecksStatus::Success),
-            review: Some(crate::types::ReviewDecision::Approved),
-            additions: 10,
-            deletions: 5,
-            head_branch: branch.into(),
-            is_cross_repository: false,
-            merge_blocker: None,
-            merge_queue: None,
-            unresolved_threads: 0,
-            unresolved_threads_by_you: 0,
-            updated_at: String::new(),
-        }
     }
 
     fn issue_linked_to_pr(id: &str, number: u32, source: Option<PrImportSource>) -> Issue {
@@ -5616,6 +5617,101 @@ mod tests {
         issue.agent_mode = issue.agent_mode.toggle();
 
         assert!(!issue.is_untouched_pr_import());
+    }
+
+    /// A board whose only card was auto-imported from PR 7, with the PR
+    /// since renamed on GitHub.
+    fn board_with_renamed_imported_pr() -> App {
+        let mut app = test_app(vec![]);
+        let live = &mut app.project_mut().live;
+        live.user_prs = vec![test_pr(7, "feature/login")];
+        live.pr_poll_done = true;
+        assert!(app.project_mut().sync_prs_as_issues().0);
+        assert_eq!(app.project().issues[0].title, "PR #7");
+        app.project_mut().state_dirty = false;
+        app.project_mut().live.user_prs[0].title = "Fix the login redirect".into();
+        app
+    }
+
+    #[test]
+    fn imported_card_takes_the_new_title_of_its_pr() {
+        let mut app = board_with_renamed_imported_pr();
+
+        assert!(app.project_mut().refresh_imported_pr_titles());
+
+        let project = app.project();
+        assert_eq!(project.issues[0].title, "Fix the login redirect");
+        assert!(project.state_dirty);
+        // Still the card bork imported, so a stack can absorb it later.
+        assert!(project.issues[0].is_untouched_pr_import());
+    }
+
+    #[test]
+    fn imported_card_with_an_unchanged_pr_title_is_left_alone() {
+        let mut app = board_with_renamed_imported_pr();
+        app.project_mut().live.user_prs[0].title = "PR #7".into();
+
+        assert!(!app.project_mut().refresh_imported_pr_titles());
+        assert!(!app.project().state_dirty);
+    }
+
+    #[test]
+    fn imported_card_with_a_hand_edited_title_keeps_it() {
+        let mut app = board_with_renamed_imported_pr();
+        app.project_mut().issues[0].title = "Login bug (mine)".into();
+
+        assert!(!app.project_mut().refresh_imported_pr_titles());
+
+        assert_eq!(app.project().issues[0].title, "Login bug (mine)");
+        assert!(!app.project().state_dirty);
+    }
+
+    #[test]
+    fn card_imported_from_the_picker_follows_its_pr() {
+        let mut app = test_app(vec![issue_linked_to_pr(
+            "bork-1",
+            7,
+            Some(PrImportSource::Authored),
+        )]);
+        let mut pr = test_pr(7, "feature/login");
+        pr.title = "Fix the login redirect".into();
+        app.project_mut().live.pr_statuses_by_number.insert(7, pr);
+
+        assert!(app.project_mut().refresh_imported_pr_titles());
+
+        assert_eq!(app.project().issues[0].title, "Fix the login redirect");
+    }
+
+    #[test]
+    fn card_the_user_created_keeps_its_title_when_a_pr_is_attached() {
+        let mut app = test_app(vec![issue_linked_to_pr("bork-1", 7, None)]);
+        let live = &mut app.project_mut().live;
+        live.pr_statuses_by_number
+            .insert(7, test_pr(7, "feature/login"));
+
+        assert!(!app.project_mut().refresh_imported_pr_titles());
+
+        assert_eq!(app.project().issues[0].title, "Test issue bork-1");
+    }
+
+    #[test]
+    fn card_with_several_prs_follows_the_one_it_was_imported_from() {
+        let mut issue = issue_linked_to_pr("bork-1", 8, None);
+        issue.github_pr_links.push(LinkedGithubPr {
+            number: 7,
+            imported: true,
+            import_source: Some(PrImportSource::Authored),
+        });
+        let mut app = test_app(vec![issue]);
+        let live = &mut app.project_mut().live;
+        live.pr_statuses_by_number
+            .insert(7, test_pr(7, "feature/login"));
+        live.pr_statuses_by_number
+            .insert(8, test_pr(8, "feature/follow-up"));
+
+        assert!(app.project_mut().refresh_imported_pr_titles());
+
+        assert_eq!(app.project().issues[0].title, "PR #7");
     }
 
     #[test]

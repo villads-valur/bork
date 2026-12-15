@@ -958,6 +958,35 @@ impl Issue {
                 .is_some_and(|import| self.github_stack == Some(import.stack_number))
     }
 
+    /// The PR this card was imported from. A PR attached to a card the user
+    /// created is never one, however many PRs the card links.
+    pub fn imported_pr_number(&self) -> Option<u32> {
+        self.github_pr_links
+            .iter()
+            .find(|link| link.imported)
+            .map(|link| link.number)
+    }
+
+    /// Takes the current title of the PR this card was imported from, and
+    /// returns whether the card's title changed. A title the user edited
+    /// stays, like the rest of an edited import: the import baseline holds
+    /// the title bork gave the card, so it moves with the PR's. A card with
+    /// no baseline (imported from the picker, or before baselines existed)
+    /// has no record of an edit and follows the PR.
+    pub fn follow_imported_pr_title(&mut self, pr_title: &str) -> bool {
+        if self.title == pr_title {
+            return false;
+        }
+        if let Some(baseline) = &mut self.pr_import_baseline {
+            if self.title != baseline.title {
+                return false;
+            }
+            baseline.title = pr_title.to_string();
+        }
+        self.title = pr_title.to_string();
+        true
+    }
+
     pub fn primary_pr_import_source(&self) -> Option<PrImportSource> {
         if self
             .stack_review_import
