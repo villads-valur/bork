@@ -6426,12 +6426,7 @@ mod tests {
         // Legacy issues in Done without done_at should get backfilled on App::new
         let mut issue = test_issue("bork-1", Column::Done);
         issue.done_at = None;
-        let state = AppState {
-            last_prune_at: None,
-            deleted_issues: Vec::new(),
-            issues: vec![issue],
-        };
-        let app = App::new(test_config(), state);
+        let app = test_app(vec![issue]);
         assert!(
             app.project().issues[0].done_at.is_some(),
             "Done issue with no done_at should be backfilled on startup"
@@ -6442,12 +6437,7 @@ mod tests {
     fn backfill_does_not_overwrite_existing_done_at() {
         let mut issue = test_issue("bork-1", Column::Done);
         issue.done_at = Some(1000);
-        let state = AppState {
-            last_prune_at: None,
-            deleted_issues: Vec::new(),
-            issues: vec![issue],
-        };
-        let app = App::new(test_config(), state);
+        let app = test_app(vec![issue]);
         assert_eq!(app.project().issues[0].done_at, Some(1000));
     }
 
@@ -6455,12 +6445,7 @@ mod tests {
     fn backfill_skips_non_done_issues() {
         let mut issue = test_issue("bork-1", Column::Todo);
         issue.done_at = None;
-        let state = AppState {
-            last_prune_at: None,
-            deleted_issues: Vec::new(),
-            issues: vec![issue],
-        };
-        let app = App::new(test_config(), state);
+        let app = test_app(vec![issue]);
         assert_eq!(app.project().issues[0].done_at, None);
     }
 

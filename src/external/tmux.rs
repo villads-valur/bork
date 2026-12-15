@@ -616,12 +616,12 @@ pub(super) fn capture_pane(target: &str) -> String {
 /// Kills a test's session when dropped, so a failed assertion doesn't leave
 /// it on the test server.
 #[cfg(test)]
-pub(super) struct KillOnDrop<S: AsRef<str>>(pub S);
+pub(super) struct KillOnDrop<'a>(pub &'a str);
 
 #[cfg(test)]
-impl<S: AsRef<str>> Drop for KillOnDrop<S> {
+impl Drop for KillOnDrop<'_> {
     fn drop(&mut self) {
-        let _ = kill_session(self.0.as_ref());
+        let _ = kill_session(self.0);
     }
 }
 

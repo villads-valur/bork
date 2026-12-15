@@ -51,7 +51,7 @@ const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// (a tmux pane, a spawned command). Panics after `WAIT_TIMEOUT`, naming
 /// what it waited for, so a wait that never comes true fails right here
 /// instead of in a later assertion.
-pub fn wait_until(waiting_for: impl Fn() -> String, mut condition: impl FnMut() -> bool) {
+pub fn wait_until(waiting_for: impl Fn() -> String, condition: impl Fn() -> bool) {
     let deadline = Instant::now() + WAIT_TIMEOUT;
     while !condition() {
         assert!(

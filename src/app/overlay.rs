@@ -153,7 +153,7 @@ impl App {
     }
 
     /// Put a test's app in a state no `open_*` method builds from a plain
-    /// fixture (a dialog with chosen fields, a filled prune list).
+    /// fixture, like a prune list without worktrees on disk.
     #[cfg(test)]
     pub fn set_overlay(&mut self, overlay: Overlay) {
         self.overlay = overlay;

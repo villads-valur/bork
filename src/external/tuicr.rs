@@ -421,8 +421,6 @@ mod tests {
     /// starting: it waits for `release_slow_shells` and a little longer,
     /// then becomes `/bin/sh`.
     struct FakeTuicrSession {
-        /// Before `_dir`, so the session dies before its files go.
-        _cleanup: KillOnDrop<String>,
         name: String,
         log: PathBuf,
         release: PathBuf,
@@ -502,7 +500,6 @@ fn main() {
             );
             tmux::set_options(&name, &[("default-command", &default_command)]);
             Self {
-                _cleanup: KillOnDrop(name.clone()),
                 name,
                 log,
                 release,
@@ -569,6 +566,12 @@ fn main() {
 
         fn release_slow_shells(&self) {
             std::fs::write(&self.release, "").unwrap();
+        }
+    }
+
+    impl Drop for FakeTuicrSession {
+        fn drop(&mut self) {
+            let _ = tmux::kill_session(&self.name);
         }
     }
 
