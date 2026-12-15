@@ -121,9 +121,11 @@ pub fn register_project(name: &str, path: &Path) -> anyhow::Result<()> {
     save_global_config(&config)
 }
 
-/// Whether a project at `path` is in the registry.
-pub fn is_registered(path: &Path) -> bool {
-    has_path(&load_global_config(), &normalize_path(path))
+/// Whether the registry already has a project at `path` or one called
+/// `name` (a registered project that was moved keeps its name).
+pub fn knows_project(name: &str, path: &Path) -> bool {
+    let config = load_global_config();
+    has_path(&config, &normalize_path(path)) || config.projects.iter().any(|e| e.name == name)
 }
 
 fn has_path(config: &GlobalConfig, canonical: &Path) -> bool {

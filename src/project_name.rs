@@ -5,6 +5,8 @@
 //! to be valid in all of them. Projects that are already registered are
 //! never checked: a name that predates this rule keeps working as it did.
 
+use std::path::Path;
+
 const ALLOWED: &str = "letters, digits, '-' and '_', starting with a letter or digit";
 
 /// Check a name before a project is created or first registered under it.
@@ -24,6 +26,16 @@ pub fn validate(name: &str) -> Result<(), String> {
          git branches, tmux sessions and folder names. Use {ALLOWED}, for example '{}'.",
         suggest(name)
     ))
+}
+
+/// [`validate`] for a project that exists on disk and is about to be
+/// registered. One the registry already has, by path or by name (it was
+/// moved), passes whatever it is called.
+pub fn validate_unregistered(name: &str, project_root: &Path) -> Result<(), String> {
+    if crate::global_config::knows_project(name, project_root) {
+        return Ok(());
+    }
+    validate(name)
 }
 
 fn is_valid(name: &str) -> bool {
@@ -87,6 +99,29 @@ mod tests {
             );
             assert_eq!(validate(suggestion), Ok(()), "{suggestion}");
         }
+    }
+
+    #[test]
+    fn a_project_the_registry_knows_keeps_its_name_also_after_a_move() {
+        let home = tempfile::tempdir().unwrap();
+        let old_place = tempfile::tempdir().unwrap();
+        let new_place = tempfile::tempdir().unwrap();
+        crate::global_config::with_test_config_home(home.path(), || {
+            let unknown = validate_unregistered("my project", old_place.path());
+            assert!(unknown.is_err());
+
+            crate::global_config::register_project("my project", old_place.path()).unwrap();
+
+            assert_eq!(
+                validate_unregistered("my project", old_place.path()),
+                Ok(())
+            );
+            assert_eq!(
+                validate_unregistered("my project", new_place.path()),
+                Ok(())
+            );
+            assert!(validate_unregistered("other project", new_place.path()).is_err());
+        });
     }
 
     #[test]

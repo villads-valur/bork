@@ -1524,14 +1524,14 @@ fn run_project_command(command: ProjectCommand) -> anyhow::Result<()> {
                 );
             }
             let config = config::load_config_from(&target);
-            if !global_config::is_registered(&target) {
-                project_name::validate(&config.project_name).map_err(|error| {
+            project_name::validate_unregistered(&config.project_name, &target).map_err(
+                |error| {
                     anyhow::anyhow!(
                         "{error} Set project_name in {} and try again.",
                         config::config_path(&target).display()
                     )
-                })?;
-            }
+                },
+            )?;
             global_config::register_project(&config.project_name, &target)?;
             println!(
                 "Registered project '{}' at {}",
@@ -2787,7 +2787,18 @@ fn startup_project() -> anyhow::Result<(config::AppConfig, config::AppState)> {
 /// for the sidebar.
 fn load_registered_projects(app: &mut App) {
     let current_root = app.project().config.project_root.clone();
-    let _ = global_config::register_if_absent(&app.project().config.project_name, &current_root);
+    let name = app.project().config.project_name.clone();
+    // The board still opens: the project exists and renaming it changes
+    // its issue ids, so that stays the user's call.
+    if let Err(error) = project_name::validate_unregistered(&name, &current_root) {
+        let warning = format!(
+            "{error} Worktrees and sessions won't work until project_name in .bork/config.toml is changed."
+        );
+        // Another startup message can replace the status bar's.
+        config::append_error_log(&current_root, std::slice::from_ref(&warning));
+        app.set_warning(warning);
+    }
+    let _ = global_config::register_if_absent(&name, &current_root);
     let current_canonical =
         std::fs::canonicalize(&current_root).unwrap_or_else(|_| current_root.clone());
     let registry = global_config::list_projects();
