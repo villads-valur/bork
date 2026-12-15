@@ -232,6 +232,40 @@ mod tests {
     }
 
     #[test]
+    fn a_search_draws_only_the_matching_cards_and_counts_them() {
+        use crate::test_support::test_issue_titled;
+        let state = AppState {
+            issues: vec![
+                test_issue_titled("bork-1", "Fix login", Column::Todo),
+                test_issue_titled("bork-2", "Add feature", Column::Todo),
+                test_issue_titled("bork-3", "Fix crash", Column::Todo),
+            ],
+            ..AppState::default()
+        };
+        let mut app = App::new(test_config(), state);
+        app.set_search_query("fix");
+
+        let rows = crate::ui::test_screen(160, 30, |frame| {
+            render_board(
+                frame,
+                app.project(),
+                &app,
+                frame.area(),
+                CardSize::Full,
+                true,
+            )
+        });
+        let screen = rows.join("\n");
+
+        assert!(screen.contains("bork-1"), "{screen}");
+        assert!(screen.contains("bork-3"), "{screen}");
+        assert!(!screen.contains("bork-2"), "{screen}");
+        let shown = app.project().issues_in_column(Column::Todo).len();
+        assert_eq!(shown, 2);
+        assert!(screen.contains("(2)"), "{screen}");
+    }
+
+    #[test]
     fn selected_card_stays_visible_when_cards_fill_the_column_exactly() {
         // Inner height 28 fits exactly four full cards.
         let rows = column_rows(6, 4, 30);

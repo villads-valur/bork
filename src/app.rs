@@ -7845,6 +7845,162 @@ mod tests {
         );
     }
 
+    /// Three cards in To Do, of which the first and last match "fix", with
+    /// the search on and the cursor on the last match.
+    fn app_searching_fix_on_the_last_match() -> App {
+        let mut app = test_app(vec![
+            test_issue_titled("bork-1", "Fix login", Column::Todo),
+            test_issue_titled("bork-2", "Add feature", Column::Todo),
+            test_issue_titled("bork-3", "Fix crash", Column::Todo),
+        ]);
+        app.set_search_query("fix");
+        app.project_mut().cursor.place(Column::Todo, 1);
+        app
+    }
+
+    fn shown_ids(project: &Project, column: Column) -> Vec<&str> {
+        project
+            .issues_in_column(column)
+            .iter()
+            .map(|(_, issue)| issue.id.as_str())
+            .collect()
+    }
+
+    fn selected_id(app: &App) -> Option<&str> {
+        app.project().selected_issue().map(|i| i.id.as_str())
+    }
+
+    #[test]
+    fn moving_a_card_under_a_search_moves_the_one_under_the_cursor() {
+        let mut app = app_searching_fix_on_the_last_match();
+        assert_eq!(selected_id(&app), Some("bork-3"));
+
+        assert_eq!(app.project_mut().move_issue_right(), 1);
+
+        let project = app.project();
+        assert_eq!(shown_ids(project, Column::Todo), ["bork-1"]);
+        assert_eq!(shown_ids(project, Column::InProgress), ["bork-3"]);
+        assert_eq!(project.issues[1].column, Column::Todo, "hidden card stays");
+    }
+
+    #[test]
+    fn reordering_under_a_search_swaps_with_the_shown_neighbour() {
+        let mut app = app_searching_fix_on_the_last_match();
+
+        app.project_mut().move_issue_up();
+
+        assert_eq!(shown_ids(app.project(), Column::Todo), ["bork-3", "bork-1"]);
+        assert_eq!(selected_id(&app), Some("bork-3"));
+    }
+
+    #[test]
+    fn marking_under_a_search_marks_the_card_under_the_cursor() {
+        let mut app = app_searching_fix_on_the_last_match();
+
+        app.project_mut().toggle_mark();
+
+        let marked: Vec<&String> = app.project().marked_issues.iter().collect();
+        assert_eq!(marked, ["bork-3"]);
+    }
+
+    #[test]
+    fn a_new_card_that_matches_the_search_gets_the_cursor() {
+        let mut app = app_searching_fix_on_the_last_match();
+
+        app.project_mut()
+            .add_issue(test_issue_titled("bork-4", "Fix typo", Column::Todo));
+
+        assert_eq!(selected_id(&app), Some("bork-4"));
+    }
+
+    #[test]
+    fn a_new_card_the_search_hides_leaves_the_cursor_on_a_shown_card() {
+        let mut app = app_searching_fix_on_the_last_match();
+
+        app.project_mut()
+            .add_issue(test_issue_titled("bork-4", "Add docs", Column::Todo));
+
+        assert_eq!(selected_id(&app), Some("bork-3"));
+    }
+
+    #[test]
+    fn an_outside_change_keeps_the_cursor_on_a_card_the_search_shows() {
+        let mut app = app_searching_fix_on_the_last_match();
+        let mut file_state = app.project().to_state();
+        file_state.issues.retain(|issue| issue.id != "bork-3");
+
+        app.project_mut().merge_external_state(file_state);
+
+        assert_eq!(shown_ids(app.project(), Column::Todo), ["bork-1"]);
+        assert_eq!(selected_id(&app), Some("bork-1"));
+    }
+
+    #[test]
+    fn a_project_added_during_a_search_is_searched_too() {
+        let mut app = test_app(vec![]);
+        app.set_search_query("fix");
+
+        app.add_background_project(
+            test_config_named("beta"),
+            AppState {
+                issues: vec![
+                    test_issue_titled("beta-1", "Fix crash", Column::Todo),
+                    test_issue_titled("beta-2", "Dark mode", Column::Todo),
+                ],
+                ..AppState::default()
+            },
+        );
+
+        assert_eq!(shown_ids(&app.projects[1], Column::Todo), ["beta-1"]);
+    }
+
+    #[test]
+    fn search_and_the_other_filters_narrow_the_board_together() {
+        let mut linked = test_issue_titled("bork-1", "Fix login", Column::Todo);
+        linked.linked_issues = vec!["bork-2".into()];
+        let mut other = test_issue_titled("bork-2", "Add feature", Column::Todo);
+        other.linked_issues = vec!["bork-1".into()];
+        let mut app = test_app(vec![
+            linked,
+            other,
+            test_issue_titled("bork-3", "Fix crash", Column::Todo),
+        ]);
+
+        app.project_mut().filter.linked_to = Some("bork-1".into());
+        assert_eq!(shown_ids(app.project(), Column::Todo), ["bork-1", "bork-2"]);
+
+        app.set_search_query("fix");
+        assert_eq!(shown_ids(app.project(), Column::Todo), ["bork-1"]);
+    }
+
+    #[test]
+    fn search_matches_pr_and_stack_numbers() {
+        let mut with_pr = test_issue_titled("bork-1", "Some task", Column::Todo);
+        with_pr.github_pr_links.push(crate::types::LinkedGithubPr {
+            number: 412,
+            imported: false,
+            import_source: None,
+        });
+        let mut with_stack = test_issue_titled("bork-2", "Other task", Column::Todo);
+        with_stack.github_stack = Some(77);
+        let mut app = test_app(vec![with_pr, with_stack]);
+
+        let ids = |results: Vec<(usize, &Issue)>| -> Vec<String> {
+            results.iter().map(|(_, i)| i.id.clone()).collect()
+        };
+        assert_eq!(ids(searched(&mut app, Column::Todo, "#412")), ["bork-1"]);
+        assert_eq!(ids(searched(&mut app, Column::Todo, "412")), ["bork-1"]);
+        assert_eq!(
+            ids(searched(&mut app, Column::Todo, "stack #77")),
+            ["bork-2"]
+        );
+        assert_eq!(
+            ids(searched(&mut app, Column::Todo, "STACK #77")),
+            ["bork-2"]
+        );
+        assert!(searched(&mut app, Column::Todo, "#9").is_empty());
+    }
+
     // ================================================================
     // Linear picker
     // ================================================================
