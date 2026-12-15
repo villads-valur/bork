@@ -124,6 +124,47 @@ fn try_flush_project_state(project: &mut Project) -> anyhow::Result<bool> {
     Ok(saved.is_some())
 }
 
+/// Every key's action runs through here. A card created since the last save
+/// is saved first: the save is where it gets its final id (another command
+/// may have taken the one it has), and several keys are handled between
+/// two saves, so the next one could launch, move or undo it under an id
+/// that then names another card.
+fn run_action(
+    app: &mut App,
+    action: input::action::Action,
+    ctx: &app::ActionContext,
+    ch: &handler::ActionChannels<'_>,
+) -> PostAction {
+    use input::action::Action;
+    // Quitting must work while a stuck command holds the lock.
+    if !matches!(action, Action::Quit | Action::Noop) && !save_new_cards(app, ctx) {
+        return PostAction::None;
+    }
+    handler::handle_action(app, action, ctx, ch)
+}
+
+/// False when the action has to wait: another bork command holds the state
+/// lock, and what it writes may take a new card's id. The UI thread never
+/// waits for the lock, so the key is dropped with a warning instead.
+fn save_new_cards(app: &mut App, ctx: &app::ActionContext) -> bool {
+    let project = app.context_project_mut(ctx);
+    // A failing save is already reported and retried by the tick.
+    if !project.has_unsaved_new_issue() || project.save_retry_at.is_some() {
+        return true;
+    }
+    match try_flush_project_state(project) {
+        Ok(true) => {
+            app.report_renumbered_issue();
+            true
+        }
+        Ok(false) => {
+            app.set_warning("Another bork command is writing the board, try again");
+            false
+        }
+        Err(_) => true,
+    }
+}
+
 fn merge_and_save(project: &mut Project) -> anyhow::Result<()> {
     project.merge_external_state_if_changed();
     config::save_state(&project.to_state(), &project.config.project_root)?;
@@ -3049,7 +3090,7 @@ impl Tui {
             reload_tx: &self.reload_tx,
         };
 
-        match handler::handle_action(&mut self.app, action, &ctx, &ch) {
+        match run_action(&mut self.app, action, &ctx, &ch) {
             PostAction::None => {}
             PostAction::OpenTmuxPopup {
                 session_name,
@@ -4260,6 +4301,114 @@ mod tests {
                 app::MessageKind::Warning
             )
         );
+    }
+
+    fn press(app: &mut App, action: input::action::Action) {
+        let (action_tx, _action_rx) = mpsc::channel();
+        let (pr_wake_tx, _pr_rx) = mpsc::channel();
+        let (linear_wake_tx, _linear_rx) = mpsc::channel();
+        let (backup_wake_tx, _backup_rx) = mpsc::channel();
+        let (git_wake_tx, _git_rx) = mpsc::channel();
+        let (reload_tx, _reload_rx) = mpsc::channel();
+        let ch = handler::ActionChannels {
+            action_tx: &action_tx,
+            pr_wake_tx: &pr_wake_tx,
+            linear_wake_tx: &linear_wake_tx,
+            backup_wake_tx: &backup_wake_tx,
+            git_wake_tx: &git_wake_tx,
+            reload_tx: &reload_tx,
+        };
+        let ctx = app.action_context();
+        run_action(app, action, &ctx, &ch);
+    }
+
+    fn cards(project_root: &Path) -> Vec<(String, String, Column)> {
+        let mut cards: Vec<_> = config::load_state(project_root)
+            .issues
+            .into_iter()
+            .map(|issue| (issue.id, issue.title, issue.column))
+            .collect();
+        cards.sort_by(|a, b| a.0.cmp(&b.0));
+        cards
+    }
+
+    /// A board on disk with bork-1 and the TUI on it, with a card the TUI
+    /// just created as bork-2 and a card the CLI then created as bork-2 in
+    /// In Progress.
+    fn app_with_a_new_card_whose_id_the_cli_took(root: &Path) -> App {
+        use input::action::Action;
+        std::fs::create_dir_all(root.join(".bork")).unwrap();
+        std::fs::write(root.join(".bork/config.toml"), "project_name = \"bork\"\n").unwrap();
+        config::save_state(&state_with(&["bork-1"]), root).unwrap();
+        let mut app = App::new(config_rooted_at(root), state_with(&["bork-1"]));
+
+        press(&mut app, Action::CreateIssue);
+        press(&mut app, Action::DialogChar('x'));
+        press(&mut app, Action::DialogSubmit);
+        assert_eq!(app.message().unwrap().0, "Created bork-2");
+
+        let from_cli = ops::create_issue(
+            root,
+            ops::CreateOptions {
+                title: "From the CLI".to_string(),
+                column: Some(Column::InProgress),
+                kind: Some(IssueKind::NonAgentic),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(from_cli.id, "bork-2");
+        app
+    }
+
+    #[test]
+    fn keys_queued_behind_a_create_act_on_the_new_card_not_the_one_that_took_its_id() {
+        use input::action::Action;
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let mut app = app_with_a_new_card_whose_id_the_cli_took(root);
+
+        // Still in the same pass of the event loop, so nothing was saved.
+        press(&mut app, Action::MoveIssueRight);
+        press(&mut app, Action::Undo);
+        flush_dirty_projects(&mut app, Instant::now());
+
+        assert_eq!(
+            cards(root),
+            [
+                ("bork-1".into(), "Test issue bork-1".into(), Column::Todo),
+                ("bork-2".into(), "From the CLI".into(), Column::InProgress),
+                ("bork-3".into(), "x".into(), Column::Todo),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_waits_while_another_command_is_writing_the_board_a_new_card_is_on() {
+        use input::action::Action;
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join(".bork")).unwrap();
+        config::save_state(&state_with(&["bork-1"]), &root).unwrap();
+        let mut app = App::new(config_rooted_at(&root), state_with(&["bork-1"]));
+        press(&mut app, Action::CreateIssue);
+        press(&mut app, Action::DialogChar('x'));
+        press(&mut app, Action::DialogSubmit);
+
+        config::with_state_lock(&root, || {
+            press(&mut app, Action::MoveIssueRight);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(app.project().issues[1].column, Column::Todo);
+        assert_eq!(
+            app.message().unwrap().0,
+            "Another bork command is writing the board, try again"
+        );
+
+        press(&mut app, Action::MoveIssueRight);
+        assert_eq!(app.project().issues[1].column, Column::InProgress);
+        assert_eq!(saved_issue_ids(&root), ["bork-1", "bork-2"]);
     }
 
     #[test]

@@ -419,6 +419,16 @@ impl Project {
         self.mark_dirty();
     }
 
+    /// Whether a card was created here since the last save, so its id isn't
+    /// final yet (see `renumber_new_issues_taken_in`).
+    pub fn has_unsaved_new_issue(&self) -> bool {
+        if !self.state_dirty {
+            return false;
+        }
+        let saved: HashSet<&str> = self.base_issues.iter().map(|i| i.id.as_str()).collect();
+        self.issues.iter().any(|i| !saved.contains(i.id.as_str()))
+    }
+
     pub fn to_state(&self) -> AppState {
         let state = AppState {
             issues: self.issues.clone(),
