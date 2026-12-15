@@ -396,7 +396,7 @@ fn pid_alive(pid: u32) -> bool {
 
 /// Read `manifest.json` from an existing backup archive.
 pub fn read_manifest(file: &Path) -> anyhow::Result<super::manifest::Manifest> {
-    let manifest = run::stdout(
+    let manifest = run::stdout_bytes(
         Command::new("tar")
             .arg("-xzOf")
             .arg(file)
@@ -405,7 +405,7 @@ pub fn read_manifest(file: &Path) -> anyhow::Result<super::manifest::Manifest> {
     .map_err(|error| {
         error.into_anyhow(&format!("can't read the manifest of {}", file.display()))
     })?;
-    serde_json::from_str(&manifest)
+    serde_json::from_slice(&manifest)
         .with_context(|| format!("parsing the manifest of {}", file.display()))
 }
 
@@ -570,6 +570,20 @@ pub(crate) mod tests {
             .output()
             .unwrap();
         String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    fn a_manifest_with_invalid_utf8_is_not_read() {
+        let dest_dir = tempfile::tempdir().unwrap();
+        let dest = dest_dir.path().join("bork-backup.tar.gz");
+        let mut manifest =
+            br#"{"version":1,"created_at":1,"bork_version":"x","host":"mac?","projects":[]}"#
+                .to_vec();
+        let damaged = manifest.iter().position(|byte| *byte == b'?').unwrap();
+        manifest[damaged] = 0xFF;
+        write(&dest, &manifest, &load(&[]).unwrap()).unwrap();
+
+        assert!(read_manifest(&dest).is_err());
     }
 
     #[test]

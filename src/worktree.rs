@@ -277,7 +277,12 @@ pub fn remove_worktree_in(
     let worktree_path = config.project_root.join(worktree_dir);
     if !worktree_path.exists() {
         // Directory already gone; clean up any stale worktree metadata.
-        let _ = git_stdout(&main_dir, &["worktree", "prune"]);
+        // `run::status`: git exits 0 and only warns when it can't prune.
+        let _ = run::status(
+            crate::external::git_command()
+                .args(["worktree", "prune"])
+                .current_dir(&main_dir),
+        );
         return Ok(Removed::default());
     }
 
