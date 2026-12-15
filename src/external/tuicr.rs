@@ -229,7 +229,8 @@ fn is_draft(comment: &Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::external::tmux;
+    use crate::external::tmux::{self, KillOnDrop};
+    use crate::test_support::wait_until;
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
     use std::process::Stdio;
@@ -403,15 +404,11 @@ mod tests {
         let session = session_name("reopen");
         let cwd = std::env::temp_dir();
         tmux::create_session(&session, &cwd).unwrap();
+        let _cleanup = KillOnDrop(&session);
 
-        let first = open_in_session(&session, &cwd, None);
-        let second = open_in_session(&session, &cwd, None);
-        let windows = tuicr_windows(&session);
-        let _ = tmux::kill_session(&session);
-
-        first.unwrap();
-        second.unwrap();
-        assert_eq!(windows, 1);
+        open_in_session(&session, &cwd, None).unwrap();
+        open_in_session(&session, &cwd, None).unwrap();
+        assert_eq!(tuicr_windows(&session), 1);
     }
 
     /// A session whose new windows run a plain `/bin/sh` with a fake `tuicr`
@@ -424,6 +421,8 @@ mod tests {
     /// starting: it waits for `release_slow_shells` and a little longer,
     /// then becomes `/bin/sh`.
     struct FakeTuicrSession {
+        /// Before `_dir`, so the session dies before its files go.
+        _cleanup: KillOnDrop<String>,
         name: String,
         log: PathBuf,
         release: PathBuf,
@@ -503,6 +502,7 @@ fn main() {
             );
             tmux::set_options(&name, &[("default-command", &default_command)]);
             Self {
+                _cleanup: KillOnDrop(name.clone()),
                 name,
                 log,
                 release,
@@ -569,29 +569,6 @@ fn main() {
 
         fn release_slow_shells(&self) {
             std::fs::write(&self.release, "").unwrap();
-        }
-    }
-
-    impl Drop for FakeTuicrSession {
-        fn drop(&mut self) {
-            let _ = tmux::kill_session(&self.name);
-        }
-    }
-
-    const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
-
-    /// Polls until `condition` holds. Panics after `WAIT_TIMEOUT`, naming
-    /// what it waited for, so a wait that never comes true fails right here
-    /// rather than in a later assertion.
-    fn wait_until(waiting_for: impl Fn() -> String, condition: impl Fn() -> bool) {
-        let deadline = Instant::now() + WAIT_TIMEOUT;
-        while !condition() {
-            assert!(
-                Instant::now() < deadline,
-                "timed out after {WAIT_TIMEOUT:?} waiting for {}",
-                waiting_for()
-            );
-            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -744,15 +721,11 @@ fn main() {
 
         let session = session_name("review-session");
         let cwd = std::env::temp_dir();
+        let _cleanup = KillOnDrop(&session);
 
-        let launched = launch_review_session(&session, &cwd, None);
-        let opened = open_in_session(&session, &cwd, None);
-        let windows = tmux::window_names(&session);
-        let _ = tmux::kill_session(&session);
-
-        launched.unwrap();
-        opened.unwrap();
-        assert_eq!(windows, ["tuicr"]);
+        launch_review_session(&session, &cwd, None).unwrap();
+        open_in_session(&session, &cwd, None).unwrap();
+        assert_eq!(tmux::window_names(&session), ["tuicr"]);
     }
 
     #[test]
@@ -765,13 +738,10 @@ fn main() {
         let session = session_name("focus");
         let cwd = std::env::temp_dir();
         tmux::create_session(&session, &cwd).unwrap();
+        let _cleanup = KillOnDrop(&session);
         tmux::create_window(&session, "terminal", &cwd).unwrap();
 
-        let opened = open_in_session(&session, &cwd, None);
-        let active = tmux::active_window_name(&session);
-        let _ = tmux::kill_session(&session);
-
-        opened.unwrap();
-        assert_eq!(active.as_deref(), Some("tuicr"));
+        open_in_session(&session, &cwd, None).unwrap();
+        assert_eq!(tmux::active_window_name(&session).as_deref(), Some("tuicr"));
     }
 }
