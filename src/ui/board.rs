@@ -10,6 +10,8 @@ use crate::ui::card::{self, CARD_HEIGHT, CARD_HEIGHT_MEDIUM};
 use crate::ui::styles;
 
 const MIN_SWIMLANE_HEIGHT: u16 = 3;
+/// Fits the " Done " title between the corners.
+const COLLAPSED_COLUMN_WIDTH: u16 = 8;
 
 fn effective_card_height(card_size: CardSize) -> u16 {
     match card_size {
@@ -70,15 +72,21 @@ fn render_columns(
     card_size: CardSize,
     is_focused_lane: bool,
 ) {
-    let columns = Layout::horizontal([
-        Constraint::Percentage(25),
-        Constraint::Percentage(25),
-        Constraint::Percentage(25),
-        Constraint::Percentage(25),
-    ])
-    .split(area);
+    let done_collapsed = project.filter.done_collapsed();
+    let constraints = Column::ALL.map(|column| {
+        if done_collapsed && column == Column::Done {
+            Constraint::Length(COLLAPSED_COLUMN_WIDTH)
+        } else {
+            Constraint::Fill(1)
+        }
+    });
+    let columns = Layout::horizontal(constraints).split(area);
 
     for (col_idx, column) in Column::ALL.iter().enumerate() {
+        if done_collapsed && *column == Column::Done {
+            render_collapsed_column(frame, project, *column, columns[col_idx]);
+            continue;
+        }
         let is_selected_col = is_focused_lane && *column == project.cursor.column;
         render_column(
             frame,
@@ -89,6 +97,21 @@ fn render_columns(
             card_size,
         );
     }
+}
+
+fn render_collapsed_column(frame: &mut Frame, project: &Project, column: Column, area: Rect) {
+    let count = project.issues_in_column(column).len();
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(styles::card_border_style(false, false, false))
+        .title(Span::styled(
+            format!(" {} ", column),
+            styles::column_header_style(false),
+        ));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let count_line = Line::from(Span::styled(count.to_string(), styles::dim_style())).centered();
+    frame.render_widget(Paragraph::new(count_line), inner);
 }
 
 fn render_column(
@@ -197,7 +220,7 @@ fn render_column(
 mod tests {
     use super::*;
     use crate::config::AppState;
-    use crate::test_support::{test_config, test_issue};
+    use crate::test_support::{test_app, test_config, test_issue, test_issue_titled};
 
     fn column_rows(issue_count: usize, selected_row: usize, height: u16) -> Vec<String> {
         column_rows_at(40, issue_count, selected_row, height)
@@ -298,5 +321,49 @@ mod tests {
     fn no_counts_when_every_card_fits() {
         let text = column_rows(2, 0, 30).join("\n");
         assert!(!text.contains("more"), "{text}");
+    }
+
+    fn board_text(app: &App) -> String {
+        crate::ui::test_screen(120, 12, |frame| {
+            render_board(
+                frame,
+                app.project(),
+                app,
+                frame.area(),
+                CardSize::Medium,
+                true,
+            )
+        })
+        .join("\n")
+    }
+
+    fn app_with_done_issue() -> App {
+        test_app(vec![test_issue_titled(
+            "bork-1",
+            "Shipped thing",
+            Column::Done,
+        )])
+    }
+
+    #[test]
+    fn collapsed_done_hides_its_cards() {
+        let mut app = app_with_done_issue();
+        assert!(board_text(&app).contains("Shipped thing"));
+
+        app.toggle_collapse_done();
+
+        let text = board_text(&app);
+        assert!(!text.contains("Shipped thing"));
+        assert!(text.contains(" Done "));
+    }
+
+    #[test]
+    fn search_shows_cards_in_collapsed_done() {
+        let mut app = app_with_done_issue();
+        app.toggle_collapse_done();
+
+        app.set_search_query("shipped");
+
+        assert!(board_text(&app).contains("Shipped thing"));
     }
 }

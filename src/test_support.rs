@@ -4,7 +4,8 @@
 
 use std::path::PathBuf;
 
-use crate::config::AppConfig;
+use crate::app::App;
+use crate::config::{AppConfig, AppState};
 use crate::types::{AgentKind, Column, Issue};
 
 /// Config for a project called `bork` rooted at `/tmp/test-bork`.
@@ -31,6 +32,15 @@ pub fn test_issue(id: &str, column: Column) -> Issue {
 /// An OpenCode issue with its own title, for tests that search or sort by it.
 pub fn test_issue_titled(id: &str, title: &str, column: Column) -> Issue {
     Issue::new(id, title, column, AgentKind::OpenCode)
+}
+
+/// App with one project (`test_config`) holding `issues`.
+pub fn test_app(issues: Vec<Issue>) -> App {
+    let state = AppState {
+        issues,
+        ..AppState::default()
+    };
+    App::new(test_config(), state)
 }
 
 #[cfg(test)]

@@ -17,9 +17,17 @@ pub struct BoardFilter {
     pub linked_to: Option<String>,
     /// Show only cards that need their owner (see `attention_for`).
     pub needs_you: bool,
+    /// Fold the Done column away. The same on every project, so swimlanes
+    /// stay aligned (`App::toggle_collapse_done`).
+    pub collapse_done: bool,
 }
 
 impl BoardFilter {
+    /// A search unfolds Done, so matches there still show.
+    pub fn done_collapsed(&self) -> bool {
+        self.collapse_done && self.query.is_empty()
+    }
+
     pub fn query(&self) -> &str {
         &self.query
     }

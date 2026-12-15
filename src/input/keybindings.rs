@@ -136,6 +136,7 @@ fn map_normal_key(key: KeyEvent) -> Action {
 
         KeyCode::Char('f') => Action::ToggleLinkFilter,
         KeyCode::Char('!') => Action::ToggleAttentionFilter,
+        KeyCode::Char('Z') => Action::ToggleCollapseDone,
         KeyCode::Char('c') => Action::OpenLinkPicker,
 
         _ => Action::Noop,
@@ -485,6 +486,14 @@ mod tests {
         assert_eq!(
             map_normal_key(key(KeyCode::Char('!'))),
             Action::ToggleAttentionFilter
+        );
+    }
+
+    #[test]
+    fn normal_collapse_done() {
+        assert_eq!(
+            map_normal_key(key(KeyCode::Char('Z'))),
+            Action::ToggleCollapseDone
         );
     }
 

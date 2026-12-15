@@ -77,6 +77,7 @@ pub enum Action {
     StackUp,
     ToggleLinkFilter,
     ToggleAttentionFilter,
+    ToggleCollapseDone,
     OpenLinkPicker,
     LinkPickerDown,
     LinkPickerUp,
