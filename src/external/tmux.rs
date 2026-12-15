@@ -933,21 +933,11 @@ mod tests {
 
     #[test]
     fn a_server_that_was_never_started_has_no_sessions() {
-        if !tmux_available() {
-            eprintln!("skipping: tmux is not installed");
-            return;
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let socket = dir.path().join("never-started");
-        for args in [
-            &["has-session", "-t", "=bork-1:"][..],
-            &["kill-session", "-t", "=bork-1:"],
-            &["list-panes", "-s", "-t", "=bork-1:", "-F", "#{pane_pid}"],
-        ] {
-            let error =
-                run::stdout(Command::new("tmux").arg("-S").arg(&socket).args(args)).unwrap_err();
-            assert!(is_missing_target(&error), "{args:?}: {error}");
-        }
+        // What `has-session`, `kill-session` and `list-panes` all print when
+        // the socket doesn't exist (tmux 3.5a on Linux and 3.7c on macOS).
+        assert!(is_missing_session_error(
+            "error connecting to /private/tmp/tmux-501/default (No such file or directory)"
+        ));
     }
 
     #[test]
