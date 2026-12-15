@@ -31,7 +31,8 @@ Main Thread (50ms tick event loop)
 │   └── PR Status Worker (polls every 60s - GitHub PRs via gh api graphql)
 ├── Background PR Workers (per hidden project: PR poll every 180s + branch resolution
 │                          every 60s into `live.background_branches`; feed the sidebar's
-│                          needs-you dot only, no imports, assignment or cleanup)
+│                          needs-you dot and retitle cards imported from a renamed PR;
+│                          no imports, assignment or cleanup)
 └── Action Threads (fire-and-forget per user action)
 ```
 
@@ -82,7 +83,7 @@ src/
 ├── poller.rs         # The loop every background poller runs: idle while suspended, poll, send, wait, stop
 ├── types.rs          # Domain types (Issue, Column, AgentKind, IssueKind, PrStatus, etc.)
 ├── text.rs           # Wording helpers for user-facing messages (`count_of`: "1 issue", "3 issues")
-├── test_support.rs   # Test-only fixtures (test_config, test_config_named, test_issue, test_issue_titled, test_app, test_project) and `wait_until`; use these instead of new copies
+├── test_support.rs   # Test-only fixtures (test_config, test_config_named, test_issue, test_issue_titled, test_linear_issue, test_pr, test_app, test_project) and `wait_until`; use these instead of new copies
 ├── error.rs          # Error types
 ├── init.rs           # `bork init` subcommand (clone repo, scaffold .bork/ directory)
 ├── lock.rs           # Single-instance PID file lock + signal handlers (SIGTERM, SIGHUP) + watchdog that exits when the event loop is stuck on a hung-up terminal
@@ -168,7 +169,7 @@ Project
 ├── cursor: BoardCursor             # Selected column and the row remembered in each (per-project)
 ├── filter: BoardFilter             # Which cards the board shows: search, linked-issues filter, needs-you filter, collapsed Done (app/board_filter.rs)
 ├── live: LiveState                 # Ephemeral worker data (sessions, git, PRs, etc.)
-└── state_dirty: bool               # Triggers flush to disk
+└── save: SaveState                 # Saved, Dirty (triggers flush to disk) or Failed (warning + next retry)
 ```
 
 Key accessors:
@@ -265,7 +266,7 @@ XDG_CONFIG_HOME=/tmp/bork-sandbox/xdg <worktree>/target/debug/bork issue create 
 - `HOME` and `XDG_CONFIG_HOME` are read only in `paths.rs`. An agent's own dir comes from its provider (`agent::claude::config_dir()`, `agent::codex::codex_dir()`, `agent::pi::agent_dir()`, `agent::opencode::config_dir()`).
 - Vim-style navigation: h/j/k/l for column jumping and vertical movement
 - State: {project_root}/.bork/state.json (atomic writes via .tmp.{pid} + rename)
-- CLI state writes go through `ops::with_state` / `ops::with_issue` (state lock, load, mutate, save when changed). Don't call `config::save_state` from CLI code (`bork import` is the exception: it writes a whole restored board, under `config::with_state_lock`), and keep slow work (teardown, git, network, session kills) outside the closure. A nested call for the same project fails rather than hanging on its own lock. The TUI mutates its in-memory board and `mark_dirty()`s instead. The event loop saves dirty projects once per tick, after the draw (`flush_dirty_projects` in main.rs): merge and save under the same state lock (skipped until the next tick while another bork command holds it), a failed save stays dirty, shows in the status bar and is retried every 5s, and one that still fails at exit is printed after the terminal is restored.
+- CLI state writes go through `ops::with_state` / `ops::with_issue` (state lock, load, mutate, save when changed). Don't call `config::save_state` from CLI code (`bork import` is the exception: it writes a whole restored board, under `config::with_state_lock`), and keep slow work (teardown, git, network, session kills) outside the closure. A nested call for the same project fails rather than hanging on its own lock. The TUI mutates its in-memory board and `mark_dirty()`s instead. The event loop saves dirty projects once per tick, after the draw (`flush_dirty_projects` in main.rs): merge and save under the same state lock (skipped until the next tick while another bork command holds it), a failed save is kept on the project (`SaveState::Failed`) and retried every 5s. The footer row shows `App::save_warning()` ahead of any message and under every overlay (except while the row is taking input: a y/n prompt, search, rename) until a save works, so don't report a save failure through `set_error`. What still fails at exit is one error (`exit_report`: the terminal error, edits a session reset dropped, unsaved boards), printed after the terminal is restored. Inside the tmux wrapper the pane closes with the board, so the board writes that error to `~/.config/bork/wrapper-exit-error` and the `bork` that attached prints it and exits non-zero (`wrapper_result`).
 - Key handlers never run a command or search files themselves: they `begin_busy()`, spawn a thread and send an `ActionResult` (see `submit_edit`, which kills a session before applying an edit, and `handler::open_edit_dialog`, which looks up lost sessions after the dialog is open). Every result ends one `begin_busy()`, except a launch's, which is tracked in `App.launches` (`begin_launch` / `finish_launch`, keyed by project and issue).
 - Terminal: `TuiSession` (main.rs) restores the terminal and releases the instance lock when dropped, so a terminal error never returns out of `run_tui` early: the step sets `Tui::fatal` and returns `ControlFlow::Break`, which ends `Tui::run` and still runs `Tui::shut_down`. The panic hook (`tui_panic_hook`) tears the terminal down only for the UI thread; a worker's panic is shown in the status bar and logged to `.bork/errors.log`.
 - Issue ids from user input are matched case-insensitively with `ops::find_issue` / `find_issue_mut` / `same_issue_id`, not a hand-written compare.
@@ -294,6 +295,8 @@ Each `Issue` can link to multiple Linear issues and GitHub PRs via Vec fields:
 - `github_pr_links: Vec<LinkedGithubPr>` — each has `number`, `imported`, `import_source`
 
 Legacy singular fields (`linear_id`, `pr_number`, etc.) are kept for deserialization backward compat but marked `#[serde(skip_serializing)]`. Migration happens automatically in `load_state()`.
+
+An imported card follows its source's title until the user edits it (`Issue::follow_imported_pr_title`, `Issue::follow_imported_linear_title`, both on one rule). What tells an edit apart is the title bork last gave the card: `pr_import_baseline.title` for auto-imported PRs, `Issue.linear_title` for Linear imports, and where neither is recorded the title the source had before the poll.
 
 The dialog picker uses multi-select in Attach mode (Enter toggles, Backspace removes last). Import mode stays single-select (creates a new bork issue per selection).
 

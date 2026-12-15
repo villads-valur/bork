@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 
 use crate::app::{App, Project};
 use crate::config::{AppConfig, AppState};
-use crate::types::{AgentKind, Column, Issue};
+use crate::external::linear::LinearIssue;
+use crate::types::{AgentKind, ChecksStatus, Column, Issue, PrState, PrStatus, ReviewDecision};
 
 /// Config for a project called `bork` rooted at `/tmp/test-bork`.
 pub fn test_config() -> AppConfig {
@@ -33,6 +34,42 @@ pub fn test_issue(id: &str, column: Column) -> Issue {
 /// An OpenCode issue with its own title, for tests that search or sort by it.
 pub fn test_issue_titled(id: &str, title: &str, column: Column) -> Issue {
     Issue::new(id, title, column, AgentKind::OpenCode)
+}
+
+/// A Linear issue of team `TEST`, in progress.
+pub fn test_linear_issue(id: &str, identifier: &str, title: &str) -> LinearIssue {
+    LinearIssue {
+        id: id.to_string(),
+        identifier: identifier.to_string(),
+        title: title.to_string(),
+        url: format!("https://linear.app/test/issue/{identifier}"),
+        priority: 2,
+        state_name: "In Progress".to_string(),
+        team_key: "TEST".to_string(),
+    }
+}
+
+/// An open, approved, green PR titled `PR #{number}` on `branch`.
+pub fn test_pr(number: u32, branch: &str) -> PrStatus {
+    PrStatus {
+        number,
+        title: format!("PR #{}", number),
+        url: format!("https://github.com/test/repo/pull/{}", number),
+        author: "testuser".into(),
+        state: PrState::Open,
+        is_draft: false,
+        checks: Some(ChecksStatus::Success),
+        review: Some(ReviewDecision::Approved),
+        additions: 10,
+        deletions: 5,
+        head_branch: branch.into(),
+        is_cross_repository: false,
+        merge_blocker: None,
+        merge_queue: None,
+        unresolved_threads: 0,
+        unresolved_threads_by_you: 0,
+        updated_at: String::new(),
+    }
 }
 
 /// App with one project (`test_config`) holding `issues`.
@@ -112,6 +149,6 @@ mod tests {
         assert_eq!(project.issues, issues);
         // Nothing to merge or save until a test changes the board.
         assert_eq!(project.base_issues, issues);
-        assert!(!project.state_dirty);
+        assert!(!project.is_dirty());
     }
 }
