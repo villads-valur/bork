@@ -296,6 +296,8 @@ Each `Issue` can link to multiple Linear issues and GitHub PRs via Vec fields:
 
 Legacy singular fields (`linear_id`, `pr_number`, etc.) are kept for deserialization backward compat but marked `#[serde(skip_serializing)]`. Migration happens automatically in `load_state()`.
 
+An imported card follows its source's title until the user edits it (`Issue::follow_imported_pr_title`, `Issue::follow_imported_linear_title`, both on one rule). What tells an edit apart is the title bork last gave the card: `pr_import_baseline.title` for auto-imported PRs, `Issue.linear_title` for Linear imports, and where neither is recorded the title the source had before the poll.
+
 The dialog picker uses multi-select in Attach mode (Enter toggles, Backspace removes last). Import mode stays single-select (creates a new bork issue per selection).
 
 ## Issue Links

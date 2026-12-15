@@ -1972,6 +1972,7 @@ fn import_linear_issue(app: &mut App, ctx: &ActionContext) {
             url: linear_issue.url.clone(),
             imported: true,
         }],
+        linear_title: Some(linear_issue.title.clone()),
         ..project.new_issue(id, linear_issue.title.clone(), Column::Todo)
     };
 
@@ -2039,6 +2040,7 @@ fn import_linear_project(app: &mut App, ctx: &ActionContext) {
     let issue = Issue {
         kind: IssueKind::Orchestrator,
         linear_projects: vec![linear_project.to_link(true)],
+        linear_title: Some(linear_project.name.clone()),
         ..project.new_issue(
             project.next_issue_id(),
             linear_project.name.clone(),
@@ -4510,6 +4512,30 @@ mod tests {
         assert_eq!(app.project().issues[0].linear_links.len(), 1);
         assert_eq!(app.project().issues[0].linear_links[0].id, "uuid-1");
         assert_eq!(app.project().issues[0].linear_links[0].identifier, "TEST-1");
+    }
+
+    #[test]
+    fn a_fresh_linear_import_follows_a_rename_made_before_its_first_poll() {
+        let mut app = test_app();
+        app.tools.linear = true;
+        app.project_mut().live.linear_issues =
+            vec![test_linear_issue("uuid-1", "TEST-1", "First issue")];
+        let ctx = app.action_context();
+        app.open_import_picker(&ctx);
+        handle_action(&mut app, Action::LinearPickerSelect, &ctx, &test_channels());
+        // Quit and start again: the list the card was imported from is gone.
+        app.project_mut().live.linear_issues.clear();
+
+        let renamed = crate::external::linear::LinearPollResult {
+            issues: vec![test_linear_issue("uuid-1", "TEST-1", "Renamed issue")],
+            projects: Vec::new(),
+            error: None,
+        };
+        assert!(app
+            .project_mut()
+            .apply_linear_poll(&renamed, &std::collections::HashSet::new()));
+
+        assert_eq!(app.project().issues[0].title, "Renamed issue");
     }
 
     #[test]
