@@ -152,7 +152,7 @@ pub fn handle_action(
     ctx: &ActionContext,
     ch: &ActionChannels<'_>,
 ) -> PostAction {
-    match app.overlay {
+    match app.overlay() {
         Overlay::Confirm(_) => {
             handle_confirm(app, action, ch.action_tx);
             PostAction::None
@@ -727,16 +727,6 @@ fn handle_normal(
         Action::KillSession => {
             let project = app.context_project(ctx);
             let targets = project.target_issues();
-            if let [issue] = targets.as_slice() {
-                if issue.kind == IssueKind::Cloud {
-                    let message = format!(
-                        "Cloud agents are stopped from the CLI: use `bork issue cancel {}`",
-                        issue.id
-                    );
-                    app.set_warning(message);
-                    return PostAction::None;
-                }
-            }
             let alive: Vec<&Issue> = targets
                 .iter()
                 .copied()
@@ -948,23 +938,6 @@ fn handle_normal(
                 return PostAction::None;
             };
             let issue = app.context_project(ctx).issues[idx].clone();
-
-            // Cloud agents have no tmux session; their Cursor web page is
-            // the equivalent of attaching.
-            if issue.kind == IssueKind::Cloud {
-                match issue.cloud.and_then(|agent| agent.url) {
-                    Some(url) => spawn_open_links(
-                        app,
-                        ch,
-                        "cloud agent",
-                        "Opening cloud agent...",
-                        vec![(issue.id, url)],
-                        String::new(),
-                    ),
-                    None => app.set_warning("cloud agent is still being created"),
-                }
-                return PostAction::None;
-            }
 
             if !issue.kind.is_agentic() {
                 open_edit_dialog(app, ch.action_tx, &issue, idx, ctx);
@@ -1341,8 +1314,7 @@ fn handle_dialog(
     if on_linear {
         match action {
             Action::DialogChar(' ') => {
-                app.picker_tab = ImportSource::Linear;
-                app.open_attach_picker(ctx);
+                app.open_attach_picker(ImportSource::Linear, ctx);
                 return PostAction::None;
             }
             Action::DialogBackspace | Action::DialogDelete => {
@@ -1377,8 +1349,7 @@ fn handle_dialog(
                     app.set_warning(warning);
                     return PostAction::None;
                 }
-                app.picker_tab = ImportSource::LinearProject;
-                app.open_attach_picker(ctx);
+                app.open_attach_picker(ImportSource::LinearProject, ctx);
                 return PostAction::None;
             }
             Action::DialogBackspace | Action::DialogDelete => {
@@ -1396,8 +1367,7 @@ fn handle_dialog(
     if on_github {
         match action {
             Action::DialogChar(' ') => {
-                app.picker_tab = ImportSource::GitHub;
-                app.open_attach_picker(ctx);
+                app.open_attach_picker(ImportSource::GitHub, ctx);
                 return PostAction::None;
             }
             Action::DialogBackspace | Action::DialogDelete => {
@@ -2442,7 +2412,10 @@ fn spawn_prune(
     let project_root = project.config.project_root.clone();
 
     app.begin_busy();
-    app.set_message(format!("Pruning {} worktree(s)...", to_remove.len()));
+    app.set_message(format!(
+        "Pruning {}...",
+        count_of(to_remove.len(), "worktree")
+    ));
 
     let tx = action_tx.clone();
     thread::spawn(move || {
@@ -2478,7 +2451,7 @@ pub fn queue_force_prune(
 /// Normal mode like `show_queued_force_archive`. Returns whether a prompt
 /// opened.
 pub fn show_queued_force_prune(app: &mut App) -> bool {
-    if !matches!(app.overlay, Overlay::None) || app.queued_force_prunes.is_empty() {
+    if !matches!(app.overlay(), Overlay::None) || app.queued_force_prunes.is_empty() {
         return false;
     }
     let (project_id, targets) = app.queued_force_prunes.remove(0);
@@ -2514,10 +2487,10 @@ pub fn show_queued_force_prune(app: &mut App) -> bool {
 }
 
 fn format_prune_result(outcome: &crate::prune::PruneOutcome) -> (String, MessageKind) {
-    let removed = outcome.removed_count();
+    let removed = count_of(outcome.removed_count(), "worktree");
     let failed = outcome.failed_count();
     if failed == 0 {
-        return (format!("Pruned {} worktree(s)", removed), MessageKind::Info);
+        return (format!("Pruned {removed}"), MessageKind::Info);
     }
     let failure_summary: Vec<String> = outcome
         .results
@@ -2532,9 +2505,7 @@ fn format_prune_result(outcome: &crate::prune::PruneOutcome) -> (String, Message
         .collect();
     (
         format!(
-            "Pruned {} worktree(s), {} failed ({}), see .bork/errors.log",
-            removed,
-            failed,
+            "Pruned {removed}, {failed} failed ({}), see .bork/errors.log",
             failure_summary.join("; ")
         ),
         MessageKind::Warning,
@@ -2875,7 +2846,7 @@ pub fn queue_force_archive(app: &mut App, offers: Vec<(ProjectId, String, ForceR
 /// is in a dialog, search or another prompt, so a `y` meant for something
 /// else never forces an archive. Returns whether a prompt opened.
 pub fn show_queued_force_archive(app: &mut App) -> bool {
-    if !matches!(app.overlay, Overlay::None) {
+    if !matches!(app.overlay(), Overlay::None) {
         return false;
     }
     let Some((project_id, _, _)) = app.queued_force_archives.first() else {
@@ -3294,7 +3265,7 @@ mod tests {
         });
         app.project_mut().issues.push(issue.clone());
         app.open_edit_dialog(&issue, 0, &ctx);
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::GitHub, &ctx);
         assert_eq!(
             app.filtered_github_prs()
                 .iter()
@@ -3344,8 +3315,7 @@ mod tests {
         app.open_edit_dialog(&issue, 0, &ctx);
         assert_eq!(app.dialog().unwrap().github_prs, issue.github_pr_links);
         assert!(app.dialog().unwrap().github_available);
-        app.picker_tab = ImportSource::GitHub;
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::GitHub, &ctx);
         assert_eq!(app.input_mode(), InputMode::LinearPicker);
         let entries = app.filtered_github_prs();
         assert_eq!(
@@ -3360,7 +3330,7 @@ mod tests {
             issue.github_pr_links
         );
         app.open_edit_dialog(&issue, 0, &ctx);
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::GitHub, &ctx);
         act(&mut app, Action::LinearPickerSelect);
         app.close_overlay();
         act(&mut app, Action::DialogSubmit);
@@ -3454,7 +3424,7 @@ mod tests {
         });
         app.project_mut().issues.push(issue.clone());
         app.open_edit_dialog(&issue, 0, &ctx);
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::GitHub, &ctx);
         act(&mut app, Action::AttachStack);
         assert_eq!(app.dialog().unwrap().github_stack, Some(42));
         assert_eq!(app.project().issues[0].github_stack, None);
@@ -3462,7 +3432,7 @@ mod tests {
         app.close_overlay();
         assert_eq!(app.project().issues[0], issue);
         app.open_edit_dialog(&issue, 0, &ctx);
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::GitHub, &ctx);
         act(&mut app, Action::AttachStack);
         app.close_overlay();
         act(&mut app, Action::DialogSubmit);
@@ -3863,7 +3833,6 @@ mod tests {
                         IssueKind::Orchestrator => "orch",
                         IssueKind::NonAgentic => "todo",
                         IssueKind::Agentic => "",
-                        IssueKind::Cloud => "cloud",
                     };
                     if !kind_label.is_empty() {
                         assert!(rows[0].contains(&format!("bork-1 · {kind_label}")));
@@ -4789,6 +4758,25 @@ mod tests {
             .map(|p| p.name.as_str())
             .collect();
         assert_eq!(names, vec!["Roadmap"]);
+    }
+
+    #[test]
+    fn the_attach_picker_opens_on_the_tab_asked_for_not_the_remembered_one() {
+        let mut app = test_app();
+        app.tools.linear = true;
+        app.project_mut().live.linear_issues = vec![test_linear_issue("uuid-1", "TEST-1", "First")];
+        app.project_mut().github_available = true;
+        let ctx = app.action_context();
+
+        app.open_dialog(&ctx);
+        app.open_attach_picker(ImportSource::GitHub, &ctx);
+        assert_eq!(app.picker_tab, ImportSource::GitHub);
+        app.close_overlay();
+
+        // GitHub is the remembered tab now, and Linear is still what opens.
+        app.open_attach_picker(ImportSource::Linear, &ctx);
+        assert_eq!(app.input_mode(), InputMode::LinearPicker);
+        assert_eq!(app.picker_tab, ImportSource::Linear);
     }
 
     #[test]
@@ -6784,7 +6772,7 @@ mod tests {
         app.project_mut().live.linear_issues = vec![test_linear_issue("uuid-1", "TEST-1", "First")];
         let ctx = app.action_context();
         app.open_dialog(&ctx);
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::Linear, &ctx);
         assert_eq!(app.input_mode(), InputMode::LinearPicker);
         assert!(app.dialog().is_some());
 
@@ -6792,7 +6780,7 @@ mod tests {
         app.close_overlay();
         assert_eq!(app.input_mode(), InputMode::Dialog);
 
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::Linear, &ctx);
         app.close_overlays();
         assert_eq!(app.input_mode(), InputMode::Normal);
         assert!(app.dialog().is_none());
@@ -7458,7 +7446,39 @@ mod tests {
         assert!(app.prune_dialog().is_none());
         assert!(app
             .message()
-            .is_some_and(|(m, _)| m.contains("Pruning 1 worktree(s)")));
+            .is_some_and(|(m, _)| m.contains("Pruning 1 worktree...")));
+    }
+
+    #[test]
+    fn the_prune_result_counts_worktrees_in_singular_and_plural() {
+        use crate::prune::{PruneOutcome, PruneResult, RemoveOutcome};
+        let result = |worktree: &str, outcome| PruneResult {
+            worktree: worktree.to_string(),
+            outcome,
+        };
+
+        let one = PruneOutcome {
+            results: vec![result("wt-1", RemoveOutcome::Removed)],
+        };
+        assert_eq!(
+            format_prune_result(&one),
+            ("Pruned 1 worktree".to_string(), MessageKind::Info)
+        );
+
+        let mixed = PruneOutcome {
+            results: vec![
+                result("wt-1", RemoveOutcome::Removed),
+                result("wt-2", RemoveOutcome::Removed),
+                result("wt-3", RemoveOutcome::Failed("locked".to_string())),
+            ],
+        };
+        assert_eq!(
+            format_prune_result(&mixed),
+            (
+                "Pruned 2 worktrees, 1 failed (wt-3: locked), see .bork/errors.log".to_string(),
+                MessageKind::Warning
+            )
+        );
     }
 
     #[test]
@@ -7469,76 +7489,5 @@ mod tests {
         act(&mut app, Action::PruneConfirm);
         assert!(app.prune_dialog().is_none());
         assert_eq!(app.input_mode(), InputMode::Normal);
-    }
-
-    // ================================================================
-    // Cursor cloud agents (bork-214)
-    // ================================================================
-
-    fn cloud_issue(id: &str, url: Option<&str>) -> crate::types::Issue {
-        crate::types::Issue {
-            kind: IssueKind::Cloud,
-            cloud: Some(crate::types::CloudAgent {
-                agent_id: format!("bc-{id}"),
-                created: url.is_some(),
-                url: url.map(str::to_string),
-                ..Default::default()
-            }),
-            ..test_issue(id, Column::Todo)
-        }
-    }
-
-    #[test]
-    fn enter_on_cloud_without_url_warns_and_never_launches() {
-        for action in [Action::OpenSession, Action::StartSession] {
-            let mut app = test_app();
-            app.project_mut().issues.push(cloud_issue("bork-1", None));
-            let post = act(&mut app, action);
-            assert!(matches!(post, PostAction::None));
-            assert!(app.launches.is_empty());
-            assert!(app.dialog().is_none());
-            let (msg, kind) = app.message().unwrap();
-            assert_eq!(msg, "cloud agent is still being created");
-            assert_eq!(kind, MessageKind::Warning);
-        }
-    }
-
-    #[test]
-    fn kill_session_on_cloud_points_at_cli_cancel() {
-        let mut app = test_app();
-        app.project_mut().issues.push(cloud_issue("bork-1", None));
-        act(&mut app, Action::KillSession);
-        assert_eq!(app.input_mode(), InputMode::Normal);
-        let (msg, kind) = app.message().unwrap();
-        assert!(msg.contains("bork issue cancel bork-1"), "{msg}");
-        assert_eq!(kind, MessageKind::Warning);
-    }
-
-    #[test]
-    fn bulk_start_skips_marked_cloud_issues() {
-        let mut app = test_app();
-        app.project_mut().issues.push(cloud_issue("bork-1", None));
-        app.project_mut().marked_issues.insert("bork-1".to_string());
-        let post = act(&mut app, Action::StartSession);
-        assert!(matches!(post, PostAction::None));
-        assert!(app.launches.is_empty());
-        let (msg, _) = app.message().unwrap();
-        assert_eq!(msg, "No marked issues could be started");
-    }
-
-    #[test]
-    fn edit_dialog_keeps_cloud_kind_locked() {
-        let issue = cloud_issue("bork-1", None);
-        let mut dialog = crate::dialog_state::DialogState::from_issue(
-            &issue,
-            AgentKind::ALL.to_vec(),
-            false,
-            false,
-        );
-        dialog.focused = DialogField::Kind;
-        for c in [' ', 'h', 'l'] {
-            dialog.push_char(c);
-            assert_eq!(dialog.kind, IssueKind::Cloud);
-        }
     }
 }

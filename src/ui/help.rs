@@ -128,7 +128,7 @@ fn content_height(tuicr: bool, debug: bool, multi_project: bool) -> u16 {
 }
 
 pub fn render_help(frame: &mut Frame, app: &App) {
-    if !matches!(app.overlay, Overlay::Help { .. }) {
+    if !matches!(app.overlay(), Overlay::Help { .. }) {
         return;
     }
 

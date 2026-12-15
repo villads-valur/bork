@@ -3,7 +3,6 @@ mod app;
 mod attention;
 mod backup;
 mod clock;
-mod cloud;
 mod config;
 mod dialog_state;
 mod error;
@@ -16,7 +15,6 @@ mod input;
 mod issue_plan;
 mod lock;
 mod ops;
-mod overlay;
 mod paths;
 mod poller;
 mod prune;
@@ -716,12 +714,6 @@ enum Command {
         command: ConfigCommand,
     },
 
-    /// Cursor cloud agents (experimental, macOS only)
-    Cloud {
-        #[command(subcommand)]
-        command: CloudCommand,
-    },
-
     /// Update bork to the latest version (git pull + cargo build)
     Update {
         /// Only check whether a new version is available; don't pull or build.
@@ -821,15 +813,6 @@ enum ProjectCommand {
         /// Path to project container
         path: Option<String>,
     },
-}
-
-#[derive(Subcommand)]
-enum CloudCommand {
-    /// Store a Cursor API key in the macOS keychain and check it with Cursor
-    Login,
-
-    /// Remove the Cursor API key from the keychain
-    Logout,
 }
 
 #[derive(Subcommand)]
@@ -1187,10 +1170,6 @@ fn main() -> anyhow::Result<()> {
         Some(Command::Issue { command }) => run_issue_command(command),
         Some(Command::Integration { command }) => run_integration_command(command),
         Some(Command::Config { command }) => run_config_command(command),
-        Some(Command::Cloud { command }) => match command {
-            CloudCommand::Login => cloud::login(),
-            CloudCommand::Logout => cloud::logout(),
-        },
         Some(Command::Update { check }) => {
             if check {
                 update::run_check_command()
@@ -1304,8 +1283,8 @@ fn run_prune_command(
 
     if dry_run {
         println!(
-            "\nDry run: {} worktree(s) would be removed",
-            to_remove.len()
+            "\nDry run: {} would be removed",
+            text::count_of(to_remove.len(), "worktree")
         );
         return Ok(());
     }
@@ -1317,8 +1296,8 @@ fn run_prune_command(
 
     if !yes {
         print!(
-            "\nProceed and remove {} worktree(s)? [y/N] ",
-            to_remove.len()
+            "\nProceed and remove {}? [y/N] ",
+            text::count_of(to_remove.len(), "worktree")
         );
         std::io::stdout().flush().ok();
         let mut input = String::new();
@@ -1352,19 +1331,22 @@ fn run_prune_command(
         Ok(())
     })?;
 
-    println!("\nDone. Pruned {} worktree(s).", outcome.removed_count());
+    println!(
+        "\nDone. Pruned {}.",
+        text::count_of(outcome.removed_count(), "worktree")
+    );
     worktree::empty_trash(&config.project_root);
     let plan_not_saved = outcome.plan_not_saved();
     if !plan_not_saved.is_empty() {
         anyhow::bail!(
-            "kept {} worktree(s) whose plan couldn't be saved; fix it or re-run with --force to remove them and lose the plans",
-            plan_not_saved.len()
+            "kept {} whose plan couldn't be saved; fix it or re-run with --force to remove them and lose the plans",
+            text::count_of(plan_not_saved.len(), "worktree")
         );
     }
     if outcome.failed_count() > 0 {
         anyhow::bail!(
-            "{} worktree(s) failed, see .bork/errors.log",
-            outcome.failed_count()
+            "{} failed, see .bork/errors.log",
+            text::count_of(outcome.failed_count(), "worktree")
         );
     }
     Ok(())
@@ -3983,11 +3965,10 @@ mod tests {
     }
 
     #[test]
-    fn issue_flags_reject_unknown_and_cloud_values() {
+    fn issue_flags_reject_unknown_values() {
         assert!(parse_cli(&["issue", "create", "T", "--column", "bogus"]).is_err());
         assert!(parse_cli(&["issue", "create", "T", "--mode", "fast"]).is_err());
-        // Cloud issues are created by `bork cloud`, never by `--kind`.
-        assert!(parse_cli(&["issue", "create", "T", "--kind", "cloud"]).is_err());
+        assert!(parse_cli(&["issue", "create", "T", "--kind", "robot"]).is_err());
     }
 
     fn config_rooted_at(project_root: &Path) -> config::AppConfig {
@@ -4110,7 +4091,7 @@ mod tests {
 
     #[test]
     fn the_prune_hint_shows_from_the_threshold_up() {
-        let mut project = Project::new(test_support::test_config(), config::AppState::default());
+        let mut project = test_support::test_project(vec![]);
         project.config.prune_threshold = 5;
 
         assert_eq!(auto_prune_hint(&project, 4), None);
