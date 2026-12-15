@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use crate::app::App;
 use crate::config::{AppConfig, AppState};
+use crate::external::linear::LinearIssue;
 use crate::types::{AgentKind, Column, Issue};
 
 /// Config for a project called `bork` rooted at `/tmp/test-bork`.
@@ -32,6 +33,19 @@ pub fn test_issue(id: &str, column: Column) -> Issue {
 /// An OpenCode issue with its own title, for tests that search or sort by it.
 pub fn test_issue_titled(id: &str, title: &str, column: Column) -> Issue {
     Issue::new(id, title, column, AgentKind::OpenCode)
+}
+
+/// A Linear issue of team `TEST`, in progress.
+pub fn test_linear_issue(id: &str, identifier: &str, title: &str) -> LinearIssue {
+    LinearIssue {
+        id: id.to_string(),
+        identifier: identifier.to_string(),
+        title: title.to_string(),
+        url: format!("https://linear.app/test/issue/{identifier}"),
+        priority: 2,
+        state_name: "In Progress".to_string(),
+        team_key: "TEST".to_string(),
+    }
 }
 
 /// App with one project (`test_config`) holding `issues`.

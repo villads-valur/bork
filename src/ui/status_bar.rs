@@ -162,6 +162,8 @@ fn render_message(frame: &mut Frame, area: Rect, message: &str, kind: MessageKin
 }
 
 fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
+    // Takes the row from everything except an overlay typing into it.
+    let unsaved = app.save_warning();
     match &app.overlay {
         Overlay::Confirm(confirm) => {
             let line = Line::from(Span::styled(
@@ -181,7 +183,7 @@ fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
             render_text_input(frame, area, &format!(" Rename: {}", rename.buffer));
             return;
         }
-        Overlay::Sidebar => {
+        Overlay::Sidebar if unsaved.is_none() => {
             render_hints(
                 frame,
                 area,
@@ -198,25 +200,21 @@ fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
             );
             return;
         }
-        // These draw their own footer, so this row only says that a board
-        // isn't saved.
+        // These draw their own footer.
         Overlay::Dialog(_)
         | Overlay::StackDetails(_)
         | Overlay::ImportPicker(_)
         | Overlay::LinkPicker(_)
         | Overlay::Help { .. }
-        | Overlay::DebugInspector(_) => {
-            if let Some(warning) = app.save_warning() {
-                render_message(frame, area, warning, MessageKind::Error);
-            }
-            return;
+        | Overlay::DebugInspector(_)
+            if unsaved.is_none() =>
+        {
+            return
         }
-        Overlay::None | Overlay::PruneDialog(_) => {}
+        _ => {}
     }
 
-    let unsaved = app
-        .save_warning()
-        .map(|warning| (warning, MessageKind::Error));
+    let unsaved = unsaved.map(|warning| (warning, MessageKind::Error));
     if let Some((msg, kind)) = unsaved.or(app.message()) {
         render_message(frame, area, msg, kind);
         render_right_indicators(frame, app, area);
@@ -366,6 +364,24 @@ mod tests {
         assert_eq!(loading.find("\u{2191} Update Available"), Some(notice));
         // The corner stays empty while idle.
         assert!(idle.ends_with(&" ".repeat(SPINNER_WIDTH as usize)));
+    }
+
+    #[test]
+    fn an_unsaved_board_takes_the_footer_except_from_an_overlay_typing_into_it() {
+        const WARNING: &str = "Couldn't save the bork board: read-only, retrying";
+        let mut app = App::new(test_config(), AppState::default());
+        let retry_at = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        app.project_mut().mark_save_failed(WARNING.into(), retry_at);
+        app.set_message("Moved bork-1 to Done");
+        assert!(footer_row(&app, 120).contains(WARNING));
+
+        app.open_sidebar();
+        assert!(footer_row(&app, 120).contains(WARNING));
+
+        app.overlay = Overlay::Search;
+        let searching = footer_row(&app, 120);
+        assert!(searching.starts_with(" /"), "{searching}");
+        assert!(!searching.contains(WARNING));
     }
 
     #[test]

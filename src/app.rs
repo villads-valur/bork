@@ -241,8 +241,7 @@ pub struct Project {
     pub filter: BoardFilter,
     pub github_available: bool,
     pub live: LiveState,
-    /// Change it through `mark_dirty`, `mark_saved` and `mark_save_failed`.
-    pub save: SaveState,
+    save: SaveState,
     pub base_issues: Vec<Issue>,
     /// Deleted issues that can still be restored (persisted in state.json).
     pub deleted_issues: Vec<DeletedIssue>,
@@ -394,7 +393,7 @@ impl Project {
     /// A failed save stays failed: its warning and retry time hold until a
     /// save works.
     pub fn mark_dirty(&mut self) {
-        if self.save == SaveState::Saved {
+        if !self.is_dirty() {
             self.save = SaveState::Dirty;
         }
     }
@@ -409,10 +408,9 @@ impl Project {
 
     /// Whether the board has changes that aren't in state.json.
     pub fn is_dirty(&self) -> bool {
-        self.save != SaveState::Saved
+        !matches!(self.save, SaveState::Saved)
     }
 
-    /// Whether the event loop should try to save now.
     pub fn save_due(&self, now: Instant) -> bool {
         match &self.save {
             SaveState::Saved => false,
@@ -2570,10 +2568,8 @@ pub enum MessageKind {
 }
 
 /// Whether a board in memory is also in state.json.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SaveState {
+enum SaveState {
     Saved,
-    /// Changed since the last save.
     Dirty,
     /// The last save failed, so the changes are still only in memory.
     Failed {
@@ -3596,7 +3592,7 @@ mod tests {
 
     use super::*;
     use crate::test_support::{
-        test_app, test_config, test_config_named, test_issue, test_issue_titled,
+        test_app, test_config, test_config_named, test_issue, test_issue_titled, test_linear_issue,
     };
     use crate::types::{AgentKind, IssueKind, MergeQueueState, PrState, PrStatus};
 
@@ -8332,18 +8328,6 @@ mod tests {
     // ================================================================
     // Linear picker
     // ================================================================
-
-    fn test_linear_issue(id: &str, identifier: &str, title: &str) -> LinearIssue {
-        LinearIssue {
-            id: id.to_string(),
-            identifier: identifier.to_string(),
-            title: title.to_string(),
-            url: format!("https://linear.app/test/issue/{}", identifier),
-            priority: 2,
-            state_name: "In Progress".to_string(),
-            team_key: "TEST".to_string(),
-        }
-    }
 
     #[test]
     fn a_project_added_after_the_tool_check_still_offers_linear() {

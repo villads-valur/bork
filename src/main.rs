@@ -2801,26 +2801,21 @@ fn run_tui() -> anyhow::Result<()> {
     // Tmux auto-wrap: use a dedicated session name that can't collide with project names.
     // Rex hosts the board directly; only tmux needs the wrapper session.
     let exit_error_path = wrapper_exit_error_path();
-    let mut in_wrapper = false;
-    if external::mux::backend() == external::mux::Backend::Tmux {
+    let on_tmux = external::mux::backend() == external::mux::Backend::Tmux;
+    if on_tmux {
         let attached = external::tmux::ensure_bork_session(external::tmux::BORK_TUI_SESSION);
-        match wrapper_result(&exit_error_path, attached)? {
-            external::tmux::EnsureResult::AlreadyInside => {}
-            external::tmux::EnsureResult::Wrapped { exit_code } => {
-                std::process::exit(exit_code);
-            }
+        if let Some(exit_code) = wrapper_exit_code(&exit_error_path, attached)? {
+            std::process::exit(exit_code);
         }
-        in_wrapper = external::tmux::runs_in_wrapper_session();
-    }
-    if !in_wrapper {
-        return run_board(config, state);
     }
 
-    // An error left by an earlier board that nobody was attached to.
+    // An error left by an earlier wrapped board that nobody was attached to.
     let _ = fs::remove_file(&exit_error_path);
     let result = run_board(config, state);
     if let Err(error) = &result {
-        record_wrapper_exit_error(&exit_error_path, error);
+        if on_tmux && external::tmux::runs_in_wrapper_session() {
+            record_wrapper_exit_error(&exit_error_path, error);
+        }
     }
     result
 }
@@ -3691,19 +3686,23 @@ fn take_wrapper_exit_error(path: &Path) -> Option<String> {
     (!error.trim().is_empty()).then_some(error)
 }
 
-/// What the `bork` that attached to the wrapper does once tmux returns: fail
-/// with the error the board left, or pass tmux's own result on.
-fn wrapper_result(
+/// The exit code for the `bork` that attached to the wrapper, once tmux
+/// returns: the error the board left, else tmux's own result. `None` when
+/// this process is the board.
+fn wrapper_exit_code(
     exit_error_path: &Path,
     attached: Result<external::tmux::EnsureResult, error::AppError>,
-) -> anyhow::Result<external::tmux::EnsureResult> {
+) -> anyhow::Result<Option<i32>> {
     if matches!(attached, Ok(external::tmux::EnsureResult::AlreadyInside)) {
-        return Ok(external::tmux::EnsureResult::AlreadyInside);
+        return Ok(None);
     }
     if let Some(error) = take_wrapper_exit_error(exit_error_path) {
         anyhow::bail!(error);
     }
-    Ok(attached?)
+    match attached? {
+        external::tmux::EnsureResult::Wrapped { exit_code } => Ok(Some(exit_code)),
+        external::tmux::EnsureResult::AlreadyInside => Ok(None),
+    }
 }
 
 /// Best-effort: ignored by terminals that don't support the kitty keyboard protocol.
@@ -4282,15 +4281,11 @@ mod tests {
         assert!(status_row(&app).contains(WARNING));
 
         app.tools.linear = true;
-        app.project_mut().live.linear_issues = vec![external::linear::LinearIssue {
-            id: "uuid-1".into(),
-            identifier: "TEST-1".into(),
-            title: "First issue".into(),
-            url: "https://linear.app/test/issue/TEST-1".into(),
-            priority: 2,
-            state_name: "Todo".into(),
-            team_key: "TEST".into(),
-        }];
+        app.project_mut().live.linear_issues = vec![test_support::test_linear_issue(
+            "uuid-1",
+            "TEST-1",
+            "First issue",
+        )];
         let ctx = app.action_context();
         app.open_import_picker(&ctx);
         assert!(app.import_picker().is_some());
@@ -4349,13 +4344,13 @@ mod tests {
         let path = dir.path().join(WRAPPER_EXIT_ERROR_FILE);
         record_wrapper_exit_error(&path, &anyhow::anyhow!("Couldn't save the bork board"));
 
-        let result = wrapper_result(&path, Ok(EnsureResult::Wrapped { exit_code: 0 }));
+        let result = wrapper_exit_code(&path, Ok(EnsureResult::Wrapped { exit_code: 0 }));
 
-        let error = result.err().expect("the board's error").to_string();
+        let error = result.unwrap_err().to_string();
         assert_eq!(error, "Couldn't save the bork board");
         // Reported once: the next attach that ends cleanly exits cleanly.
-        let result = wrapper_result(&path, Ok(EnsureResult::Wrapped { exit_code: 0 }));
-        assert!(matches!(result, Ok(EnsureResult::Wrapped { exit_code: 0 })));
+        let result = wrapper_exit_code(&path, Ok(EnsureResult::Wrapped { exit_code: 0 }));
+        assert_eq!(result.unwrap(), Some(0));
     }
 
     #[test]
@@ -4365,12 +4360,9 @@ mod tests {
         record_wrapper_exit_error(&path, &anyhow::anyhow!("another bork is running"));
 
         let attach_failed = Err(error::AppError::Tmux("session is gone".into()));
-        let result = wrapper_result(&path, attach_failed);
+        let result = wrapper_exit_code(&path, attach_failed);
 
-        assert_eq!(
-            result.err().expect("an error").to_string(),
-            "another bork is running"
-        );
+        assert_eq!(result.unwrap_err().to_string(), "another bork is running");
     }
 
     #[test]
@@ -4380,9 +4372,9 @@ mod tests {
         let path = dir.path().join(WRAPPER_EXIT_ERROR_FILE);
         record_wrapper_exit_error(&path, &anyhow::anyhow!("from another board"));
 
-        let result = wrapper_result(&path, Ok(EnsureResult::AlreadyInside));
+        let result = wrapper_exit_code(&path, Ok(EnsureResult::AlreadyInside));
 
-        assert!(matches!(result, Ok(EnsureResult::AlreadyInside)));
+        assert_eq!(result.unwrap(), None);
         assert!(path.exists());
     }
 

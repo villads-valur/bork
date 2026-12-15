@@ -124,10 +124,7 @@ pub fn finish_pending_session_resets(
             continue;
         };
         if reset.edit.is_none() {
-            dropped.push(format!(
-                "The edit of {} was dropped. {}",
-                reset.key.issue_id, result.message
-            ));
+            dropped.push(dropped_edit(&reset.key.issue_id, &result.message));
         }
         finish_session_reset(app, reset);
     }
@@ -137,10 +134,16 @@ pub fn finish_pending_session_resets(
         .map(|key| key.issue_id.as_str())
         .collect();
     unfinished.sort_unstable();
-    dropped.extend(unfinished.into_iter().map(|issue_id| {
-        format!("The edit of {issue_id} was dropped. Its session was still being reset at quit")
-    }));
+    dropped.extend(
+        unfinished
+            .into_iter()
+            .map(|issue_id| dropped_edit(issue_id, "Its session was still being reset at quit")),
+    );
     dropped
+}
+
+fn dropped_edit(issue_id: &str, reason: &str) -> String {
+    format!("The edit of {issue_id} was dropped. {reason}")
 }
 
 pub struct SessionReset {
@@ -3210,7 +3213,9 @@ mod tests {
     use super::*;
     use crate::app::{App, DialogField, InputMode};
     use crate::input::Action;
-    use crate::test_support::{test_config, test_config_named, test_issue, test_issue_titled};
+    use crate::test_support::{
+        test_config, test_config_named, test_issue, test_issue_titled, test_linear_issue,
+    };
     use crate::types::Column;
 
     fn test_app() -> App {
@@ -3793,13 +3798,7 @@ mod tests {
         act(&mut app, Action::ExpandStack);
 
         assert!(app.stack_details().is_some());
-        let status_row = crate::ui::test_screen(120, 30, |frame| crate::ui::render(frame, &app))
-            .pop()
-            .unwrap();
-        assert!(
-            status_row.contains("Couldn't save the bork board: read-only, retrying"),
-            "{status_row}"
-        );
+        assert!(screen(&app).contains("Couldn't save the bork board: read-only, retrying"));
     }
 
     #[test]
@@ -4547,22 +4546,6 @@ mod tests {
     // ================================================================
     // Linear picker: import and navigation
     // ================================================================
-
-    fn test_linear_issue(
-        id: &str,
-        identifier: &str,
-        title: &str,
-    ) -> crate::external::linear::LinearIssue {
-        crate::external::linear::LinearIssue {
-            id: id.to_string(),
-            identifier: identifier.to_string(),
-            title: title.to_string(),
-            url: format!("https://linear.app/test/issue/{}", identifier),
-            priority: 2,
-            state_name: "In Progress".to_string(),
-            team_key: "TEST".to_string(),
-        }
-    }
 
     #[test]
     fn linear_picker_import_creates_issue_in_todo() {
