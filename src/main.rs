@@ -2252,8 +2252,41 @@ fn request_pr_targets(
     }
 }
 
-/// Only stores the PR data: imports and title rewrites wait until the project
-/// is shown and gets its full workers.
+struct PrPolls {
+    needs_redraw: bool,
+    data_changed: bool,
+    refreshed_stacks: HashSet<u32>,
+}
+
+/// Stores the PR polls waiting on `pr_rx` and retitles the cards imported
+/// from a PR they found renamed. Hidden projects go through it too: a rename
+/// is only seen by the poll that brings it.
+fn drain_pr_polls(
+    project: &mut app::Project,
+    pr_rx: &mpsc::Receiver<github_poll::Snapshot>,
+    protected_imports: &HashSet<String>,
+) -> PrPolls {
+    let mut polls = PrPolls {
+        needs_redraw: false,
+        data_changed: false,
+        refreshed_stacks: HashSet::new(),
+    };
+    let mut titles_before = None;
+    while let Ok(snapshot) = pr_rx.try_recv() {
+        polls.refreshed_stacks.extend(&snapshot.refreshed_stacks);
+        titles_before.get_or_insert_with(|| project.imported_pr_titles());
+        let applied = snapshot.apply_to(project);
+        polls.needs_redraw |= applied != github_poll::Applied::Unchanged;
+        polls.data_changed |= applied == github_poll::Applied::DataChanged;
+    }
+    if polls.data_changed {
+        project.refresh_imported_pr_titles(&titles_before.unwrap_or_default(), protected_imports);
+    }
+    polls
+}
+
+/// Only stores the PR data and retitles imported cards: imports wait until
+/// the project is shown and gets its full workers.
 fn drain_background_pr_worker(project: &mut app::Project, worker: &BackgroundPrWorker) -> bool {
     let mut needs_redraw = false;
     while let Ok(branches) = worker.branch_rx.try_recv() {
@@ -2269,9 +2302,7 @@ fn drain_background_pr_worker(project: &mut app::Project, worker: &BackgroundPrW
         github_poll::Targets::for_project(project),
     );
 
-    while let Ok(snapshot) = worker.pr_rx.try_recv() {
-        needs_redraw |= snapshot.apply_to(project) != github_poll::Applied::Unchanged;
-    }
+    needs_redraw |= drain_pr_polls(project, &worker.pr_rx, &HashSet::new()).needs_redraw;
     needs_redraw
 }
 
@@ -2463,25 +2494,12 @@ fn drain_project_workers(
     }
 
     // --- PR status ---
-    let mut pr_data_changed = false;
-    let mut refreshed_stacks = HashSet::new();
-    let mut titles_before_poll = None;
-    while let Ok(snapshot) = workers.pr_rx.try_recv() {
-        refreshed_stacks.extend(&snapshot.refreshed_stacks);
-        titles_before_poll.get_or_insert_with(|| project.imported_pr_titles());
-        let applied = snapshot.apply_to(project);
-        needs_redraw |= applied != github_poll::Applied::Unchanged;
-        if applied != github_poll::Applied::DataChanged {
-            continue;
-        }
-        pr_data_changed = true;
-    }
+    let polls = drain_pr_polls(project, &workers.pr_rx, protected_imports);
+    needs_redraw |= polls.needs_redraw;
+    let refreshed_stacks = polls.refreshed_stacks;
 
-    // --- Retitle imported cards and auto-import open PRs as issues (only
-    // when new PR data arrived) ---
-    if pr_data_changed {
-        project
-            .refresh_imported_pr_titles(&titles_before_poll.unwrap_or_default(), protected_imports);
+    // --- Auto-import open PRs as issues (only when new PR data arrived) ---
+    if polls.data_changed {
         let stack_changed = project.sync_stack_reviews(protected_imports);
         let reconciled = project.reconcile_stack_imports(&refreshed_stacks, protected_imports);
         let (changed, msg) = project.sync_prs_as_issues();
@@ -3981,11 +3999,11 @@ mod tests {
         (workers, pr_tx)
     }
 
-    #[test]
-    fn a_pr_poll_retitles_the_card_imported_from_a_renamed_pr() {
-        let dir = tempfile::TempDir::new().unwrap();
+    /// A board whose only card was imported from PR 7 while the PR was
+    /// titled "Old PR title".
+    fn board_with_card_imported_from_pr_7(project_root: &Path) -> Project {
         let mut project = Project::new(
-            config_rooted_at(dir.path()),
+            config_rooted_at(project_root),
             config::AppState {
                 issues: vec![types::Issue {
                     github_pr_links: vec![types::LinkedGithubPr {
@@ -4001,21 +4019,53 @@ mod tests {
         let mut known = test_support::test_pr(7, "feature/login");
         known.title = "Old PR title".into();
         project.live.pr_statuses_by_number.insert(7, known);
-        let (workers, pr_tx) = workers_fed_by_test(&project);
+        project
+    }
+
+    fn poll_finding_pr_7_renamed() -> github_poll::Snapshot {
         let mut renamed = test_support::test_pr(7, "feature/login");
         renamed.title = "New PR title".into();
-        pr_tx
-            .send(github_poll::Snapshot {
-                prs_by_number: HashMap::from([(7, renamed)]),
-                ..Default::default()
-            })
-            .unwrap();
+        github_poll::Snapshot {
+            prs_by_number: HashMap::from([(7, renamed)]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_pr_poll_retitles_the_card_imported_from_a_renamed_pr() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut project = board_with_card_imported_from_pr_7(dir.path());
+        let (workers, pr_tx) = workers_fed_by_test(&project);
+        pr_tx.send(poll_finding_pr_7_renamed()).unwrap();
 
         let outcome = drain_project_workers(&mut project, &workers, 1_000, false, &HashSet::new());
 
         assert_eq!(project.issues[0].title, "New PR title");
         assert!(project.state_dirty, "the new title must be saved");
         assert!(outcome.needs_redraw);
+    }
+
+    #[test]
+    fn a_hidden_project_retitles_its_imported_card_too() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut project = board_with_card_imported_from_pr_7(dir.path());
+        let (pr_tx, pr_rx) = mpsc::channel();
+        let (pr_wake_tx, _pr_wake_rx) = mpsc::channel();
+        let (_branch_tx, branch_rx) = mpsc::channel();
+        let (branch_stop_tx, _branch_stop_rx) = mpsc::channel();
+        let worker = BackgroundPrWorker {
+            pr_rx,
+            pr_wake_tx,
+            targets: Arc::new(Mutex::new(github_poll::Targets::for_project(&project))),
+            branch_rx,
+            _branch_stop_tx: branch_stop_tx,
+        };
+        pr_tx.send(poll_finding_pr_7_renamed()).unwrap();
+
+        assert!(drain_background_pr_worker(&mut project, &worker));
+
+        assert_eq!(project.issues[0].title, "New PR title");
+        assert!(project.state_dirty, "the new title must be saved");
     }
 
     #[test]

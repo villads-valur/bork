@@ -31,7 +31,8 @@ Main Thread (50ms tick event loop)
 │   └── PR Status Worker (polls every 60s - GitHub PRs via gh api graphql)
 ├── Background PR Workers (per hidden project: PR poll every 180s + branch resolution
 │                          every 60s into `live.background_branches`; feed the sidebar's
-│                          needs-you dot only, no imports, assignment or cleanup)
+│                          needs-you dot and retitle cards imported from a renamed PR;
+│                          no imports, assignment or cleanup)
 └── Action Threads (fire-and-forget per user action)
 ```
 
