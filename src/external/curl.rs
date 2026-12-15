@@ -177,6 +177,7 @@ fn send_with(program: &str, config: &CurlConfig) -> Result<Response, CurlError> 
 
 /// Spawn `program` with the fixed argv and write the config to its stdin.
 fn run_program(program: &str, config: &CurlConfig) -> io::Result<CurlOutput> {
+    // Not through `run`: the config is written to the child's stdin.
     let mut child = curl_command(program).spawn()?;
 
     // Dropping stdin after the write closes it, which is how curl knows the

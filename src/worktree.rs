@@ -169,7 +169,7 @@ pub fn create_worktree_in(
             .args(&args)
             .current_dir(&main_dir),
     )
-    .map_err(|error| anyhow::anyhow!(error.describe("git worktree add failed")))?;
+    .map_err(|error| error.into_anyhow("git worktree add failed"))?;
 
     // On the state as it is now, not the copy loaded before the fetch and
     // `git worktree add`, so writes made meanwhile aren't lost. `find_issue`

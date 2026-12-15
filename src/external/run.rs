@@ -12,7 +12,7 @@
 
 use std::fmt;
 use std::io;
-use std::process::Command;
+use std::process::{Command, Output};
 
 /// Why an external command gave no result.
 #[derive(Debug)]
@@ -78,6 +78,12 @@ impl RunError {
             RunError::Failed { stderr, .. } => format!("{failure}: {stderr}"),
         }
     }
+
+    /// [`describe`](Self::describe) as an `anyhow` error, for callers
+    /// without an error type of their own.
+    pub fn into_anyhow(self, failure: &str) -> anyhow::Error {
+        anyhow::anyhow!(self.describe(failure))
+    }
 }
 
 impl fmt::Display for RunError {
@@ -126,6 +132,13 @@ pub fn stdout(command: &mut Command) -> Result<String, RunError> {
     let output = command
         .output()
         .map_err(|source| spawn_error(command, source))?;
+    check(command, output)
+}
+
+/// The result of a `command` that was spawned by hand and has finished, as
+/// [`stdout`] would give it. For the few callers that need the child itself
+/// while it runs.
+pub fn check(command: &Command, output: Output) -> Result<String, RunError> {
     if output.status.success() {
         return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
     }

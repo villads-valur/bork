@@ -238,10 +238,7 @@ fn extract(file: &Path) -> anyhow::Result<Staging> {
             .arg("-C")
             .arg(&staging.0),
     )
-    .map_err(|error| {
-        let failure = format!("could not extract {}", file.display());
-        anyhow::anyhow!(error.describe(&failure))
-    })?;
+    .map_err(|error| error.into_anyhow(&format!("could not extract {}", file.display())))?;
     Ok(staging)
 }
 

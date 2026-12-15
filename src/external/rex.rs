@@ -1187,17 +1187,14 @@ fn poll_native_statuses(
     signal: std::sync::mpsc::Receiver<()>,
     suspended: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
-    use crate::poller::{self, Stop, Trigger};
+    use crate::poller::{self, Stop};
     use std::time::Duration;
     // The statuses live in `native_statuses`, so nothing is sent back.
     let _ = poller::spawn_every::<(), ()>(
         Duration::from_secs(10),
         suspended,
-        Stop::Wake(signal),
-        |trigger| {
-            if matches!(trigger, Trigger::Woken(_)) {
-                std::thread::sleep(Duration::from_millis(100));
-            }
+        Stop::WakeSettled(signal, Duration::from_millis(100)),
+        |_| {
             // Without fresh records, stale ones would pin cards to an old status.
             if refresh_native_statuses().is_err() {
                 native_statuses()

@@ -568,8 +568,8 @@ mod tests {
     #[test]
     fn init_writes_a_config_that_reads_back_a_name_with_quotes_and_backslashes() {
         let tmp = tempfile::tempdir().unwrap();
-        // The old plain `format!` lost this name twice: the reader took
-        // the `#` after a closed quote as a comment and `\n` as a newline.
+        // Unescaped, the reader takes the `#` after a closed quote as a
+        // comment and `\n` as a newline.
         let name = r##"my "#1" \new project"##;
 
         with_isolated_config(tmp.path(), || {

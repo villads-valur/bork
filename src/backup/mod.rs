@@ -573,7 +573,7 @@ fn project_part(
 /// Whether the checkout at `repo` has at least one remote. A repo git can't
 /// read counts as having none, so it gets reported rather than ignored.
 fn has_remote(repo: &Path) -> bool {
-    crate::external::git_stdout(repo, &["remote"]).is_ok_and(|remotes| !remotes.trim().is_empty())
+    crate::external::git_stdout(repo, &["remote"]).is_ok_and(|remotes| !remotes.is_empty())
 }
 
 /// Write the archive unless its content matches the last one written to the

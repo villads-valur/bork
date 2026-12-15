@@ -152,12 +152,7 @@ fn write_staged(
         if aborted() {
             bail!(ABORTED);
         }
-        if !output.status.success() {
-            bail!(
-                "tar failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
+        run::check(&command, output).map_err(|error| error.into_anyhow("tar failed"))?;
         fs::File::open(tmp)?.sync_all()?;
         fs::rename(tmp, dest)?;
         Ok(fs::metadata(dest)?.len())
@@ -408,8 +403,7 @@ pub fn read_manifest(file: &Path) -> anyhow::Result<super::manifest::Manifest> {
             .arg(super::manifest::MANIFEST_FILE),
     )
     .map_err(|error| {
-        let failure = format!("can't read the manifest of {}", file.display());
-        anyhow::anyhow!(error.describe(&failure))
+        error.into_anyhow(&format!("can't read the manifest of {}", file.display()))
     })?;
     serde_json::from_str(&manifest)
         .with_context(|| format!("parsing the manifest of {}", file.display()))
