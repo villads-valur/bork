@@ -225,6 +225,9 @@ pub struct LaunchOutcome {
 /// so bulk launches, which run one after another, can't pick up each
 /// other's ids.
 pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome, AppError> {
+    // Before attaching: a session with this name may be another project's.
+    crate::global_config::ensure_name_free(&config.project_name, &config.project_root)
+        .map_err(|err| AppError::Launch(format!("{err:#}")))?;
     let session_name = issue.session_name(&config.project_name);
     let cwd = &config.project_root;
 
@@ -985,6 +988,52 @@ mod tests {
     use super::*;
 
     const TEST_DEFAULT: &str = "The source code is in main/.";
+
+    #[test]
+    fn two_projects_with_one_name_never_share_a_session() {
+        if !crate::external::tmux::tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let name = format!("twin{}", std::process::id());
+        let project_named = |root: &Path| {
+            fs::create_dir_all(root.join(".bork")).unwrap();
+            fs::write(
+                root.join(".bork/config.toml"),
+                format!("project_name = \"{name}\"\n"),
+            )
+            .unwrap();
+            AppConfig {
+                project_root: root.to_path_buf(),
+                ..crate::test_support::test_config_named(&name)
+            }
+        };
+        let home = tempfile::tempdir().unwrap();
+        let first_dir = tempfile::tempdir().unwrap();
+        let second_dir = tempfile::tempdir().unwrap();
+        let first = project_named(first_dir.path());
+        let second = project_named(second_dir.path());
+        let issue =
+            crate::test_support::test_issue(&format!("{name}-1"), crate::types::Column::InProgress);
+
+        // A session the first project started, named the way bork always has.
+        let session = format!("{name}-{name}-1");
+        crate::external::tmux::create_session(&session, first_dir.path()).unwrap();
+
+        crate::global_config::with_test_config_home(home.path(), || {
+            crate::global_config::register_project(&name, first_dir.path()).unwrap();
+
+            let found = launch_session(&issue, &first).unwrap();
+            assert_eq!(found.session_name, session);
+
+            let refused = match launch_session(&issue, &second) {
+                Ok(outcome) => panic!("attached to {}", outcome.session_name),
+                Err(err) => err.to_string(),
+            };
+            assert!(refused.contains("already registered"), "{refused}");
+        });
+        crate::external::tmux::kill_session(&session).unwrap();
+    }
 
     fn linear(identifier: &str, url: &str) -> LinkedLinear {
         LinkedLinear {

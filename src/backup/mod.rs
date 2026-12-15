@@ -783,7 +783,15 @@ mod tests {
             &dir.path().join(".bork/config.toml"),
             &format!("project_name = \"{name}\"\n[backup]\nenabled = {enabled}\n"),
         );
-        crate::global_config::register_project(name, dir.path()).unwrap();
+        // Straight into the registry: it may hold two projects with one name
+        // from before registering refused that, and backups keep them apart.
+        let mut registry = crate::global_config::load_global_config();
+        registry.projects.push(crate::global_config::ProjectEntry {
+            name: name.to_string(),
+            path: crate::global_config::normalize_path(dir.path()),
+            label: None,
+        });
+        crate::global_config::save_global_config(&registry).unwrap();
         dir
     }
 
