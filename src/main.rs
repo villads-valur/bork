@@ -2839,6 +2839,13 @@ fn run_tui() -> anyhow::Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new(config, state);
+    // Unset or unknown means the default look, as with `multiplexer`.
+    if let Some(theme) = config::theme_setting()
+        .as_deref()
+        .and_then(ui::theme::by_name)
+    {
+        app.theme = theme;
+    }
 
     // One-time warning if user still has the legacy agents.toml lying around.
     agent_config::warn_if_legacy_agents_file();

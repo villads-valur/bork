@@ -7505,4 +7505,393 @@ mod tests {
             assert_eq!(dialog.kind, IssueKind::Cloud);
         }
     }
+
+    /// `issue`'s card in the August theme, `width` columns wide and as tall as
+    /// the theme makes it, after `tweak` adjusts what it is drawn from.
+    fn august_card<'a>(
+        app: &'a App,
+        issue: &'a Issue,
+        width: u16,
+        tweak: impl FnOnce(&mut crate::ui::card::CardContext<'a>),
+    ) -> ratatui::buffer::Buffer {
+        use crate::ui::theme::{August, Theme};
+        let mut context = crate::ui::card::CardContext {
+            issue,
+            selected: false,
+            marked: false,
+            session_alive: false,
+            agent_status: crate::types::AgentStatus::Stopped,
+            activity: None,
+            git_status: None,
+            ports: None,
+            search_query: "",
+            facts: crate::ui::card_facts::CardFacts::gather(app.project(), issue, None),
+        };
+        tweak(&mut context);
+        let size = crate::app::CardSize::Full;
+        let height = August.card_height(&context, size);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| August.render_card(frame, &context, frame.area(), size))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn buffer_rows(buffer: &ratatui::buffer::Buffer) -> Vec<String> {
+        let area = buffer.area;
+        (0..area.height)
+            .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    fn single_pr_issue() -> Issue {
+        Issue {
+            github_pr_links: vec![LinkedGithubPr {
+                number: 1,
+                imported: false,
+                import_source: None,
+            }],
+            ..test_issue("bork-1", Column::InProgress)
+        }
+    }
+
+    #[test]
+    fn august_card_with_no_news_is_just_its_title() {
+        let app = test_app();
+        let issue = test_issue("bork-1", Column::Todo);
+        for status in [
+            crate::types::AgentStatus::Stopped,
+            crate::types::AgentStatus::Idle,
+        ] {
+            let rows = buffer_rows(&august_card(&app, &issue, 50, |ctx| {
+                ctx.agent_status = status;
+            }));
+
+            assert_eq!(rows.len(), 3, "{rows:?}");
+            assert!(rows[1].contains("Test issue bork-1"), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn august_card_says_what_a_busy_agent_is_doing() {
+        let app = test_app();
+        let issue = test_issue("bork-1", Column::InProgress);
+
+        let rows = buffer_rows(&august_card(&app, &issue, 50, |ctx| {
+            ctx.agent_status = crate::types::AgentStatus::Busy;
+            ctx.activity = Some("Running cargo test");
+        }));
+
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(rows[2].contains("● Running cargo test"), "{}", rows[2]);
+    }
+
+    #[test]
+    fn august_card_marks_a_running_session_before_its_heading() {
+        let app = test_app();
+        let issue = test_issue("bork-1", Column::InProgress);
+        for alive in [false, true] {
+            let rows = buffer_rows(&august_card(&app, &issue, 30, |ctx| {
+                ctx.session_alive = alive;
+            }));
+
+            assert_eq!(rows[0].contains("▶ bork-1"), alive, "{}", rows[0]);
+        }
+    }
+
+    #[test]
+    fn august_card_is_headed_by_its_linear_ticket_then_its_dimmed_id() {
+        let app = test_app();
+        let issue = Issue {
+            linear_links: vec![LinkedLinear {
+                id: "id".into(),
+                identifier: "ENG-123".into(),
+                url: String::new(),
+                imported: false,
+            }],
+            ..test_issue("bork-1", Column::Todo)
+        };
+
+        let buffer = august_card(&app, &issue, 40, |_| {});
+        let rows = buffer_rows(&buffer);
+
+        assert!(rows[0].contains(" ENG-123 bork-1 "), "{}", rows[0]);
+        let id_x = rows[0].chars().position(|c| c == 'b').unwrap() as u16;
+        assert_eq!(
+            buffer[(id_x, 0)].style().fg,
+            crate::ui::styles::dim_style().fg
+        );
+
+        // On a narrow card the ticket keeps the room.
+        let rows = buffer_rows(&august_card(&app, &issue, 14, |_| {}));
+        assert!(rows[0].contains(" ENG-123 "), "{}", rows[0]);
+        assert!(!rows[0].contains("bork"), "{}", rows[0]);
+    }
+
+    #[test]
+    fn august_card_puts_a_single_pr_in_its_bottom_border_in_words() {
+        let mut app = stack_test_app(1);
+        let pr = app
+            .project_mut()
+            .live
+            .pr_statuses_by_number
+            .get_mut(&1)
+            .unwrap();
+        pr.checks = Some(crate::types::ChecksStatus::Failure);
+        pr.additions = 12;
+        pr.deletions = 3;
+
+        let rows = buffer_rows(&august_card(&app, &single_pr_issue(), 50, |_| {}));
+
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows[2].contains("#1 CI failed +12/-3"), "{}", rows[2]);
+    }
+
+    #[test]
+    fn august_card_reports_a_failed_queue_run_as_the_queue_not_ci() {
+        let mut app = stack_test_app(1);
+        let pr = app
+            .project_mut()
+            .live
+            .pr_statuses_by_number
+            .get_mut(&1)
+            .unwrap();
+        // Trunk's own failed check is in the rollup while the queue holds it.
+        pr.checks = Some(crate::types::ChecksStatus::Failure);
+        pr.merge_queue = Some(crate::types::MergeQueueState::Failed);
+
+        let rows = buffer_rows(&august_card(&app, &single_pr_issue(), 50, |_| {}));
+
+        let bottom = rows.last().unwrap();
+        assert!(bottom.contains("#1 queue failed"), "{bottom}");
+        assert!(!bottom.contains("CI failed"), "{bottom}");
+    }
+
+    #[test]
+    fn august_card_drops_uncommitted_changes_first_and_a_pruned_worktree_last() {
+        let app = test_app();
+        let issue = test_issue("bork-1", Column::InProgress);
+        let changes = crate::types::WorktreeStatus {
+            staged: 1,
+            unstaged: 2,
+        };
+        let ports = vec![3000];
+        let indicators = |width| {
+            let rows = buffer_rows(&august_card(&app, &issue, width, |ctx| {
+                ctx.git_status = Some(&changes);
+                ctx.ports = Some(&ports);
+                ctx.facts.pruned = Some("pruned 3d ago".into());
+            }));
+            rows.last().unwrap().clone()
+        };
+
+        let wide = indicators(80);
+        let at = |text: &str| wide.find(text).unwrap_or_else(|| panic!("{text}: {wide}"));
+        assert!(
+            at("3 uncommitted") < at("🔌") && at("🔌") < at("pruned 3d ago"),
+            "{wide}"
+        );
+        let narrow = indicators(40);
+        assert!(narrow.contains("pruned 3d ago"), "{narrow}");
+        assert!(!narrow.contains("uncommitted"), "{narrow}");
+    }
+
+    #[test]
+    fn august_card_counts_the_issues_a_rolled_up_card_hides() {
+        let app = test_app();
+        let issue = test_issue("bork-1", Column::InProgress);
+
+        let rows = buffer_rows(&august_card(&app, &issue, 50, |ctx| {
+            ctx.facts.roll_up = Some((3, 1));
+        }));
+
+        let bottom = rows.last().unwrap();
+        assert!(bottom.contains("▸ 3 hidden, 1 need you"), "{bottom}");
+    }
+
+    #[test]
+    fn august_card_still_reads_on_a_17_column_board() {
+        let mut app = stack_test_app(1);
+        app.project_mut()
+            .live
+            .pr_statuses_by_number
+            .get_mut(&1)
+            .unwrap()
+            .checks = Some(crate::types::ChecksStatus::Failure);
+        let issue = Issue {
+            linear_links: vec![LinkedLinear {
+                id: "id".into(),
+                identifier: "ENG-123".into(),
+                url: String::new(),
+                imported: false,
+            }],
+            ..single_pr_issue()
+        };
+        let changes = crate::types::WorktreeStatus {
+            staged: 0,
+            unstaged: 4,
+        };
+
+        let rows = buffer_rows(&august_card(&app, &issue, 17, |ctx| {
+            ctx.git_status = Some(&changes);
+        }));
+
+        assert!(rows[0].contains("ENG-123"), "{rows:#?}");
+        assert!(rows[1].contains("Test issue"), "{rows:#?}");
+        let bottom = rows.last().unwrap();
+        assert!(bottom.contains("#1"), "{rows:#?}");
+        assert!(!bottom.contains("uncommitted"), "{rows:#?}");
+    }
+
+    #[test]
+    fn august_card_gives_each_stacked_pr_with_a_problem_its_own_row() {
+        let mut app = stack_test_app(3);
+        for number in [1, 2] {
+            app.project_mut()
+                .live
+                .pr_statuses_by_number
+                .get_mut(&number)
+                .unwrap()
+                .checks = Some(crate::types::ChecksStatus::Failure);
+        }
+        let issue = Issue {
+            github_stack: Some(42),
+            ..test_issue("bork-1", Column::InProgress)
+        };
+
+        let rows = buffer_rows(&august_card(&app, &issue, 50, |_| {}));
+
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert!(rows[2].contains("#1 CI failed"), "{}", rows[2]);
+        assert!(rows[3].contains("#2 CI failed"), "{}", rows[3]);
+        assert!(rows[4].contains("3 PRs"), "{}", rows[4]);
+    }
+
+    #[test]
+    fn august_card_that_needs_you_gets_a_bar_red_when_broken_and_green_when_ready() {
+        let mut app = stack_test_app(1);
+        let issue = single_pr_issue();
+        let untouched = buffer_rows(&august_card(&app, &issue, 40, |_| {}));
+        assert!(
+            untouched.iter().all(|row| !row.starts_with('▌')),
+            "{untouched:?}"
+        );
+
+        let own_pr = app.project().live.pr_statuses_by_number[&1].clone();
+        app.project_mut().live.user_prs = vec![own_pr];
+        for (checks, color) in [
+            (
+                crate::types::ChecksStatus::Success,
+                ratatui::style::Color::Green,
+            ),
+            (
+                crate::types::ChecksStatus::Failure,
+                ratatui::style::Color::Red,
+            ),
+        ] {
+            let live = &mut app.project_mut().live;
+            live.pr_statuses_by_number.get_mut(&1).unwrap().checks = Some(checks);
+            live.user_prs[0].checks = Some(checks);
+
+            let buffer = august_card(&app, &issue, 40, |_| {});
+
+            assert!(buffer_rows(&buffer).iter().all(|row| row.starts_with('▌')));
+            assert_eq!(buffer[(0, 1)].fg, color, "{checks:?}");
+        }
+    }
+
+    #[test]
+    fn august_card_shows_the_cursor_with_a_reversed_heading_and_dims_other_frames() {
+        use ratatui::style::Modifier;
+        let app = test_app();
+        let issue = test_issue("bork-1", Column::Todo);
+
+        let selected = august_card(&app, &issue, 30, |ctx| ctx.selected = true);
+        let unselected = august_card(&app, &issue, 30, |_| {});
+
+        let heading = (0..30).find(|&x| selected[(x, 0)].symbol() == "b").unwrap();
+        assert!(selected[(heading, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(!selected[(0, 0)].modifier.contains(Modifier::DIM));
+        assert!(unselected[(0, 0)].modifier.contains(Modifier::DIM));
+        assert_eq!(unselected[(0, 0)].symbol(), "╭");
+    }
+
+    #[test]
+    fn august_board_puts_columns_on_a_rule_and_the_count_below_under_the_last_card() {
+        let mut app = test_app();
+        app.theme = &crate::ui::theme::August;
+        app.project_mut().issues = (1..=6)
+            .map(|n| test_issue(&format!("bork-{n}"), Column::Todo))
+            .collect();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 18)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app))
+            .unwrap();
+
+        let rows = buffer_rows(terminal.backend().buffer());
+
+        assert!(
+            rows.iter().any(|row| row.contains(" To Do 6 ─")),
+            "{rows:#?}"
+        );
+        let at = rows
+            .iter()
+            .position(|row| row.contains("↓ ") && row.contains(" more"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(rows[at - 1].contains('╰'), "{rows:#?}");
+        assert!(at + 2 < rows.len(), "pinned to the foot: {rows:#?}");
+    }
+
+    #[test]
+    fn august_board_puts_the_count_above_on_the_column_rule() {
+        let mut app = test_app();
+        app.theme = &crate::ui::theme::August;
+        app.project_mut().issues = (1..=6)
+            .map(|n| test_issue(&format!("bork-{n}"), Column::Todo))
+            .collect();
+        app.project_mut().cursor.rows[Column::Todo.index()] = 5;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 18)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app))
+            .unwrap();
+
+        let rows = buffer_rows(terminal.backend().buffer());
+
+        let rule = rows
+            .iter()
+            .find(|row| row.contains(" To Do 6 ─"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(rule.contains("↑ ") && rule.contains(" more"), "{rows:#?}");
+        assert!(!rows.iter().any(|row| row.contains("↓ ")), "{rows:#?}");
+    }
+
+    #[test]
+    fn august_board_frames_the_placeholder_of_an_empty_selected_column() {
+        let mut app = test_app();
+        app.theme = &crate::ui::theme::August;
+        app.project_mut().issues.clear();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app))
+            .unwrap();
+
+        let rows = buffer_rows(terminal.backend().buffer());
+
+        let framed: Vec<_> = rows
+            .iter()
+            .filter(|row| row.contains("│ no issues"))
+            .collect();
+        assert_eq!(framed.len(), 1, "{rows:#?}");
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.matches("no issues").count())
+                .sum::<usize>(),
+            4,
+            "{rows:#?}"
+        );
+    }
 }

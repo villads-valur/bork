@@ -45,12 +45,7 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
     } else {
         format!(" {} ", ctx.issue.id)
     };
-    let (type_label, type_style) = match ctx.issue.kind {
-        IssueKind::Orchestrator => ("· orch ", styles::orchestrator_badge_style()),
-        IssueKind::NonAgentic => ("· todo ", styles::dim_style()),
-        IssueKind::Cloud => ("· cloud ", styles::cloud_badge_style()),
-        IssueKind::Agentic => ("", title_style),
-    };
+    let (type_label, type_style) = kind_badge(ctx.issue).unwrap_or(("", title_style));
     let id_text = styles::truncate(
         &id_text,
         (area.width as usize).saturating_sub(Span::raw(type_label).width() + 3),
@@ -74,6 +69,7 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
     let CardFacts {
         review_request,
         attention,
+        need: _,
         prs,
         missing_pr_status,
         comments,
@@ -118,6 +114,17 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
     }
 }
 
+/// The badge after a card's heading that names its kind, or `None` for a
+/// plain agent card.
+pub(crate) fn kind_badge(issue: &Issue) -> Option<(&'static str, Style)> {
+    match issue.kind {
+        IssueKind::Orchestrator => Some(("· orch ", styles::orchestrator_badge_style())),
+        IssueKind::NonAgentic => Some(("· todo ", styles::dim_style())),
+        IssueKind::Cloud => Some(("· cloud ", styles::cloud_badge_style())),
+        IssueKind::Agentic => None,
+    }
+}
+
 /// Splits `text` into spans, highlighting the first case-insensitive match of
 /// `query` with the search highlight style. Non-matching portions use `base_style`.
 pub fn highlight_spans(text: &str, query: &str, base_style: Style) -> Vec<Span<'static>> {
@@ -146,7 +153,7 @@ pub fn highlight_spans(text: &str, query: &str, base_style: Style) -> Vec<Span<'
     spans
 }
 
-fn link_badge(issue: &Issue) -> Option<Span<'static>> {
+pub(crate) fn link_badge(issue: &Issue) -> Option<Span<'static>> {
     if !issue.has_links() {
         return None;
     }
@@ -156,7 +163,7 @@ fn link_badge(issue: &Issue) -> Option<Span<'static>> {
     ))
 }
 
-fn roll_up_spans(hidden: usize, need_you: usize, room: usize) -> Vec<Span<'static>> {
+pub(crate) fn roll_up_spans(hidden: usize, need_you: usize, room: usize) -> Vec<Span<'static>> {
     let styled = |count: String, attention: String| {
         let mut spans = vec![Span::styled(count, Style::default().fg(Color::Cyan))];
         if need_you > 0 {
@@ -242,7 +249,7 @@ fn attention_spans(attention: Option<Attention>) -> Vec<Span<'static>> {
     ]
 }
 
-fn comments_badge(count: u32) -> Option<Span<'static>> {
+pub(crate) fn comments_badge(count: u32) -> Option<Span<'static>> {
     if count == 0 {
         return None;
     }

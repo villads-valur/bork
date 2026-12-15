@@ -3,7 +3,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
-use super::{HiddenCards, Theme};
+use super::{hidden_label, no_issues, HiddenCards, Theme};
 use crate::app::CardSize;
 use crate::ui::card::{self, CardContext, CARD_HEIGHT, CARD_HEIGHT_MEDIUM};
 use crate::ui::styles;
@@ -45,24 +45,16 @@ impl Theme for Classic {
 
         // The hidden-card counts sit on the border, so they never take a row
         // from the cards.
-        let count_label = |arrow: char, hidden: usize, short: bool| {
-            let text = if short {
-                format!(" {arrow}{hidden} ")
-            } else {
-                format!(" {arrow} {hidden} more ")
-            };
-            Line::styled(text, styles::dim_style())
-        };
         let border_width = width.saturating_sub(2) as usize;
-        let mut above = (hidden.above > 0).then(|| count_label('\u{2191}', hidden.above, false));
-        let mut below = (hidden.below > 0).then(|| count_label('\u{2193}', hidden.below, false));
+        let mut above = (hidden.above > 0).then(|| hidden_label('\u{2191}', hidden.above, false));
+        let mut below = (hidden.below > 0).then(|| hidden_label('\u{2193}', hidden.below, false));
         let above_on_top = above
             .as_ref()
             .is_some_and(|label| title.width() + label.width() < border_width);
         if let (false, Some(long_above), Some(long_below)) = (above_on_top, &above, &below) {
             if long_above.width() + long_below.width() > border_width {
-                above = Some(count_label('\u{2191}', hidden.above, true));
-                below = Some(count_label('\u{2193}', hidden.below, true));
+                above = Some(hidden_label('\u{2191}', hidden.above, true));
+                below = Some(hidden_label('\u{2193}', hidden.below, true));
             }
         }
         if let Some(above) = above {
@@ -95,5 +87,12 @@ impl Theme for Classic {
         let count_line =
             Line::from(Span::styled(count.to_string(), styles::dim_style())).centered();
         frame.render_widget(Paragraph::new(count_line), inner);
+    }
+
+    /// The count of cards below is on the column's bottom border already.
+    fn render_below_cards(&self, _frame: &mut Frame, _area: Rect, _hidden_below: usize) {}
+
+    fn render_empty(&self, frame: &mut Frame, area: Rect, _selected: bool) {
+        frame.render_widget(no_issues(), area);
     }
 }
