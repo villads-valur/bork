@@ -506,7 +506,7 @@ impl Project {
     /// Drop the link filter when its anchor issue no longer exists (e.g. it was
     /// deleted via the CLI while the filter was active), so the board doesn't
     /// get stuck showing nothing.
-    fn clear_stale_link_filter(&mut self) {
+    pub(crate) fn clear_stale_link_filter(&mut self) {
         let stale = self.filter.linked_to.as_deref().is_some_and(|anchor| {
             !self
                 .issues
@@ -528,13 +528,13 @@ impl Project {
     /// applied, so everything that reads cards through it (the drawn board,
     /// the cursor, counts, moves) agrees on what is visible.
     pub fn issues_in_column(&self, column: Column) -> Vec<(usize, &Issue)> {
-        let needle = self.filter.needle();
+        let needle = self.filter.query().to_lowercase();
         let matches: Vec<(usize, &Issue)> = self
             .issues
             .iter()
             .enumerate()
             .filter(|(_, issue)| {
-                issue.column == column && (needle.is_empty() || self.matches_search(issue, needle))
+                issue.column == column && (needle.is_empty() || self.matches_search(issue, &needle))
             })
             .filter(|(_, issue)| !self.filter.needs_you || self.needs_you(issue))
             .collect();
@@ -3162,12 +3162,13 @@ impl App {
 
     /// The board search as typed. It is the same on every project.
     pub fn search_query(&self) -> &str {
-        self.active_project().filter.query()
+        self.projects
+            .first()
+            .map_or("", |project| project.filter.query())
     }
 
-    /// Set the board search. This is the only place it is set: a search
-    /// filters every swimlane and stays on when switching project, so every
-    /// project gets it.
+    /// Set the board search. A search filters every swimlane and stays on
+    /// when switching project, so every project gets it.
     pub fn set_search_query(&mut self, query: &str) {
         for project in &mut self.projects {
             project.filter.set_query(query);
@@ -3229,7 +3230,7 @@ impl App {
     }
 
     pub fn has_active_search(&self) -> bool {
-        self.active_project().filter.has_query()
+        !self.search_query().is_empty()
     }
 
     /// Toggle the board filter to the selected issue's connected link component.
@@ -7956,10 +7957,10 @@ mod tests {
 
     #[test]
     fn search_and_the_other_filters_narrow_the_board_together() {
-        let mut linked = test_issue_titled("bork-1", "Fix login", Column::Todo);
-        linked.linked_issues = vec!["bork-2".into()];
-        let mut other = test_issue_titled("bork-2", "Add feature", Column::Todo);
-        other.linked_issues = vec!["bork-1".into()];
+        let mut linked = linked_issue("bork-1", &["bork-2"]);
+        linked.title = "Fix login".into();
+        let mut other = linked_issue("bork-2", &["bork-1"]);
+        other.title = "Add feature".into();
         let mut app = test_app(vec![
             linked,
             other,
@@ -7985,20 +7986,16 @@ mod tests {
         with_stack.github_stack = Some(77);
         let mut app = test_app(vec![with_pr, with_stack]);
 
-        let ids = |results: Vec<(usize, &Issue)>| -> Vec<String> {
-            results.iter().map(|(_, i)| i.id.clone()).collect()
-        };
-        assert_eq!(ids(searched(&mut app, Column::Todo, "#412")), ["bork-1"]);
-        assert_eq!(ids(searched(&mut app, Column::Todo, "412")), ["bork-1"]);
-        assert_eq!(
-            ids(searched(&mut app, Column::Todo, "stack #77")),
-            ["bork-2"]
-        );
-        assert_eq!(
-            ids(searched(&mut app, Column::Todo, "STACK #77")),
-            ["bork-2"]
-        );
-        assert!(searched(&mut app, Column::Todo, "#9").is_empty());
+        for (query, expected) in [
+            ("#412", vec!["bork-1"]),
+            ("412", vec!["bork-1"]),
+            ("stack #77", vec!["bork-2"]),
+            ("STACK #77", vec!["bork-2"]),
+            ("#9", vec![]),
+        ] {
+            app.set_search_query(query);
+            assert_eq!(shown_ids(app.project(), Column::Todo), expected, "{query}");
+        }
     }
 
     // ================================================================

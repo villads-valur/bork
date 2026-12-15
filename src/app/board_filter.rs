@@ -8,11 +8,9 @@
 /// them.
 #[derive(Debug, Default)]
 pub struct BoardFilter {
-    /// The search as typed. Set only through `App::set_search_query`, which
-    /// gives every project the same search.
+    /// The search as typed. Private, because every project has the same
+    /// search: `App` sets it on all of them (`App::set_search_query`).
     query: String,
-    /// `query` lowercased, which is what cards are matched against.
-    needle: String,
     /// When set, the board shows only the connected component of links that
     /// contains this issue id (the anchor itself plus everything reachable
     /// through `linked_issues`). Cleared with the same key or Esc.
@@ -22,23 +20,11 @@ pub struct BoardFilter {
 }
 
 impl BoardFilter {
-    /// The search as typed, for the search field and for highlighting.
     pub fn query(&self) -> &str {
         &self.query
     }
 
-    pub fn has_query(&self) -> bool {
-        !self.query.is_empty()
-    }
-
-    pub(super) fn needle(&self) -> &str {
-        &self.needle
-    }
-
     pub(super) fn set_query(&mut self, query: &str) {
-        if self.query != query {
-            self.query = query.to_string();
-            self.needle = query.to_lowercase();
-        }
+        self.query = query.to_string();
     }
 }

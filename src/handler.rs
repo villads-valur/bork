@@ -3038,16 +3038,8 @@ pub fn delete_issue_from_app(
         index,
         crate::clock::unix_now(),
     );
-    let removed = &entry.issue;
-    if project
-        .filter
-        .linked_to
-        .as_deref()
-        .is_some_and(|anchor| anchor.eq_ignore_ascii_case(&removed.id))
-    {
-        project.filter.linked_to = None;
-    }
-    project.marked_issues.remove(&removed.id.to_lowercase());
+    project.clear_stale_link_filter();
+    project.marked_issues.remove(&entry.issue.id.to_lowercase());
     project.clamp_all_rows();
     project.mark_dirty();
     Some(entry)
