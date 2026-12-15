@@ -548,8 +548,12 @@ mod test_server {
     // tools (an installed `tuicr`) that a test typing the name would start.
     // No prompt: dash prints it in front of the output of a command typed
     // before the shell was ready, so the first line would read `$ output`.
+    // `exit-empty off`: the server would otherwise quit when a test kills
+    // the last session, and a `new-session` from another test that reaches
+    // it at that moment fails.
     const CONFIG: &str = "set -g default-shell /bin/sh\n\
-        set -g default-command 'PATH=/usr/bin:/bin PS1= exec /bin/sh'\n";
+        set -g default-command 'PATH=/usr/bin:/bin PS1= exec /bin/sh'\n\
+        set -g exit-empty off\n";
 
     // `read` returns when the test process dies and its end of stdin closes.
     const WATCHDOG: &str = "trap '' INT TERM HUP\n\
@@ -580,6 +584,17 @@ mod test_server {
             .process_group(0)
             .spawn()
             .unwrap();
+
+        // Started here, once, so two tests never race to start it. Fails
+        // without tmux, and those tests skip themselves.
+        let _ = Command::new("tmux")
+            .arg("-S")
+            .arg(dir.join(SOCKET))
+            .arg("-f")
+            .arg(dir.join(CONFIG_FILE))
+            .arg("start-server")
+            .stderr(Stdio::null())
+            .status();
 
         TestServer {
             dir,
