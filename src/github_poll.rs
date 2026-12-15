@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use crate::app::Project;
 use crate::external::github;
 use crate::types::{Column, GithubStack, PrState, PrStatus};
-use crate::PrPollResult;
 
 const REVIEW_INTERVAL: u64 = 60;
 const DISCOVERY_INTERVAL: u64 = 300;
@@ -102,12 +101,119 @@ fn interval(priority: u8, state: Option<PrState>) -> u64 {
     }
 }
 
+/// Everything one GitHub poll learned about a project's PRs. The poller
+/// sends it whole and `apply_to` is the only place it reaches the board.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Snapshot {
+    /// A refresh began. Carries no data, only turns the spinner on.
+    pub started: bool,
+    pub authored_ready: bool,
+    pub reviews_ready: bool,
+    pub stack_errors: HashMap<u32, String>,
+    pub gh_missing: bool,
+    pub stacks_unsupported: bool,
+    pub prs: HashMap<String, PrStatus>,
+    pub prs_by_number: HashMap<u32, PrStatus>,
+    pub stacks: Option<Vec<GithubStack>>,
+    #[serde(skip)]
+    pub refreshed_stacks: Vec<u32>,
+    pub user_prs: Vec<PrStatus>,
+    pub review_requested_prs: Vec<PrStatus>,
+    pub review_stacks: Option<HashMap<u32, Option<u32>>>,
+    pub changes_requested_prs: Vec<u32>,
+    pub github_user: Option<String>,
+    pub loading_more: bool,
+    pub error: Option<String>,
+    /// A whole poll cycle has run since startup without an error, so this is
+    /// GitHub's state now rather than the cache from the last session.
+    #[serde(skip)]
+    pub fresh: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applied {
+    Unchanged,
+    /// Only loading state or the GitHub user changed.
+    Redraw,
+    /// PR data changed, so imports and title rewrites should run.
+    DataChanged,
+}
+
+impl Snapshot {
+    /// Stores the snapshot in the project's live state. Shared by the board
+    /// workers and the PR-only background poller.
+    pub fn apply_to(self, project: &mut Project) -> Applied {
+        project.github_available = !self.gh_missing;
+        let live = &mut project.live;
+        if self.started {
+            live.gh_missing = false;
+            live.pr_refreshing = true;
+            return Applied::Redraw;
+        }
+        let changed = !self.refreshed_stacks.is_empty()
+            || live.gh_missing != self.gh_missing
+            || live.stacks_unsupported != self.stacks_unsupported
+            || live.pr_refreshing
+            || live.authored_prs_ready != Some(self.authored_ready)
+            || live.review_prs_ready != Some(self.reviews_ready)
+            || live.stack_errors != self.stack_errors
+            || !live.pr_poll_done
+            || live.pr_poll_fresh != self.fresh
+            || live.pr_loading_more != self.loading_more
+            || live.github_error != self.error
+            || live.stacks_available != self.stacks.is_some()
+            || live.pr_statuses != self.prs
+            || live.pr_statuses_by_number != self.prs_by_number
+            || self
+                .stacks
+                .as_ref()
+                .is_some_and(|stacks| live.github_stacks != *stacks)
+            || live.user_prs != self.user_prs
+            || live.review_requested_prs != self.review_requested_prs
+            || live.review_stacks != self.review_stacks
+            || live.changes_requested_prs != self.changes_requested_prs;
+        let mut user_changed = false;
+        if self.github_user.is_some() && live.github_user != self.github_user {
+            live.github_user = self.github_user;
+            user_changed = true;
+        }
+        if !changed {
+            if user_changed {
+                return Applied::Redraw;
+            }
+            return Applied::Unchanged;
+        }
+        live.pr_refreshing = false;
+        live.authored_prs_ready = Some(self.authored_ready);
+        live.review_prs_ready = Some(self.reviews_ready);
+        live.stack_errors = self.stack_errors;
+        live.gh_missing = self.gh_missing;
+        live.stacks_unsupported = self.stacks_unsupported;
+        live.github_error = self.error;
+        live.pr_loading_more = self.loading_more;
+        live.pr_statuses = self.prs;
+        live.pr_statuses_by_number = self.prs_by_number;
+        live.stacks_available = self.stacks.is_some();
+        if let Some(stacks) = self.stacks {
+            live.github_stacks = stacks;
+        }
+        live.user_prs = self.user_prs;
+        live.review_requested_prs = self.review_requested_prs;
+        live.review_stacks = self.review_stacks;
+        live.changes_requested_prs = self.changes_requested_prs;
+        live.pr_poll_done = true;
+        live.pr_poll_fresh = self.fresh;
+        Applied::DataChanged
+    }
+}
+
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Cache {
     version: u8,
     remote: String,
-    pub result: PrPollResult,
+    pub result: Snapshot,
     statuses: HashMap<u32, Stamp>,
     branches: HashMap<String, Stamp>,
     stacks: HashMap<u32, Stamp>,
@@ -159,7 +265,7 @@ impl Cache {
         now < self.retry_after
     }
 
-    pub fn snapshot(&self, targets: &Targets) -> PrPollResult {
+    pub fn snapshot(&self, targets: &Targets) -> Snapshot {
         let mut result = self.result.clone();
         // Missing active membership briefly delays imports to avoid duplicate cards.
         // Historical stacks and refresh failures must not disable background imports.
@@ -668,6 +774,143 @@ mod tests {
                 head_branch: format!("branch-{member}"),
             }],
         }
+    }
+
+    fn empty_project() -> Project {
+        Project::new(
+            crate::test_support::test_config(),
+            crate::config::AppState::default(),
+        )
+    }
+
+    fn snapshot_with_pr(number: u32) -> Snapshot {
+        Snapshot {
+            prs: HashMap::from([(format!("branch-{number}"), pr(number))]),
+            prs_by_number: HashMap::from([(number, pr(number))]),
+            ..Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn the_first_snapshot_counts_as_new_data_even_when_empty() {
+        let mut project = empty_project();
+
+        assert_eq!(
+            Snapshot::default().apply_to(&mut project),
+            Applied::DataChanged
+        );
+
+        assert!(project.live.pr_poll_done);
+        assert_eq!(project.live.authored_prs_ready, Some(false));
+        assert!(project.github_available);
+    }
+
+    #[test]
+    fn a_snapshot_stores_its_prs_and_the_same_one_again_changes_nothing() {
+        let mut project = empty_project();
+
+        assert_eq!(
+            snapshot_with_pr(7).apply_to(&mut project),
+            Applied::DataChanged
+        );
+        assert_eq!(project.live.pr_statuses["branch-7"].number, 7);
+        assert_eq!(project.live.pr_statuses_by_number[&7].title, "PR 7");
+
+        assert_eq!(
+            snapshot_with_pr(7).apply_to(&mut project),
+            Applied::Unchanged
+        );
+        assert_eq!(
+            snapshot_with_pr(8).apply_to(&mut project),
+            Applied::DataChanged
+        );
+        assert!(!project.live.pr_statuses.contains_key("branch-7"));
+    }
+
+    #[test]
+    fn a_fresh_snapshot_marks_the_prs_fresh_even_with_the_same_data() {
+        let mut project = empty_project();
+        snapshot_with_pr(7).apply_to(&mut project);
+        assert!(!project.live.pr_poll_fresh);
+
+        let fresh = Snapshot {
+            fresh: true,
+            ..snapshot_with_pr(7)
+        };
+
+        assert_eq!(fresh.apply_to(&mut project), Applied::DataChanged);
+        assert!(project.live.pr_poll_fresh);
+    }
+
+    #[test]
+    fn a_started_refresh_only_turns_the_spinner_on_until_its_data_arrives() {
+        let mut project = empty_project();
+        snapshot_with_pr(7).apply_to(&mut project);
+        let started = Snapshot {
+            started: true,
+            ..Snapshot::default()
+        };
+
+        assert_eq!(started.apply_to(&mut project), Applied::Redraw);
+        assert!(project.live.pr_refreshing);
+        assert_eq!(project.live.pr_statuses_by_number[&7].number, 7);
+
+        // The same data still ends the refresh.
+        assert_eq!(
+            snapshot_with_pr(7).apply_to(&mut project),
+            Applied::DataChanged
+        );
+        assert!(!project.live.pr_refreshing);
+    }
+
+    #[test]
+    fn a_new_github_user_alone_is_a_redraw_and_a_missing_one_keeps_the_last() {
+        let mut project = empty_project();
+        Snapshot::default().apply_to(&mut project);
+        let with_user = Snapshot {
+            github_user: Some("octocat".into()),
+            ..Snapshot::default()
+        };
+
+        assert_eq!(with_user.apply_to(&mut project), Applied::Redraw);
+        assert_eq!(
+            Snapshot::default().apply_to(&mut project),
+            Applied::Unchanged
+        );
+        assert_eq!(project.live.github_user.as_deref(), Some("octocat"));
+    }
+
+    #[test]
+    fn a_snapshot_without_stacks_keeps_the_last_ones_but_marks_them_unavailable() {
+        let mut project = empty_project();
+        let with_stacks = Snapshot {
+            stacks: Some(vec![stack(1, 7)]),
+            ..Snapshot::default()
+        };
+        with_stacks.apply_to(&mut project);
+        assert!(project.live.stacks_available);
+
+        assert_eq!(
+            Snapshot::default().apply_to(&mut project),
+            Applied::DataChanged
+        );
+
+        assert!(!project.live.stacks_available);
+        assert_eq!(project.live.github_stacks.len(), 1);
+    }
+
+    #[test]
+    fn a_missing_gh_marks_github_as_unavailable_for_the_project() {
+        let mut project = empty_project();
+        let missing = Snapshot {
+            gh_missing: true,
+            ..Snapshot::default()
+        };
+
+        missing.apply_to(&mut project);
+
+        assert!(!project.github_available);
+        assert!(project.live.gh_missing);
     }
 
     fn cycle(cache: &mut Cache, targets: &Targets, now: u64, force: bool) -> Vec<Request> {
