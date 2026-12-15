@@ -31,7 +31,8 @@ Main Thread (50ms tick event loop)
 │   └── PR Status Worker (polls every 60s - GitHub PRs via gh api graphql)
 ├── Background PR Workers (per hidden project: PR poll every 180s + branch resolution
 │                          every 60s into `live.background_branches`; feed the sidebar's
-│                          needs-you dot only, no imports, assignment or cleanup)
+│                          needs-you dot and retitle cards imported from a renamed PR;
+│                          no imports, assignment or cleanup)
 └── Action Threads (fire-and-forget per user action)
 ```
 
@@ -82,7 +83,7 @@ src/
 ├── poller.rs         # The loop every background poller runs: idle while suspended, poll, send, wait, stop
 ├── types.rs          # Domain types (Issue, Column, AgentKind, IssueKind, PrStatus, etc.)
 ├── text.rs           # Wording helpers for user-facing messages (`count_of`: "1 issue", "3 issues")
-├── test_support.rs   # Test-only fixtures (test_config, test_config_named, test_issue, test_issue_titled, test_app, test_project) and `wait_until`; use these instead of new copies
+├── test_support.rs   # Test-only fixtures (test_config, test_config_named, test_issue, test_issue_titled, test_pr, test_app, test_project) and `wait_until`; use these instead of new copies
 ├── error.rs          # Error types
 ├── init.rs           # `bork init` subcommand (clone repo, scaffold .bork/ directory)
 ├── lock.rs           # Single-instance PID file lock + signal handlers (SIGTERM, SIGHUP) + watchdog that exits when the event loop is stuck on a hung-up terminal
