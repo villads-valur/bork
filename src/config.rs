@@ -606,7 +606,7 @@ fn apply_hooks(config: &mut AppConfig, table: &Table) {
         let Some(name) = key.strip_prefix("hooks.") else {
             continue;
         };
-        let Some(event) = HookEvent::parse(name) else {
+        let Ok(event) = parse_value_enum::<HookEvent>(name) else {
             if !config.unknown_hook_keys.contains(key) {
                 config.unknown_hook_keys.push(key.clone());
             }
@@ -990,17 +990,17 @@ mod tests {
             "[hooks]\npr_merged = \"global-merged\"\ncard_moved = \"global-moved\"\nchecks_failed = \"global-failed\"\nnot_an_event = \"x\"\n",
             "[hooks]\npr_merged = \"project-merged\"\ncard_moved = \"\"\n",
         );
-        let hooks: Vec<(&str, &str)> = cfg
+        let hooks: Vec<(HookEvent, &str)> = cfg
             .hooks
             .iter()
-            .map(|(event, command)| (event.name(), command.as_str()))
+            .map(|(event, command)| (*event, command.as_str()))
             .collect();
         assert_eq!(
             hooks,
             vec![
-                ("pr_merged", "project-merged"),
-                ("checks_failed", "global-failed"),
-                ("card_moved", ""),
+                (HookEvent::PrMerged, "project-merged"),
+                (HookEvent::ChecksFailed, "global-failed"),
+                (HookEvent::CardMoved, ""),
             ]
         );
         assert_eq!(cfg.unknown_hook_keys, vec!["hooks.not_an_event"]);

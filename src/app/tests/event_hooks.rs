@@ -1,20 +1,5 @@
 use super::*;
 
-fn set_status(app: &mut App, idx: usize, status: AgentStatus) {
-    let session = app.project().issues[idx].session_name("bork");
-    app.project_mut()
-        .live
-        .active_sessions
-        .insert(session.clone());
-    app.project_mut().live.agent_statuses.insert(
-        session,
-        AgentStatusInfo {
-            status,
-            activity: None,
-            updated_at: 0,
-        },
-    );
-}
 use crate::event_hooks::HookEvent;
 
 /// Card `bork-1` in To Do with PRs and git polled and `hooks` configured.
@@ -124,7 +109,7 @@ fn requested_changes_run_changes_requested_each_time_they_are_requested() {
 fn needs_you_runs_once_per_reason_until_nothing_needs_you() {
     let mut app = hooks_app(&[(HookEvent::NeedsYou, "echo needs")]);
     app.project_mut().issues[0].column = Column::InProgress;
-    set_status(&mut app, 0, AgentStatus::Busy);
+    set_agent_status_info(&mut app, "bork-bork-1", AgentStatus::Busy, None);
     app.project_mut().collect_hook_runs(0);
 
     let mut ran = Vec::new();
@@ -134,7 +119,7 @@ fn needs_you_runs_once_per_reason_until_nothing_needs_you() {
         AgentStatus::Busy,
         AgentStatus::WaitingPermission,
     ] {
-        set_status(&mut app, 0, status);
+        set_agent_status_info(&mut app, "bork-bork-1", status, None);
         let runs = app.project_mut().collect_hook_runs(0);
         if let Some(run) = runs.first() {
             assert!(env_of(run, "BORK_REASON").is_some());
@@ -211,10 +196,10 @@ fn conflicts_run_pr_conflicting_once_per_conflict_even_behind_failing_checks() {
 #[test]
 fn an_agent_going_idle_runs_agent_finished_with_the_run_length() {
     let mut app = hooks_app(&[(HookEvent::AgentFinished, "echo done")]);
-    set_status(&mut app, 0, AgentStatus::Busy);
+    set_agent_status_info(&mut app, "bork-bork-1", AgentStatus::Busy, None);
     app.project_mut().collect_hook_runs(100);
 
-    set_status(&mut app, 0, AgentStatus::Idle);
+    set_agent_status_info(&mut app, "bork-bork-1", AgentStatus::Idle, None);
     let runs = app.project_mut().collect_hook_runs(160);
 
     assert_eq!(runs.len(), 1);

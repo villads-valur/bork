@@ -19,6 +19,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
 use crate::app::{App, Project};
@@ -32,7 +33,8 @@ use crate::types::{
 const HOOK_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What a hook is run for. The config key is `hooks.<name>`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ValueEnum)]
+#[value(rename_all = "snake_case")]
 pub enum HookEvent {
     /// The card got its first PR.
     PrOpened,
@@ -59,39 +61,11 @@ pub enum HookEvent {
     ReviewRequested,
 }
 
-impl HookEvent {
-    const ALL: [HookEvent; 10] = [
-        HookEvent::PrOpened,
-        HookEvent::PrReady,
-        HookEvent::PrMerged,
-        HookEvent::ChecksFailed,
-        HookEvent::ChangesRequested,
-        HookEvent::PrConflicting,
-        HookEvent::NeedsYou,
-        HookEvent::CardMoved,
-        HookEvent::AgentFinished,
-        HookEvent::ReviewRequested,
-    ];
-
-    pub fn name(self) -> &'static str {
-        match self {
-            HookEvent::PrOpened => "pr_opened",
-            HookEvent::PrReady => "pr_ready",
-            HookEvent::PrMerged => "pr_merged",
-            HookEvent::ChecksFailed => "checks_failed",
-            HookEvent::ChangesRequested => "changes_requested",
-            HookEvent::PrConflicting => "pr_conflicting",
-            HookEvent::NeedsYou => "needs_you",
-            HookEvent::CardMoved => "card_moved",
-            HookEvent::AgentFinished => "agent_finished",
-            HookEvent::ReviewRequested => "review_requested",
-        }
-    }
-
-    pub fn parse(name: &str) -> Option<HookEvent> {
-        HookEvent::ALL
-            .into_iter()
-            .find(|event| event.name() == name)
+/// The name the config key and `BORK_EVENT` use, e.g. `pr_opened`.
+impl std::fmt::Display for HookEvent {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let value = self.to_possible_value().expect("no variant is skipped");
+        f.write_str(value.get_name())
     }
 }
 
@@ -244,7 +218,10 @@ impl Project {
         if *unknown == self.hook_snapshots.logged_unknown_keys {
             return;
         }
-        let events: Vec<&str> = HookEvent::ALL.iter().map(|event| event.name()).collect();
+        let events: Vec<String> = HookEvent::value_variants()
+            .iter()
+            .map(HookEvent::to_string)
+            .collect();
         let lines: Vec<String> = unknown
             .iter()
             .map(|key| {
@@ -293,7 +270,7 @@ fn hook_run(
         .map(|wt| root.join(wt))
         .filter(|path| path.is_dir());
     let mut env = vec![
-        ("BORK_EVENT", change.event.name().to_string()),
+        ("BORK_EVENT", change.event.to_string()),
         ("BORK_ISSUE_ID", issue.id.clone()),
         ("BORK_ISSUE_TITLE", issue.title.clone()),
         ("BORK_PROJECT", config.project_name.clone()),
@@ -523,13 +500,10 @@ pub fn due_runs(app: &mut App, now: u64) -> Vec<HookRun> {
 /// change itself provides, like `BORK_RUN_SECS`.
 pub fn fire_by_hand(
     project_root: &Path,
-    event: &str,
+    event: HookEvent,
     issue_id: &str,
     extra_env: &[String],
 ) -> anyhow::Result<()> {
-    let names: Vec<&str> = HookEvent::ALL.iter().map(|event| event.name()).collect();
-    let event = HookEvent::parse(event)
-        .ok_or_else(|| anyhow::anyhow!("Unknown event '{event}'. Events: {}", names.join(", ")))?;
     let extra_env: Vec<(&str, &str)> = extra_env
         .iter()
         .map(|pair| {
@@ -542,13 +516,9 @@ pub fn fire_by_hand(
         .hooks
         .get(&event)
         .filter(|command| !command.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("No hooks.{} command is configured", event.name()))?;
+        .ok_or_else(|| anyhow::anyhow!("No hooks.{event} command is configured"))?;
     let state = crate::config::load_state(project_root);
-    let issue = state
-        .issues
-        .iter()
-        .find(|issue| issue.id.eq_ignore_ascii_case(issue_id))
-        .ok_or_else(|| anyhow::anyhow!("Issue '{issue_id}' not found"))?;
+    let issue = crate::ops::find_issue(&state.issues, issue_id)?;
 
     let branch = issue
         .worktree
@@ -571,8 +541,7 @@ pub fn fire_by_hand(
     );
 
     println!(
-        "Running hooks.{} for {} in {}",
-        event.name(),
+        "Running hooks.{event} for {} in {}",
         issue.id,
         run.cwd.display()
     );
@@ -586,11 +555,7 @@ pub fn fire_by_hand(
     }
     let status = shell_command(&run).envs(env).status()?;
     if !status.success() {
-        anyhow::bail!(
-            "hooks.{} exited {}",
-            event.name(),
-            status.code().unwrap_or(-1)
-        );
+        anyhow::bail!("hooks.{event} exited {}", status.code().unwrap_or(-1));
     }
     Ok(())
 }
@@ -652,7 +617,7 @@ fn last_stderr_line(
 /// discarded; a failure comes back as an error log line ending in the last
 /// line the hook wrote to stderr.
 fn run_hook(run: &HookRun, timeout: Duration, running: &AtomicI32) -> Result<(), String> {
-    let name = run.event.name();
+    let name = run.event;
     let issue_id = &run.issue_id;
     let mut child = shell_command(run)
         .stdin(Stdio::null())
@@ -715,13 +680,15 @@ fn run_hook(run: &HookRun, timeout: Duration, running: &AtomicI32) -> Result<(),
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::parse_value_enum;
 
     #[test]
     fn every_event_parses_back_from_its_name() {
-        for event in HookEvent::ALL {
-            assert_eq!(HookEvent::parse(event.name()), Some(event));
+        for &event in HookEvent::value_variants() {
+            assert_eq!(parse_value_enum(&event.to_string()), Ok(event));
         }
-        assert_eq!(HookEvent::parse("pr_closed"), None);
+        assert_eq!(HookEvent::PrConflicting.to_string(), "pr_conflicting");
+        assert!(parse_value_enum::<HookEvent>("pr_closed").is_err());
     }
 
     fn test_run(dir: &std::path::Path, command: &str) -> HookRun {
@@ -838,7 +805,7 @@ mod tests {
 
         fire_by_hand(
             dir.path(),
-            "card_moved",
+            HookEvent::CardMoved,
             "BORK-1",
             &["BORK_FROM_COLUMN=To Do".to_string()],
         )
@@ -849,17 +816,12 @@ mod tests {
     }
 
     #[test]
-    fn firing_an_unknown_or_unconfigured_event_by_hand_fails() {
+    fn firing_an_unconfigured_event_by_hand_fails() {
         let dir = tempfile::tempdir().unwrap();
         hand_fire_project(dir.path());
 
-        let unknown = fire_by_hand(dir.path(), "pr_closed", "bork-1", &[]).unwrap_err();
-        let unset = fire_by_hand(dir.path(), "pr_merged", "bork-1", &[]).unwrap_err();
+        let unset = fire_by_hand(dir.path(), HookEvent::PrMerged, "bork-1", &[]).unwrap_err();
 
-        assert!(
-            unknown.to_string().starts_with("Unknown event 'pr_closed'"),
-            "{unknown}"
-        );
         assert_eq!(
             unset.to_string(),
             "No hooks.pr_merged command is configured"

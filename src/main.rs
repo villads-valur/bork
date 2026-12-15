@@ -1158,7 +1158,7 @@ fn main() -> anyhow::Result<()> {
         Some(Command::Issue { command }) => run_issue_command(command),
         Some(Command::Hooks {
             command: HooksCommand::Fire { event, id, env },
-        }) => event_hooks::fire_by_hand(&config::find_project_root(), &event, &id, &env),
+        }) => event_hooks::fire_by_hand(&config::find_project_root(), event, &id, &env),
         Some(Command::Integration { command }) => run_integration_command(command),
         Some(Command::Config { command }) => run_config_command(command),
         Some(Command::Cloud { command }) => match command {
@@ -1600,8 +1600,9 @@ fn require_config_key(name: &str) -> anyhow::Result<&'static config::ConfigKey> 
 enum HooksCommand {
     /// Run an event's hook for a card now, with the variables bork gives it
     Fire {
-        /// Event (pr_opened, pr_ready, pr_merged, checks_failed, changes_requested, needs_you, card_moved, agent_finished, review_requested)
-        event: String,
+        /// Event to run the hook for
+        #[arg(value_enum, ignore_case = true)]
+        event: event_hooks::HookEvent,
 
         /// Card to run it for (e.g. bork-3)
         id: String,
@@ -3561,9 +3562,7 @@ impl Tui {
         self.state_poll_counter += 1;
         if self.state_poll_counter >= STATE_POLL_TICKS {
             self.state_poll_counter = 0;
-            for run in event_hooks::due_runs(&mut self.app, clock::unix_now()) {
-                self.hook_runner.queue(run);
-            }
+            self.queue_due_hooks();
             self.poll_watched_files();
             self.poll_project_files();
         }
@@ -3571,6 +3570,14 @@ impl Tui {
         self.hint_at_prune();
 
         self.needs_redraw |= self.app.clear_expired_message();
+    }
+
+    /// Hands the `[hooks]` runs the focused board's changes call for to the
+    /// hook thread.
+    fn queue_due_hooks(&mut self) {
+        for run in event_hooks::due_runs(&mut self.app, clock::unix_now()) {
+            self.hook_runner.queue(run);
+        }
     }
 
     /// A hint when a project has a lot of worktrees on disk and hasn't been
@@ -3977,6 +3984,19 @@ mod tests {
         assert_eq!(column, Some(Column::CodeReview));
         assert_eq!(mode, Some(AgentMode::Yolo));
         assert_eq!(kind, Some(IssueKind::Orchestrator));
+    }
+
+    #[test]
+    fn hooks_fire_takes_any_event_by_name() {
+        let cli = parse_cli(&["hooks", "fire", "PR_Conflicting", "bork-1"]).unwrap();
+        let Some(Command::Hooks {
+            command: HooksCommand::Fire { event, .. },
+        }) = cli.command
+        else {
+            panic!("expected `hooks fire`");
+        };
+        assert_eq!(event, event_hooks::HookEvent::PrConflicting);
+        assert!(parse_cli(&["hooks", "fire", "pr_closed", "bork-1"]).is_err());
     }
 
     #[test]
