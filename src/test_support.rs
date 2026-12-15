@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use crate::app::{App, Project};
 use crate::config::{AppConfig, AppState};
 use crate::external::linear::LinearIssue;
-use crate::types::{AgentKind, Column, Issue};
+use crate::types::{AgentKind, ChecksStatus, Column, Issue, PrState, PrStatus, ReviewDecision};
 
 /// Config for a project called `bork` rooted at `/tmp/test-bork`.
 pub fn test_config() -> AppConfig {
@@ -46,6 +46,29 @@ pub fn test_linear_issue(id: &str, identifier: &str, title: &str) -> LinearIssue
         priority: 2,
         state_name: "In Progress".to_string(),
         team_key: "TEST".to_string(),
+    }
+}
+
+/// An open, approved, green PR titled `PR #{number}` on `branch`.
+pub fn test_pr(number: u32, branch: &str) -> PrStatus {
+    PrStatus {
+        number,
+        title: format!("PR #{}", number),
+        url: format!("https://github.com/test/repo/pull/{}", number),
+        author: "testuser".into(),
+        state: PrState::Open,
+        is_draft: false,
+        checks: Some(ChecksStatus::Success),
+        review: Some(ReviewDecision::Approved),
+        additions: 10,
+        deletions: 5,
+        head_branch: branch.into(),
+        is_cross_repository: false,
+        merge_blocker: None,
+        merge_queue: None,
+        unresolved_threads: 0,
+        unresolved_threads_by_you: 0,
+        updated_at: String::new(),
     }
 }
 
