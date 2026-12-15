@@ -400,6 +400,11 @@ pub struct Issue {
     pub pr_import_baseline: Option<PrImportBaseline>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack_review_import: Option<StackReviewImport>,
+    /// The title a card imported from Linear last took from its ticket or
+    /// project, so a title the user edited since can be told apart. Missing
+    /// in older states, where the first poll that matches fills it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_title: Option<String>,
 
     /// IDs of other issues in the same project this one is tied to.
     /// Links are symmetric: each side stores the other's id.
@@ -491,6 +496,7 @@ impl Issue {
             github_stack: None,
             pr_import_baseline: None,
             stack_review_import: None,
+            linear_title: None,
             linked_issues: Vec::new(),
             parked_after_pr_close: false,
             rolled_up: false,
@@ -781,16 +787,65 @@ impl Issue {
             .collect()
     }
 
-    pub fn is_any_linear_imported(&self) -> bool {
-        self.linear_links.iter().any(|l| l.imported)
-    }
-
     pub fn is_any_pr_imported(&self) -> bool {
         self.github_pr_links.iter().any(|l| l.imported)
             || self
                 .stack_review_import
                 .as_ref()
                 .is_some_and(|import| self.github_stack == Some(import.stack_number))
+    }
+
+    /// The PR this card was imported from. A PR attached to a card the user
+    /// created is never one, however many PRs the card links.
+    pub fn imported_pr_number(&self) -> Option<u32> {
+        self.github_pr_links
+            .iter()
+            .find(|link| link.imported)
+            .map(|link| link.number)
+    }
+
+    /// The rule for every imported card: it takes its source's `current`
+    /// title only while it still has the title bork `gave` it, so a title
+    /// the user edited stays. Returns whether the title changed.
+    fn follow_source_title(&mut self, gave: Option<&str>, current: &str) -> bool {
+        if self.title == current || gave != Some(self.title.as_str()) {
+            return false;
+        }
+        self.title = current.to_string();
+        true
+    }
+
+    /// Takes the current title of the PR this card was imported from, and
+    /// returns whether the card's title changed. The title bork gave the
+    /// card is the import baseline's, or without one (a picker import, or
+    /// one from before baselines existed) the title the PR had before this
+    /// poll.
+    pub fn follow_imported_pr_title(&mut self, previous: Option<&str>, current: &str) -> bool {
+        let baseline_title = self.pr_import_baseline.as_ref().map(|b| b.title.clone());
+        let gave = baseline_title.as_deref().or(previous);
+        if !self.follow_source_title(gave, current) {
+            return false;
+        }
+        if let Some(baseline) = &mut self.pr_import_baseline {
+            baseline.title = current.to_string();
+        }
+        true
+    }
+
+    /// Takes the current title of the Linear ticket or project this card
+    /// was imported from, and returns whether the card changed and must be
+    /// saved. The title bork gave the card is `linear_title`, or while that
+    /// is missing the title Linear had before this poll. A card that has
+    /// the current title gets it recorded, so a rename made while bork is
+    /// not running is still followed.
+    pub fn follow_imported_linear_title(&mut self, previous: Option<&str>, current: &str) -> bool {
+        let recorded = self.linear_title.clone();
+        let retitled = self.follow_source_title(recorded.as_deref().or(previous), current);
+        if self.title != current || recorded.as_deref() == Some(current) {
+            return retitled;
+        }
+        self.linear_title = Some(current.to_string());
+        true
     }
 
     pub fn primary_pr_import_source(&self) -> Option<PrImportSource> {
