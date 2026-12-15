@@ -1019,6 +1019,7 @@ mod tests {
         // A session the first project started, named the way bork always has.
         let session = format!("{name}-{name}-1");
         crate::external::tmux::create_session(&session, first_dir.path()).unwrap();
+        let _cleanup = crate::external::tmux::KillOnDrop(&session);
 
         crate::global_config::with_test_config_home(home.path(), || {
             crate::global_config::register_project(&name, first_dir.path()).unwrap();
@@ -1032,7 +1033,6 @@ mod tests {
             };
             assert!(refused.contains("already registered"), "{refused}");
         });
-        crate::external::tmux::kill_session(&session).unwrap();
     }
 
     fn linear(identifier: &str, url: &str) -> LinkedLinear {
