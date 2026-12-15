@@ -3426,41 +3426,15 @@ impl Tui {
                 continue;
             }
             self.last_linear_error = None;
+            let being_edited: HashSet<String> = app
+                .dialog()
+                .and_then(|dialog| dialog.editing_issue_id.clone())
+                .into_iter()
+                .collect();
             for project in &mut app.projects {
-                Self::apply_linear_poll(project, &result);
+                project.apply_linear_poll(&result, &being_edited);
             }
         }
-    }
-
-    /// Stores a successful Linear poll and retitles the cards imported from it.
-    fn apply_linear_poll(project: &mut Project, result: &LinearPollResult) {
-        project.live.linear_issues = result.issues.clone();
-        let linear_titles: Vec<(String, String)> = project
-            .live
-            .linear_issues
-            .iter()
-            .map(|i| (i.id.clone(), i.title.clone()))
-            .collect();
-        for issue in &mut project.issues {
-            if issue.is_any_linear_imported() {
-                if let Some(first_link) = issue.linear_links.first() {
-                    if let Some((_, title)) =
-                        linear_titles.iter().find(|(id, _)| id == &first_link.id)
-                    {
-                        issue.title = title.clone();
-                    }
-                }
-            }
-            let imported_project = issue
-                .linear_projects
-                .iter()
-                .find(|p| p.imported)
-                .and_then(|link| result.projects.iter().find(|p| p.id == link.id));
-            if let Some(linear_project) = imported_project {
-                issue.title = linear_project.name.clone();
-            }
-        }
-        project.live.linear_projects = result.projects.clone();
     }
 
     /// The port worker only looks at ports held by the live agent sessions.

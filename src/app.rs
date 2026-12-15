@@ -20,7 +20,7 @@ const MAX_CLEANUP_ATTEMPTS: u32 = 5;
 use crate::attention::Attention;
 use crate::config::{AppConfig, AppState, DEFAULT_REVIEW_PROMPT};
 use crate::external::git::PollClass;
-use crate::external::linear::{LinearIssue, LinearProject};
+use crate::external::linear::{LinearIssue, LinearPollResult, LinearProject};
 use crate::prune::{PruneAction, PruneCandidate};
 use crate::text::count_of;
 use crate::types::{
@@ -1470,6 +1470,56 @@ impl Project {
         changed
     }
 
+    /// The Linear title a card follows: the name of the project it was
+    /// imported from, else the title of the ticket it was imported from.
+    fn imported_linear_title<'a>(
+        issue: &Issue,
+        tickets: &'a [LinearIssue],
+        projects: &'a [LinearProject],
+    ) -> Option<&'a str> {
+        let imported_project = issue.linear_projects.iter().find(|link| link.imported);
+        if let Some(link) = imported_project {
+            let project = projects.iter().find(|project| project.id == link.id)?;
+            return Some(&project.name);
+        }
+        let link = issue.linear_links.iter().find(|link| link.imported)?;
+        let ticket = tickets.iter().find(|ticket| ticket.id == link.id)?;
+        Some(&ticket.title)
+    }
+
+    /// Stores a successful Linear poll and retitles the cards imported from
+    /// a ticket or project it found renamed (the rule is
+    /// `Issue::follow_imported_linear_title`). A `protected` card is open in
+    /// the edit dialog, whose save would put the old title back. Marks the
+    /// board dirty and returns true when a card changed.
+    pub fn apply_linear_poll(
+        &mut self,
+        result: &LinearPollResult,
+        protected: &HashSet<String>,
+    ) -> bool {
+        let live = &self.live;
+        let mut changed = false;
+        for issue in &mut self.issues {
+            if protected.contains(&issue.id) {
+                continue;
+            }
+            let Some(current) =
+                Self::imported_linear_title(issue, &result.issues, &result.projects)
+            else {
+                continue;
+            };
+            let previous =
+                Self::imported_linear_title(issue, &live.linear_issues, &live.linear_projects);
+            changed |= issue.follow_imported_linear_title(previous, current);
+        }
+        self.live.linear_issues = result.issues.clone();
+        self.live.linear_projects = result.projects.clone();
+        if changed {
+            self.mark_dirty();
+        }
+        changed
+    }
+
     pub fn sync_prs_as_issues(&mut self) -> (bool, Option<String>) {
         if !self.live.pr_poll_done {
             return (false, None);
@@ -2404,6 +2454,7 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
         github_stack: _,
         pr_import_baseline: _,
         stack_review_import: _,
+        linear_title: _,
         linked_issues: _,
         parked_after_pr_close: _,
         rolled_up: _,
@@ -2452,6 +2503,7 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
     merge_field!(github_stack);
     merge_field!(pr_import_baseline);
     merge_field!(stack_review_import);
+    merge_field!(linear_title);
     merge_field!(linked_issues);
     merge_field!(parked_after_pr_close);
     merge_field!(rolled_up);
@@ -8388,6 +8440,179 @@ mod tests {
             state_name: "In Progress".to_string(),
             team_key: "TEST".to_string(),
         }
+    }
+
+    /// A board whose only card was imported from the Linear ticket `lin-1`
+    /// while the ticket was titled "Fix login", with that poll applied.
+    fn board_with_card_imported_from_linear() -> App {
+        let mut issue = test_issue_titled("bork-1", "Fix login", Column::Todo);
+        issue.linear_links.push(LinkedLinear {
+            id: "lin-1".into(),
+            identifier: "TEST-1".into(),
+            url: String::new(),
+            imported: true,
+        });
+        let mut app = test_app(vec![issue]);
+        linear_poll_finds_title(&mut app, "Fix login", &[]);
+        app.project_mut().state_dirty = false;
+        app
+    }
+
+    /// A Linear poll in which ticket `lin-1` is titled `title`. Returns
+    /// whether a card changed.
+    fn linear_poll_finds_title(app: &mut App, title: &str, protected: &[&str]) -> bool {
+        let result = LinearPollResult {
+            issues: vec![test_linear_issue("lin-1", "TEST-1", title)],
+            projects: Vec::new(),
+            error: None,
+        };
+        let protected = protected.iter().map(|id| id.to_string()).collect();
+        app.project_mut().apply_linear_poll(&result, &protected)
+    }
+
+    #[test]
+    fn linear_card_takes_the_new_title_of_its_ticket() {
+        let mut app = board_with_card_imported_from_linear();
+
+        assert!(linear_poll_finds_title(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
+
+        assert_eq!(app.project().issues[0].title, "Fix the login redirect");
+        assert!(app.project().state_dirty);
+    }
+
+    #[test]
+    fn linear_poll_with_nothing_renamed_leaves_the_board_clean() {
+        let mut app = board_with_card_imported_from_linear();
+
+        assert!(!linear_poll_finds_title(&mut app, "Fix login", &[]));
+
+        assert_eq!(app.project().issues[0].title, "Fix login");
+        assert!(!app.project().state_dirty);
+    }
+
+    #[test]
+    fn linear_card_with_a_hand_edited_title_keeps_it_across_polls() {
+        let mut app = board_with_card_imported_from_linear();
+        app.project_mut().issues[0].title = "Login bug (mine)".into();
+
+        assert!(!linear_poll_finds_title(&mut app, "Fix login", &[]));
+        assert!(!linear_poll_finds_title(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
+        assert!(!linear_poll_finds_title(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
+
+        assert_eq!(app.project().issues[0].title, "Login bug (mine)");
+        assert!(!app.project().state_dirty);
+    }
+
+    #[test]
+    fn linear_card_follows_a_rename_made_while_bork_was_not_running() {
+        let app = board_with_card_imported_from_linear();
+        let saved = serde_json::to_string(&app.project().issues).unwrap();
+        let mut restarted = test_app(serde_json::from_str(&saved).unwrap());
+
+        assert!(linear_poll_finds_title(
+            &mut restarted,
+            "Fix the login redirect",
+            &[]
+        ));
+
+        assert_eq!(
+            restarted.project().issues[0].title,
+            "Fix the login redirect"
+        );
+    }
+
+    #[test]
+    fn linear_card_saved_before_titles_were_recorded_keeps_an_edited_title() {
+        let mut app = board_with_card_imported_from_linear();
+        let issue = &mut app.project_mut().issues[0];
+        issue.linear_title = None;
+        issue.title = "Login bug (mine)".into();
+        let saved = serde_json::to_string(&app.project().issues).unwrap();
+        let mut restarted = test_app(serde_json::from_str(&saved).unwrap());
+
+        assert!(!linear_poll_finds_title(&mut restarted, "Fix login", &[]));
+
+        assert_eq!(restarted.project().issues[0].title, "Login bug (mine)");
+    }
+
+    #[test]
+    fn linear_card_open_in_the_edit_dialog_is_not_retitled_under_it() {
+        let mut app = board_with_card_imported_from_linear();
+
+        assert!(!linear_poll_finds_title(
+            &mut app,
+            "Fix the login redirect",
+            &["bork-1"]
+        ));
+        assert_eq!(app.project().issues[0].title, "Fix login");
+
+        // The dialog saved the title unchanged, so the next poll catches up.
+        assert!(linear_poll_finds_title(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
+        assert_eq!(app.project().issues[0].title, "Fix the login redirect");
+    }
+
+    #[test]
+    fn card_with_an_attached_linear_ticket_keeps_its_title() {
+        let mut app = board_with_card_imported_from_linear();
+        app.project_mut().issues[0].linear_links[0].imported = false;
+        app.project_mut().issues[0].linear_title = None;
+
+        assert!(!linear_poll_finds_title(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
+
+        assert_eq!(app.project().issues[0].title, "Fix login");
+    }
+
+    #[test]
+    fn orchestrator_imported_from_a_linear_project_follows_its_name() {
+        let mut issue = test_issue_titled("bork-1", "Billing revamp", Column::Todo);
+        issue.kind = IssueKind::Orchestrator;
+        issue
+            .linear_projects
+            .push(crate::types::LinkedLinearProject {
+                id: "proj-1".into(),
+                slug: "abc123".into(),
+                name: "Billing revamp".into(),
+                url: String::new(),
+                imported: true,
+            });
+        let mut app = test_app(vec![issue]);
+        let poll_naming_project = |name: &str| LinearPollResult {
+            issues: Vec::new(),
+            projects: vec![LinearProject {
+                id: "proj-1".into(),
+                slug: "abc123".into(),
+                name: name.into(),
+                url: String::new(),
+                status_name: "Started".into(),
+            }],
+            error: None,
+        };
+        let project = app.project_mut();
+        project.apply_linear_poll(&poll_naming_project("Billing revamp"), &HashSet::new());
+
+        assert!(project.apply_linear_poll(&poll_naming_project("Billing v2"), &HashSet::new()));
+
+        assert_eq!(project.issues[0].title, "Billing v2");
     }
 
     #[test]
