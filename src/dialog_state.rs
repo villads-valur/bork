@@ -329,8 +329,6 @@ impl DialogState {
 
     pub fn push_char(&mut self, c: char) {
         match self.current_field() {
-            // Cloud cards keep their kind; the selector never offers Cloud.
-            DialogField::Kind if self.kind == IssueKind::Cloud => {}
             DialogField::Kind => {
                 let idx = KIND_ORDER.iter().position(|k| *k == self.kind).unwrap_or(0);
                 match c {
