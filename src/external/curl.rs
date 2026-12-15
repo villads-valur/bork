@@ -1,5 +1,5 @@
 //! A tiny HTTPS client built on `curl --config -`, for the services bork
-//! talks to without a CLI of their own (Cursor's API, Linear's GraphQL API).
+//! talks to without a CLI of their own (Linear's GraphQL API).
 //!
 //! Everything about a request (URL, method, headers, credentials, body) goes
 //! to curl as a config file on stdin, so `ps` only ever shows the fixed
@@ -48,12 +48,6 @@ impl CurlConfig {
         config.push("request", method);
         config.push("max-time", &max_time_secs.to_string());
         config
-    }
-
-    /// Send HTTP Basic auth with `user` and an empty password.
-    pub fn basic_user(mut self, user: &str) -> Self {
-        self.push("user", &format!("{user}:"));
-        self
     }
 
     /// Add a header, written out as `Name: value`.
@@ -291,7 +285,7 @@ pub(crate) mod tests {
     #[test]
     fn a_request_is_one_option_per_line_in_order() {
         let config = CurlConfig::new("POST", "https://example.com/x", 30)
-            .basic_user("key")
+            .header("Authorization: key")
             .header("Accept: application/json")
             .json_body("{}");
 
@@ -301,7 +295,7 @@ pub(crate) mod tests {
                 ("url", "https://example.com/x"),
                 ("request", "POST"),
                 ("max-time", "30"),
-                ("user", "key:"),
+                ("header", "Authorization: key"),
                 ("header", "Accept: application/json"),
                 ("header", "Content-Type: application/json"),
                 ("data-raw", "{}"),
@@ -334,7 +328,8 @@ pub(crate) mod tests {
 
     #[test]
     fn debug_hides_the_config() {
-        let config = CurlConfig::new("GET", "https://example.com", 20).basic_user("s3cret");
+        let config =
+            CurlConfig::new("GET", "https://example.com", 20).header("Authorization: s3cret");
         assert_eq!(format!("{config:?}"), "CurlConfig(***)");
     }
 
@@ -430,7 +425,8 @@ pub(crate) mod tests {
         .unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let config = CurlConfig::new("GET", "https://example.com/v1/me", 20).basic_user(SECRET);
+        let config = CurlConfig::new("GET", "https://example.com/v1/me", 20)
+            .header(&format!("Authorization: {SECRET}"));
         let response = send_with(&script.to_string_lossy(), &config).unwrap();
         assert_eq!(response.status, 200);
         assert_eq!(response.body, "{\"ok\":true}");
@@ -442,7 +438,10 @@ pub(crate) mod tests {
         assert_eq!(argv.lines().collect::<Vec<_>>(), CURL_ARGS);
         assert!(!argv.contains(SECRET), "key in argv: {argv}");
         assert!(!env.contains(SECRET), "key in env");
-        assert!(stdin.contains(&format!("user = \"{SECRET}:\"")), "{stdin}");
+        assert!(
+            stdin.contains(&format!("header = \"Authorization: {SECRET}\"")),
+            "{stdin}"
+        );
     }
 
     #[test]
