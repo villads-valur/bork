@@ -949,7 +949,7 @@ mod tests {
     #[test]
     fn a_server_that_was_never_started_has_no_sessions() {
         // What `has-session`, `kill-session` and `list-panes` all print when
-        // the socket doesn't exist (tmux 3.5a on Linux and 3.7c on macOS).
+        // the socket doesn't exist (tmux 3.5a on Linux and 3.8 on macOS).
         assert!(is_missing_session_error(
             "error connecting to /private/tmp/tmux-501/default (No such file or directory)"
         ));
