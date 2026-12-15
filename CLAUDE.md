@@ -66,6 +66,7 @@ All user-facing actions act on the project in the currently focused swimlane (no
 src/
 ├── main.rs           # Entry point, CLI (clap), event loop, terminal setup, worker management
 ├── app.rs            # App/Project/LiveState/SidebarState structs, navigation, worktree detection
+├── app/board_filter.rs # BoardFilter: which cards a project's board shows (search, linked issues, needs-you)
 ├── agent_config.rs   # Agent preferences from layered config + PATH detection
 ├── toml_lite.rs      # Shared minimal TOML reader and writer (`upsert`, `quote`) for config files
 ├── overlay.rs        # Overlay: what is open over the board (help, sidebar, prompt, dialog, pickers, search) and its data
@@ -156,7 +157,7 @@ App
 │   └── swimlanes: Vec<ProjectId>     # Source of truth for visible swimlanes
 ├── overlay: Overlay                # What is open over the board, and so where keys go (overlay.rs)
 ├── tools: Tools                    # Is Linear / tuicr installed and set up (app-wide, set once by a startup check)
-└── (global UI state: search_query, message, etc.)
+└── (global UI state: message, undo, etc.)
 
 Project
 ├── issues: Vec<Issue>              # Persistent (saved to state.json)
@@ -164,6 +165,7 @@ Project
 ├── label: Option<String>           # Sidebar rename from projects.json; display_name() falls back to config.project_name
 ├── available_agents: Vec<AgentKind> # Resolved at startup from layered config + PATH
 ├── cursor: BoardCursor             # Selected column and the row remembered in each (per-project)
+├── filter: BoardFilter             # Which cards the board shows: search, linked-issues filter, needs-you filter, collapsed Done (app/board_filter.rs)
 ├── live: LiveState                 # Ephemeral worker data (sessions, git, PRs, etc.)
 └── state_dirty: bool               # Triggers flush to disk
 ```
@@ -171,6 +173,8 @@ Project
 Key accessors:
 - `app.project()` → primary focused project (has workers)
 - `app.active_project()` → project in the focused swimlane (receives user actions)
+
+`Project::filter` says which cards a board shows, and `Project::issues_in_column(column)` is the only place that applies it. The cursor, the counts, movement and every action read cards through it, so don't pass a search string around or filter `project.issues` by hand for something the user sees. The search is the same on every project: set it only with `App::set_search_query` and read it with `app.search_query()`. The linked-issues and needs-you filters are per project (`filter.linked_to`, `filter.needs_you`). The collapsed Done column (`filter.collapse_done`, `App::toggle_collapse_done`) is the same on every project, and a search unfolds it (`filter.done_collapsed()`).
 
 `App::overlay` is the only record of what is open: help, the sidebar, a y/n prompt, the issue dialog, a picker, search. Each `Overlay` variant owns the data that exists while it is open (the dialog's fields, a picker's selection and what it is for, the prompt's message and action), so don't add an `App` field for it. Read it through the accessors (`app.dialog()`, `app.import_picker()`, `app.confirm()`, `app.sidebar_open()`), and close with `app.close_overlay()`, which goes back to what was underneath (the dialog under an attach picker, the sidebar under a help or prompt opened from it). `app.close_overlays()` drops everything. `InputMode` is derived from the overlay (`app.input_mode()`) and only picks the key map.
 
@@ -301,6 +305,7 @@ Issues can be tied to other issues in the same project via a symmetric `linked_i
 - **Auto-link on spawn**: agent sessions export `BORK_ISSUE_ID`; `bork issue start` links the new issue back to the spawning issue (or to `--link <id>`) when the target resolves in the same project. This ties an orchestrator to the sub-issues it spawns.
 - **Manual links**: `bork integration link <a> <b>` / `unlink <a> <b>`, or the TUI link picker (`c`, model after `linear_picker`). Both change the link through `ops::set_linked`.
 - **Filter**: `f` toggles the board to the selected issue's connected component; `Esc`/`f` clears. `bork issue list --linked <id>` does the same from the CLI.
+- **Roll up**: `z` on an orchestrator sets `Issue.rolled_up` (persisted, cleared by `set_kind` and `merge_issue_fields` when it leaves the kind). The board then hides every issue reachable from it through links without passing another orchestrator (`ops::rolled_up_group`, applied in `Project::issues_in_column`), including issues linked later. So a sub-orchestrator and its issues stay visible until it is rolled up itself. Marks never stay on issues a roll-up hides (`Project::drop_marks_hidden_by_roll_up`, called after `z`, `m` and a link change in the picker). A search, the `f` filter and the `!` filter still show them. The card shows `▸ N hidden, M need you` (`Project::roll_up_summary`), and hidden issues stay in the needs-you count.
 - Cards show a cyan `∞N` badge (link count). Deleting an issue strips its id from every other issue's `linked_issues` (`ops::remove_link_references`); the deleted entry keeps its own `linked_issues`, so a restore re-adds both sides (`ops::restore_deleted`).
 - Any new `Issue` field (including `linked_issues`) must be added to `merge_issue_fields` in `app.rs` or concurrent TUI edits drop CLI-written values.
 

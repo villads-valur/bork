@@ -80,15 +80,21 @@ const SECTIONS: &[Section] = &[
     },
     Section {
         title: "Links",
-        bindings: &[("c", "Link issues"), ("f", "Filter to linked")],
+        bindings: &[
+            ("c", "Link issues"),
+            ("f", "Filter to linked"),
+            ("z", "Roll up an orchestrator's linked"),
+        ],
     },
     Section {
         title: "Other",
         bindings: &[
             ("/", "Search"),
             ("!", "Only cards that need you"),
+            ("Shift+Z", "Collapse or expand Done"),
             ("P", "Sync PRs"),
             ("Shift+B", "Back up now"),
+            ("p", "Pull the main checkout's branch"),
             ("W", "Prune worktrees"),
             ("o", "Open PR (picker if several)"),
             ("O", "Open all PRs"),

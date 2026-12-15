@@ -39,6 +39,14 @@ pub fn render_header(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(ratatui::style::Color::Yellow),
         ));
     }
+    if let Some(base) = app.active_project().live.base_sync.as_ref() {
+        if base.behind > 0 {
+            title_spans.push(Span::styled(
+                format!(" {} \u{2193}{} ", base.branch, base.behind),
+                Style::default().fg(ratatui::style::Color::Yellow),
+            ));
+        }
+    }
     if app.active_project().config.debug {
         title_spans.push(Span::styled(
             " [DEBUG]",
@@ -153,7 +161,7 @@ fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
             return;
         }
         Overlay::Search => {
-            render_text_input(frame, area, &format!(" /{}", app.search_query));
+            render_text_input(frame, area, &format!(" /{}", app.search_query()));
             return;
         }
         Overlay::SidebarRename(rename) => {
@@ -201,7 +209,7 @@ fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
     }
 
     // Active link filter indicator
-    if let Some(anchor) = &app.active_project().link_filter {
+    if let Some(anchor) = &app.active_project().filter.linked_to {
         let filter = Span::styled(
             format!("\u{221e} linked: {}", anchor),
             Style::default().fg(styles::ACCENT),
@@ -224,7 +232,7 @@ fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
     // Active search filter indicator
     if app.has_active_search() {
         let filter = Span::styled(
-            format!("/{}", app.search_query),
+            format!("/{}", app.search_query()),
             Style::default().fg(styles::ACCENT),
         );
         render_hints(frame, area, Some(filter), &[("Esc", "clear")]);
@@ -247,7 +255,7 @@ fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
 
     if app
         .active_project()
-        .selected_issue(&app.search_query)
+        .selected_issue()
         .is_some_and(|issue| issue.github_stack.is_some())
         && !app.active_project().live.gh_missing
         && !app.active_project().live.stacks_unsupported
