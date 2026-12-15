@@ -149,6 +149,7 @@ fn flush_dirty_projects(app: &mut App, now: Instant) -> bool {
             }
         }
     }
+    let renumbered = app.report_renumbered_issues();
     if let Some(failure) = failure {
         let shown_for = SAVE_RETRY_INTERVAL + Duration::from_secs(1);
         app.show_message_for(
@@ -161,7 +162,7 @@ fn flush_dirty_projects(app: &mut App, now: Instant) -> bool {
     if recovered {
         app.set_message("Board saved");
     }
-    recovered
+    recovered || renumbered
 }
 
 fn save_failure(project: &Project, error: &anyhow::Error) -> String {
@@ -4204,6 +4205,65 @@ mod tests {
         assert_eq!(
             saved_issue_ids(&app.project().config.project_root),
             ["bork-1"]
+        );
+    }
+
+    #[test]
+    fn a_card_created_in_the_tui_survives_the_cli_taking_its_id() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join(".bork")).unwrap();
+        std::fs::write(root.join(".bork/config.toml"), "project_name = \"bork\"\n").unwrap();
+        config::save_state(&state_with(&["bork-1"]), &root).unwrap();
+        let mut app = App::new(config_rooted_at(&root), state_with(&["bork-1"]));
+
+        // The CLI creates a card after the TUI last read the board.
+        let from_cli = ops::create_issue(
+            &root,
+            ops::CreateOptions {
+                title: "From the CLI".to_string(),
+                column: None,
+                agent_kind: None,
+                agent_mode: None,
+                prompt: None,
+                model: None,
+                kind: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(from_cli.id, "bork-2");
+
+        // The TUI creates one before it reloads, so it picks the same id.
+        let id = app.project().next_issue_id();
+        assert_eq!(id, "bork-2");
+        app.project_mut().add_issue(test_support::test_issue_titled(
+            &id,
+            "From the TUI",
+            Column::Todo,
+        ));
+        let status_changed = flush_dirty_projects(&mut app, Instant::now());
+
+        let mut saved: Vec<(String, String)> = config::load_state(&root)
+            .issues
+            .into_iter()
+            .map(|issue| (issue.id, issue.title))
+            .collect();
+        saved.sort();
+        assert_eq!(
+            saved,
+            [
+                ("bork-1".to_string(), "Test issue bork-1".to_string()),
+                ("bork-2".to_string(), "From the CLI".to_string()),
+                ("bork-3".to_string(), "From the TUI".to_string()),
+            ]
+        );
+        assert!(status_changed);
+        assert_eq!(
+            app.message().unwrap(),
+            (
+                "bork-2 was taken by another command, so the new issue is bork-3",
+                app::MessageKind::Warning
+            )
         );
     }
 
