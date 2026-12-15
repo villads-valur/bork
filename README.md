@@ -465,7 +465,6 @@ prune_threshold  = 10                                # offer to prune once this 
 auto_prune_check_interval = 86400                    # minimum seconds between prune prompts
 keep_deleted_days = 30                               # days a deleted issue stays restorable (0 = purge on the next sweep)
 debug            = false                             # enable debug-only keybindings
-cloud_agents     = false                             # experimental Cursor cloud agents
 multiplexer      = "tmux"                            # global file only: tmux, rex or auto (see below)
 ```
 

@@ -102,7 +102,7 @@ src/
 ├── external/
 │   ├── mod.rs        # Command builders (git_command, gh_command) and git_stdout
 │   ├── run.rs        # Run a command: run::status (check the exit) and run::stdout (capture), one RunError
-│   ├── curl.rs       # HTTPS through `curl --config -` (request on stdin), used by cloud/ and linear.rs; base64
+│   ├── curl.rs       # HTTPS through `curl --config -` (request on stdin), used by linear.rs; base64
 │   ├── process.rs    # process_alive, terminate_pids (SIGTERM, wait, SIGKILL), session survivors
 │   ├── mux.rs        # Multiplexer facade: callers use this, not tmux.rs; picks tmux or Rex once per process (`multiplexer` global setting)
 │   ├── rex.rs        # Rex backend: sessions via the `rex` CLI, one Lua snapshot per query, native agent statuses from OSC 7501 records, listening ports

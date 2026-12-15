@@ -66,10 +66,6 @@ pub fn orchestrator_badge_style() -> Style {
     Style::default().fg(Color::Magenta)
 }
 
-pub fn cloud_badge_style() -> Style {
-    Style::default().fg(Color::Blue)
-}
-
 pub fn card_title_style(selected: bool) -> Style {
     if selected {
         accent_bold()
