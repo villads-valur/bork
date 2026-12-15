@@ -909,10 +909,11 @@ pub fn watch_sessions(
 ) {
     use std::io::{BufRead, BufReader};
     let (status_tx, status_rx) = std::sync::mpsc::channel::<()>();
-    std::thread::spawn(move || native_status_loop(&status_rx, &suspended));
+    poll_native_statuses(status_rx, suspended);
     std::thread::spawn(move || {
         let mut backoff = std::time::Duration::from_secs(1);
         loop {
+            // Not through `run`: a long-lived child, read line by line.
             let mut command = rex_command();
             command
                 .args(["events", "--all", "--json"])
@@ -1182,32 +1183,31 @@ fn refresh_native_statuses() -> Result<(), AppError> {
 
 /// Refresh once, then again on each signal (after a short pause that merges
 /// bursts) and at least every 10 seconds, never while `suspended` is set.
-fn native_status_loop(
-    signal: &std::sync::mpsc::Receiver<()>,
-    suspended: &std::sync::atomic::AtomicBool,
+fn poll_native_statuses(
+    signal: std::sync::mpsc::Receiver<()>,
+    suspended: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
-    use std::sync::atomic::Ordering;
-    use std::sync::mpsc::RecvTimeoutError;
-    loop {
-        while suspended.load(Ordering::Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-        }
-        // Without fresh records, stale ones would pin cards to an old status.
-        if refresh_native_statuses().is_err() {
-            native_statuses()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
-        }
-        match signal.recv_timeout(std::time::Duration::from_secs(10)) {
-            Ok(()) => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-                while signal.try_recv().is_ok() {}
+    use crate::poller::{self, Stop, Trigger};
+    use std::time::Duration;
+    // The statuses live in `native_statuses`, so nothing is sent back.
+    let _ = poller::spawn_every::<(), ()>(
+        Duration::from_secs(10),
+        suspended,
+        Stop::Wake(signal),
+        |trigger| {
+            if matches!(trigger, Trigger::Woken(_)) {
+                std::thread::sleep(Duration::from_millis(100));
             }
-            Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => return,
-        }
-    }
+            // Without fresh records, stale ones would pin cards to an old status.
+            if refresh_native_statuses().is_err() {
+                native_statuses()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
+            }
+            None
+        },
+    );
 }
 
 /// Lay the native statuses over the ones read from the hook files. A

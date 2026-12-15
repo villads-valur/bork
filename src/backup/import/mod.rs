@@ -30,7 +30,7 @@ use super::select::{is_plain_component, ISSUES_DIR};
 use super::PLAN_NAME;
 use crate::config::AppState;
 use crate::external::git_stdout;
-use crate::external::run::RunError;
+use crate::external::run::{self, RunError};
 
 mod report;
 
@@ -231,20 +231,17 @@ fn extract(file: &Path) -> anyhow::Result<Staging> {
         bail!("backup file {} not found", file.display());
     }
     let staging = Staging::new()?;
-    let output = Command::new("tar")
-        .arg("-xzf")
-        .arg(file)
-        .arg("-C")
-        .arg(&staging.0)
-        .output()
-        .context("running tar")?;
-    if !output.status.success() {
-        bail!(
-            "could not extract {}: {}",
-            file.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
+    run::stdout(
+        Command::new("tar")
+            .arg("-xzf")
+            .arg(file)
+            .arg("-C")
+            .arg(&staging.0),
+    )
+    .map_err(|error| {
+        let failure = format!("could not extract {}", file.display());
+        anyhow::anyhow!(error.describe(&failure))
+    })?;
     Ok(staging)
 }
 

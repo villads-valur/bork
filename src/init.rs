@@ -5,6 +5,7 @@ use std::process::Stdio;
 
 use anyhow::{bail, Context};
 
+use crate::toml_lite;
 use crate::types::AgentKind;
 
 pub const WORKTREE_SKILL: &str = include_str!("../skills/worktree.md");
@@ -77,6 +78,7 @@ pub fn extract_repo_name(repo: &str) -> anyhow::Result<String> {
 /// just the exit code, which matters for the import summary printed after
 /// the progress has scrolled away.
 pub fn clone_repo(url: &str, main_dir: &Path) -> anyhow::Result<()> {
+    // Not through `run`: stderr is shown as it arrives, which needs the child.
     let mut child = crate::external::git_command()
         .args(["clone", "--progress", "--", url])
         .arg(main_dir)
@@ -178,8 +180,9 @@ pub fn run_init(
 
     // Write config.toml
     let config_content = format!(
-        "project_name = \"{}\"\nagent_kind = \"{}\"\n",
-        dir_name, agent_kind,
+        "project_name = {}\nagent_kind = {}\n",
+        toml_lite::quote(dir_name),
+        toml_lite::quote(&agent_kind.to_string()),
     );
     fs::write(bork_dir.join("config.toml"), config_content)
         .context("Failed to write config.toml")?;
@@ -560,6 +563,36 @@ mod tests {
         assert!(config.contains("agent_kind = \"claude\""));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn init_writes_a_config_that_reads_back_a_name_with_quotes_and_backslashes() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The old plain `format!` lost this name twice: the reader took
+        // the `#` after a closed quote as a comment and `\n` as a newline.
+        let name = r##"my "#1" \new project"##;
+
+        with_isolated_config(tmp.path(), || {
+            let bare_repo = tmp.path().join("repo.git");
+            fs::create_dir_all(&bare_repo).unwrap();
+            Command::new("git")
+                .args(["init", "--bare"])
+                .current_dir(&bare_repo)
+                .output()
+                .unwrap();
+
+            let result = run_init(
+                bare_repo.to_str().unwrap(),
+                Some(name),
+                AgentKind::Claude,
+                Some(tmp.path()),
+            );
+            assert!(result.is_ok(), "run_init failed: {:?}", result.err());
+        });
+
+        let config = crate::config::load_config_from(&tmp.path().join(name));
+        assert_eq!(config.project_name, name);
+        assert_eq!(config.agent_kind, AgentKind::Claude);
     }
 
     #[test]

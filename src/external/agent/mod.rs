@@ -499,6 +499,7 @@ fn run_setup(prefix: &str, project_root: &Path) -> Result<(), AppError> {
         .ok()
         .filter(|shell| !shell.is_empty())
         .unwrap_or_else(|| "sh".to_string());
+    // Not through `run`: the exit code is reported to the user.
     let status = Command::new(shell)
         .arg("-c")
         .arg(prefix)

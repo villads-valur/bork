@@ -3809,10 +3809,11 @@ fn open_external_editor(
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
 
-    let status = StdCommand::new(&editor_cmd)
-        .args(&editor_args)
-        .arg(&temp_path)
-        .status();
+    let edited = external::run::status(
+        StdCommand::new(&editor_cmd)
+            .args(&editor_args)
+            .arg(&temp_path),
+    );
 
     enable_raw_mode()?;
     execute!(
@@ -3823,9 +3824,9 @@ fn open_external_editor(
     push_kitty_flags(terminal.backend_mut());
     terminal.clear()?;
 
-    let result = match status {
-        Ok(s) if s.success() => fs::read_to_string(&temp_path).ok(),
-        _ => None,
+    let result = match edited {
+        Ok(()) => fs::read_to_string(&temp_path).ok(),
+        Err(_) => None,
     };
     let _ = fs::remove_file(&temp_path);
 
