@@ -122,20 +122,35 @@ pub fn next_issue_id_after(
     project_name: &str,
     offset: u32,
 ) -> String {
-    let prefix = format!("{}-", project_name);
-    let max_num = issues
+    let ids = issues
         .iter()
         .chain(deleted.iter().map(|entry| &entry.issue))
-        .filter_map(|issue| {
-            issue
-                .id
-                .strip_prefix(&prefix)
-                .and_then(|s| s.parse::<u32>().ok())
-        })
+        .map(|issue| issue.id.as_str());
+    next_issue_id_past(ids, project_name, offset)
+}
+
+/// [`next_issue_id_after`] over bare ids, for a caller that has to look at
+/// more than one board (the TUI's and the one on disk).
+pub fn next_issue_id_past<'a>(
+    ids: impl IntoIterator<Item = &'a str>,
+    project_name: &str,
+    offset: u32,
+) -> String {
+    let max_num = ids
+        .into_iter()
+        .filter_map(|id| allocated_number(id, project_name))
         .max()
         .unwrap_or(0);
+    format!("{project_name}-{}", max_num + 1 + offset)
+}
 
-    format!("{}{}", prefix, max_num + 1 + offset)
+/// The number in an id of the `{project}-{n}` form that [`next_issue_id`]
+/// hands out. Other ids (a Linear identifier) name something outside bork.
+pub fn allocated_number(id: &str, project_name: &str) -> Option<u32> {
+    id.strip_prefix(project_name)?
+        .strip_prefix('-')?
+        .parse()
+        .ok()
 }
 
 /// Position of the deleted entry for `id`, or an error naming it. With

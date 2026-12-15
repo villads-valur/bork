@@ -486,7 +486,7 @@ fn restore_project(
         opts.dry_run,
         &mut report.warnings,
     ));
-    // Read once: it decides checkouts, sessions and the pre-import copy.
+    // Decides the checkouts. The board itself is read again under the lock.
     let local = local_board(target);
     if local.is_none() && fs::metadata(target.join(STATE_FILE)).is_ok_and(|m| m.is_file()) {
         report.warnings.push(
@@ -648,7 +648,9 @@ fn save_pre_import(
 }
 
 /// The board, rewritten for a machine without the worktrees (see
-/// [`rewrite_state`]). A missing or unreadable board is a warning.
+/// [`rewrite_state`]). A missing or unreadable board is a warning. `local`
+/// is only what a dry run compares against: a real run reads the board
+/// again once it holds the state lock.
 fn restore_board(
     src: &Path,
     project: &ProjectManifest,
@@ -689,12 +691,35 @@ fn restore_board(
         );
         return Ok(());
     }
-    let Some(mut state) = crate::config::try_load_state(src) else {
+    let Some(state) = crate::config::try_load_state(src) else {
         report
             .warnings
             .push("the board in the backup is unreadable; skipped it".to_string());
         return Ok(());
     };
+    if dry_run {
+        return replace_board(state, project, target, local, true, now, report);
+    }
+    // A write another bork command was finishing is replaced (and kept as
+    // the pre-import copy), not lost or left to overwrite this one.
+    crate::config::with_state_lock(target, || {
+        let local = local_board(target);
+        replace_board(state, project, target, local.as_ref(), false, now, report)
+    })
+}
+
+/// Replace the board at `target`, which is `local`, with the archived
+/// `state`. Without `dry_run` the caller holds the state lock.
+fn replace_board(
+    mut state: AppState,
+    project: &ProjectManifest,
+    target: &Path,
+    local: Option<&AppState>,
+    dry_run: bool,
+    now: u64,
+    report: &mut ProjectReport,
+) -> anyhow::Result<()> {
+    let state_rel = Path::new(STATE_FILE);
     // Only the board being replaced can vouch for a session still existing.
     let branches: HashMap<&str, &str> = project
         .issues
@@ -1638,6 +1663,97 @@ mod tests {
             );
             assert_eq!(crate::config::load_state(&target).issues.len(), 1);
         });
+    }
+
+    fn ids(state: &AppState) -> Vec<&str> {
+        state.issues.iter().map(|i| i.id.as_str()).collect()
+    }
+
+    #[test]
+    fn replaces_the_board_under_the_state_lock() {
+        let out = tempfile::tempdir().unwrap();
+        let file = demo_archive(out.path());
+        let home = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let dest_root = dest.path().canonicalize().unwrap();
+        let target = dest_root.join("demo");
+        crate::config::save_state(&board(&[("demo-1", None)]), &target).unwrap();
+
+        // Another bork command is in the middle of a board write.
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let writer_target = target.clone();
+        let writer = std::thread::spawn(move || {
+            crate::config::with_state_lock(&writer_target, || {
+                locked_tx.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                crate::config::save_state(
+                    &board(&[("demo-1", None), ("demo-8", None)]),
+                    &writer_target,
+                )
+            })
+            .unwrap();
+        });
+        locked_rx.recv().unwrap();
+
+        crate::global_config::with_test_config_home(home.path(), || {
+            let force = Options {
+                force: true,
+                ..opts(&dest_root)
+            };
+            let report = import(&file, &force).unwrap();
+            writer.join().unwrap();
+
+            // The import waited, so it replaced the board that write left
+            // (and kept a copy of it) instead of being overwritten by it.
+            let p = &report.projects[0];
+            assert_eq!(p.dropped_issues, vec!["demo-8".to_string()]);
+            assert!(read(p.previous_board.as_ref().unwrap()).contains("demo-8"));
+            assert_eq!(
+                ids(&crate::config::load_state(&target)),
+                ["demo-1", "demo-2"]
+            );
+        });
+    }
+
+    #[test]
+    fn a_running_tui_keeps_the_imported_board() {
+        let out = tempfile::tempdir().unwrap();
+        let file = demo_archive(out.path());
+        let home = tempfile::tempdir().unwrap();
+        let dest = tempfile::tempdir().unwrap();
+        let dest_root = dest.path().canonicalize().unwrap();
+        let target = dest_root.join("demo");
+        let local = board(&[("demo-1", None), ("demo-7", None)]);
+        crate::config::save_state(&local, &target).unwrap();
+        let config = crate::config::AppConfig {
+            project_root: target.clone(),
+            ..crate::test_support::test_config_named("demo")
+        };
+        let mut tui = crate::app::Project::new(config, local);
+
+        crate::global_config::with_test_config_home(home.path(), || {
+            let force = Options {
+                force: true,
+                ..opts(&dest_root)
+            };
+            import(&file, &force).unwrap();
+        });
+
+        // Before the TUI reads the new board, the user renames a card the
+        // import kept. The save must not bring back demo-7, which the
+        // import dropped.
+        tui.issues[0].title = "renamed in the TUI".to_string();
+        tui.mark_dirty();
+        crate::flush_project_state(&mut tui).unwrap();
+
+        let saved = crate::config::load_state(&target);
+        let mut cards: Vec<(&str, &str)> = saved
+            .issues
+            .iter()
+            .map(|i| (i.id.as_str(), i.title.as_str()))
+            .collect();
+        cards.sort();
+        assert_eq!(cards, [("demo-1", "renamed in the TUI"), ("demo-2", "t")]);
     }
 
     #[test]

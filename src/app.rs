@@ -249,6 +249,9 @@ pub struct Project {
     /// project. Ephemeral; throttles both the check and its toast.
     pub last_auto_prune_check: Option<Instant>,
     pub last_config_mtime: Option<SystemTime>,
+    /// `(old id, new id)` of the last card a merge renumbered, until the
+    /// status bar has said so (`App::report_renumbered_issue`).
+    pub renumbered_issue: Option<(String, String)>,
     /// Per-frame render caches keyed on cheap fingerprints of their inputs.
     /// Populated lazily by read-only query methods and invalidated implicitly
     /// when the fingerprint changes, so they never need explicit invalidation
@@ -319,6 +322,7 @@ impl Project {
             deleted_issues,
             last_auto_prune_check: None,
             last_config_mtime,
+            renumbered_issue: None,
             render_cache: RefCell::new(RenderCache::default()),
         };
         project.refresh_available_agents();
@@ -441,6 +445,16 @@ impl Project {
         self.mark_dirty();
     }
 
+    /// Whether a card was created here since the last save, so its id isn't
+    /// final yet (see `renumber_new_issues_taken_in`).
+    pub fn has_unsaved_new_issue(&self) -> bool {
+        if !self.is_dirty() {
+            return false;
+        }
+        let saved: HashSet<&str> = self.base_issues.iter().map(|i| i.id.as_str()).collect();
+        self.issues.iter().any(|i| !saved.contains(i.id.as_str()))
+    }
+
     pub fn to_state(&self) -> AppState {
         let state = AppState {
             issues: self.issues.clone(),
@@ -477,7 +491,21 @@ impl Project {
         }
     }
 
+    /// Merge the board another command saved into this one. The cursor
+    /// stays on its card, also when cards arrive above it or it is
+    /// renumbered: the next key must act on the card the user was on.
     pub fn merge_external_state(&mut self, file_state: AppState) {
+        let selected = self.selected_issue().map(|issue| issue.id.clone());
+        let renumbered = self.merge_state(file_state);
+        let selected = selected.map(|id| {
+            let renumbered_to = renumbered.iter().find(|(old_id, _)| *old_id == id);
+            renumbered_to.map_or(id, |(_, new_id)| new_id.clone())
+        });
+        self.select_in_column(selected.as_deref());
+    }
+
+    /// Returns the `(old id, new id)` of the cards it renumbered.
+    fn merge_state(&mut self, file_state: AppState) -> Vec<(String, String)> {
         // Timestamps only move forward, so the later value wins regardless
         // of whether it came from memory or an external writer.
         self.last_prune_at = self.last_prune_at.max(file_state.last_prune_at);
@@ -492,9 +520,10 @@ impl Project {
             self.base_deleted_issues = file_deleted;
             self.clear_stale_link_filter();
             self.clear_stale_marks();
-            self.clamp_all_rows();
-            return;
+            return Vec::new();
         }
+
+        let renumbered = self.renumber_new_issues_taken_in(&file_issues, &file_deleted);
 
         // 3-way merge: base (last known disk state) vs memory vs file
         let file_ids: HashSet<&str> = file_issues.iter().map(|i| i.id.as_str()).collect();
@@ -543,7 +572,82 @@ impl Project {
         self.base_deleted_issues = file_deleted;
         self.clear_stale_link_filter();
         self.clear_stale_marks();
-        self.clamp_all_rows();
+        renumbered
+    }
+
+    /// A card created here and one another command created since the last
+    /// read can get the same id, because both took the next free number.
+    /// They are two cards, so the one here (not saved yet, so nothing outside
+    /// this process knows its id) moves to the next number free on both
+    /// boards. Runs before the rest of the merge, while memory still differs
+    /// from base only by what was done here.
+    ///
+    /// Only ids the allocator hands out count: the same Linear identifier on
+    /// both sides is the same ticket imported twice. An id in the base
+    /// deleted list was restored here, not created.
+    fn renumber_new_issues_taken_in(
+        &mut self,
+        file_issues: &[Issue],
+        file_deleted: &[DeletedIssue],
+    ) -> Vec<(String, String)> {
+        let project_name = self.config.project_name.clone();
+        let ids = |issues: &[Issue], deleted: &[DeletedIssue]| -> HashSet<String> {
+            issues
+                .iter()
+                .chain(deleted.iter().map(|entry| &entry.issue))
+                .map(|issue| issue.id.clone())
+                .collect()
+        };
+        let base_ids = ids(&self.base_issues, &self.base_deleted_issues);
+        let created_here: Vec<String> = self
+            .issues
+            .iter()
+            .map(|issue| &issue.id)
+            .filter(|id| !base_ids.contains(*id))
+            .filter(|id| crate::ops::allocated_number(id, &project_name).is_some())
+            .cloned()
+            .collect();
+        if created_here.is_empty() {
+            return Vec::new();
+        }
+        let file_ids = ids(file_issues, file_deleted);
+        let used = ids(&self.issues, &self.deleted_issues);
+        let taken = created_here.into_iter().filter(|id| file_ids.contains(id));
+        let mut renumbered = Vec::new();
+        for (offset, old_id) in taken.enumerate() {
+            let new_id = crate::ops::next_issue_id_past(
+                used.iter().chain(&file_ids).map(String::as_str),
+                &project_name,
+                offset as u32,
+            );
+            self.renumber_issue(&old_id, &new_id);
+            renumbered.push((old_id, new_id));
+        }
+        if let Some(last) = renumbered.last() {
+            self.renumbered_issue = Some(last.clone());
+        }
+        renumbered
+    }
+
+    fn renumber_issue(&mut self, old_id: &str, new_id: &str) {
+        for issue in &mut self.issues {
+            if issue.id == old_id {
+                issue.id = new_id.to_string();
+            }
+            for linked in &mut issue.linked_issues {
+                if crate::ops::same_issue_id(linked, old_id) {
+                    *linked = new_id.to_string();
+                }
+            }
+        }
+        if self.marked_issues.remove(&crate::ops::issue_id_key(old_id)) {
+            self.marked_issues.insert(crate::ops::issue_id_key(new_id));
+        }
+        if let Some(anchor) = &mut self.filter.linked_to {
+            if crate::ops::same_issue_id(anchor, old_id) {
+                *anchor = new_id.to_string();
+            }
+        }
     }
 
     /// Drop the link filter when its anchor issue no longer exists (e.g. it was
@@ -2091,16 +2195,20 @@ impl Project {
     fn keep_selected_issue<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
         let selected = self.selected_issue().map(|issue| issue.id.clone());
         let result = change(self);
+        self.select_in_column(selected.as_deref());
+        result
+    }
 
+    /// Put the cursor on the card with `id` if the selected column shows it.
+    fn select_in_column(&mut self, id: Option<&str>) {
         let row = self
             .issues_in_column(self.cursor.column)
             .iter()
-            .position(|(_, issue)| Some(&issue.id) == selected.as_ref());
+            .position(|(_, issue)| Some(issue.id.as_str()) == id);
         if let Some(row) = row {
             *self.cursor.row_mut() = row;
         }
         self.clamp_all_rows();
-        result
     }
 
     fn leave_collapsed_done(&mut self) {
@@ -2955,6 +3063,22 @@ impl App {
             kind,
             expires_at: Instant::now() + ttl,
         });
+    }
+
+    /// Returns whether the status bar changed.
+    pub fn report_renumbered_issue(&mut self) -> bool {
+        let renumbered = self
+            .projects
+            .iter_mut()
+            .filter_map(|project| project.renumbered_issue.take())
+            .last();
+        let Some((old_id, new_id)) = renumbered else {
+            return false;
+        };
+        self.set_warning(format!(
+            "{old_id} was taken by another command, so the new issue is {new_id}"
+        ));
+        true
     }
 
     /// The status bar message, until it expires or is cleared.
@@ -9663,6 +9787,121 @@ mod tests {
         // deleted elsewhere, so it survives until the flush writes it.
         let ids: Vec<_> = project.issues.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, ["a", "local-new"]);
+    }
+
+    fn ids_and_titles(project: &Project) -> Vec<(&str, &str)> {
+        project
+            .issues
+            .iter()
+            .map(|i| (i.id.as_str(), i.title.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn merge_renumbers_a_new_card_whose_id_was_taken_on_disk() {
+        let mut project = test_project(vec![test_issue("bork-1", Column::Todo)]);
+        project
+            .issues
+            .push(test_issue_titled("bork-2", "Mine", Column::Todo));
+        project.issues[0].add_link("bork-2");
+        project.marked_issues.insert("bork-2".to_string());
+        project.filter.linked_to = Some("bork-2".to_string());
+        project.mark_dirty();
+
+        // Another command created bork-2, then created and deleted bork-3.
+        project.merge_external_state(AppState {
+            last_prune_at: None,
+            issues: vec![
+                test_issue("bork-1", Column::Todo),
+                test_issue_titled("bork-2", "Theirs", Column::Todo),
+            ],
+            deleted_issues: vec![DeletedIssue {
+                issue: test_issue("bork-3", Column::Todo),
+                deleted_at: 1,
+            }],
+        });
+
+        assert_eq!(
+            ids_and_titles(&project),
+            [
+                ("bork-1", "Test issue bork-1"),
+                ("bork-4", "Mine"),
+                ("bork-2", "Theirs")
+            ]
+        );
+        assert_eq!(project.issues[0].linked_issues, ["bork-4"]);
+        assert!(project.marked_issues.contains("bork-4"));
+        assert_eq!(project.filter.linked_to.as_deref(), Some("bork-4"));
+        assert_eq!(
+            project.renumbered_issue,
+            Some(("bork-2".to_string(), "bork-4".to_string()))
+        );
+    }
+
+    #[test]
+    fn merge_renumbers_a_new_card_whose_id_was_created_and_deleted_on_disk() {
+        let mut project = test_project(vec![test_issue("bork-1", Column::Todo)]);
+        project.issues.push(test_issue("bork-2", Column::Todo));
+        project.mark_dirty();
+
+        project.merge_external_state(AppState {
+            last_prune_at: None,
+            issues: vec![test_issue("bork-1", Column::Todo)],
+            deleted_issues: vec![DeletedIssue {
+                issue: test_issue("bork-2", Column::Todo),
+                deleted_at: 1,
+            }],
+        });
+
+        let ids: Vec<_> = project.issues.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["bork-1", "bork-3"]);
+        assert_eq!(project.deleted_issues[0].issue.id, "bork-2");
+    }
+
+    #[test]
+    fn merge_keeps_one_card_for_a_ticket_imported_on_both_sides() {
+        let mut project = test_project(vec![test_issue("bork-1", Column::Todo)]);
+        project
+            .issues
+            .push(test_issue_titled("eng-7", "Mine", Column::Todo));
+        project.mark_dirty();
+
+        project.merge_external_state(AppState {
+            last_prune_at: None,
+            deleted_issues: Vec::new(),
+            issues: vec![
+                test_issue("bork-1", Column::Todo),
+                test_issue_titled("eng-7", "Theirs", Column::Todo),
+            ],
+        });
+
+        assert_eq!(
+            ids_and_titles(&project),
+            [("bork-1", "Test issue bork-1"), ("eng-7", "Mine")]
+        );
+        assert_eq!(project.renumbered_issue, None);
+    }
+
+    #[test]
+    fn merge_keeps_one_card_for_an_issue_restored_on_both_sides() {
+        let deleted = DeletedIssue {
+            issue: test_issue("bork-2", Column::Todo),
+            deleted_at: 1,
+        };
+        let mut project = test_project(vec![test_issue("bork-1", Column::Todo)]);
+        project.base_deleted_issues = vec![deleted.clone()];
+        // Undo put it back here, `bork issue restore` on disk.
+        project.issues.push(deleted.issue.clone());
+        project.mark_dirty();
+
+        project.merge_external_state(AppState {
+            last_prune_at: None,
+            deleted_issues: Vec::new(),
+            issues: vec![test_issue("bork-1", Column::Todo), deleted.issue],
+        });
+
+        let ids: Vec<_> = project.issues.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["bork-1", "bork-2"]);
     }
 
     #[test]
