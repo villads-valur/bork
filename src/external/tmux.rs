@@ -298,11 +298,18 @@ fn is_missing_target(error: &RunError) -> bool {
 /// through its window layer and says "can't find window" (tmux 3.7c). Missing
 /// the latter makes a dead session look like a hard error, which is enough to
 /// wedge a card that can then never be deleted.
+///
+/// No server means no session either. tmux says "no server running" when
+/// the socket is left over from a server that quit, and "error connecting
+/// to <socket> (No such file or directory)" when none was ever started.
+/// Other connection errors (no permission) stay failures.
 fn is_missing_session_error(stderr: &str) -> bool {
     stderr.contains("can't find session")
         || stderr.contains("can't find window")
         || stderr.contains("session not found")
         || stderr.contains("no server running")
+        || (stderr.contains("error connecting to")
+            && stderr.contains("(No such file or directory)"))
 }
 
 pub fn send_keys(session: &str, keys: &str) -> Result<(), AppError> {
@@ -541,8 +548,12 @@ mod test_server {
     // tools (an installed `tuicr`) that a test typing the name would start.
     // No prompt: dash prints it in front of the output of a command typed
     // before the shell was ready, so the first line would read `$ output`.
+    // `exit-empty off`: the server would otherwise quit when a test kills
+    // the last session, and a `new-session` from another test that reaches
+    // it at that moment fails.
     const CONFIG: &str = "set -g default-shell /bin/sh\n\
-        set -g default-command 'PATH=/usr/bin:/bin PS1= exec /bin/sh'\n";
+        set -g default-command 'PATH=/usr/bin:/bin PS1= exec /bin/sh'\n\
+        set -g exit-empty off\n";
 
     // `read` returns when the test process dies and its end of stdin closes.
     const WATCHDOG: &str = "trap '' INT TERM HUP\n\
@@ -573,6 +584,17 @@ mod test_server {
             .process_group(0)
             .spawn()
             .unwrap();
+
+        // Started here, once, so two tests never race to start it. Fails
+        // without tmux, and those tests skip themselves.
+        let _ = Command::new("tmux")
+            .arg("-S")
+            .arg(dir.join(SOCKET))
+            .arg("-f")
+            .arg(dir.join(CONFIG_FILE))
+            .arg("start-server")
+            .stderr(Stdio::null())
+            .status();
 
         TestServer {
             dir,
@@ -922,6 +944,15 @@ mod tests {
             error.contains("tmux list-windows failed for 'bork-no-such-session': "),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_server_that_was_never_started_has_no_sessions() {
+        // What `has-session`, `kill-session` and `list-panes` all print when
+        // the socket doesn't exist (tmux 3.5a on Linux and 3.8 on macOS).
+        assert!(is_missing_session_error(
+            "error connecting to /private/tmp/tmux-501/default (No such file or directory)"
+        ));
     }
 
     #[test]

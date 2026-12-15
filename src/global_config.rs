@@ -121,17 +121,26 @@ pub fn register_project(name: &str, path: &Path) -> anyhow::Result<()> {
     save_global_config(&config)
 }
 
+/// Whether the registry already has a project at `path` or one called
+/// `name` (a registered project that was moved keeps its name).
+pub fn knows_project(name: &str, path: &Path) -> bool {
+    let config = load_global_config();
+    has_path(&config, &normalize_path(path)) || config.projects.iter().any(|e| e.name == name)
+}
+
+fn has_path(config: &GlobalConfig, canonical: &Path) -> bool {
+    config
+        .projects
+        .iter()
+        .any(|e| normalize_path(&e.path) == canonical)
+}
+
 pub fn register_if_absent(name: &str, path: &Path) -> anyhow::Result<()> {
     let _lock = lock_config_file();
     let canonical = normalize_path(path);
     let config = load_global_config();
 
-    let already_registered = config
-        .projects
-        .iter()
-        .any(|e| normalize_path(&e.path) == canonical);
-
-    if !already_registered {
+    if !has_path(&config, &canonical) {
         let mut config = config;
         config.projects.push(ProjectEntry {
             name: name.to_string(),

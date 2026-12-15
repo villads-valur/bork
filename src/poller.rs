@@ -15,6 +15,9 @@ pub enum Stop<W = ()> {
     /// A message on the channel cuts the wait short. Dropping the sender
     /// stops the poller.
     Wake(mpsc::Receiver<W>),
+    /// Like [`Stop::Wake`], but pauses this long after a wake before
+    /// polling, so a burst of wakes that arrive one by one gives one poll.
+    WakeSettled(mpsc::Receiver<W>, Duration),
     /// Waits the whole interval. Setting the flag stops the poller.
     Flag(Arc<AtomicBool>),
 }
@@ -112,7 +115,7 @@ impl Stop<()> {
 impl<W> Stop<W> {
     fn requested(&self) -> bool {
         match self {
-            Stop::Wake(_) => false,
+            Stop::Wake(_) | Stop::WakeSettled(..) => false,
             Stop::Flag(flag) => flag.load(Ordering::Relaxed),
         }
     }
@@ -120,15 +123,8 @@ impl<W> Stop<W> {
     /// `None` when the poller should stop.
     fn wait(&self, interval: Duration) -> Option<Trigger<W>> {
         match self {
-            Stop::Wake(wake_rx) => match wake_rx.recv_timeout(interval) {
-                Ok(wake) => {
-                    let mut wakes = vec![wake];
-                    wakes.extend(wake_rx.try_iter());
-                    Some(Trigger::Woken(wakes))
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => Some(Trigger::Timeout),
-                Err(mpsc::RecvTimeoutError::Disconnected) => None,
-            },
+            Stop::Wake(wake_rx) => wait_for_wake(wake_rx, interval, Duration::ZERO),
+            Stop::WakeSettled(wake_rx, settle) => wait_for_wake(wake_rx, interval, *settle),
             Stop::Flag(flag) => {
                 // In slices, so a long interval doesn't outlive the flag.
                 let mut left = interval;
@@ -143,6 +139,24 @@ impl<W> Stop<W> {
                 Some(Trigger::Timeout)
             }
         }
+    }
+}
+
+/// `None` when the sender is gone.
+fn wait_for_wake<W>(
+    wake_rx: &mpsc::Receiver<W>,
+    interval: Duration,
+    settle: Duration,
+) -> Option<Trigger<W>> {
+    match wake_rx.recv_timeout(interval) {
+        Ok(wake) => {
+            thread::sleep(settle);
+            let mut wakes = vec![wake];
+            wakes.extend(wake_rx.try_iter());
+            Some(Trigger::Woken(wakes))
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => Some(Trigger::Timeout),
+        Err(mpsc::RecvTimeoutError::Disconnected) => None,
     }
 }
 
@@ -199,6 +213,23 @@ mod tests {
 
         assert_eq!(rx.recv_timeout(PATIENCE).unwrap(), "start");
         assert_eq!(rx.recv_timeout(PATIENCE).unwrap(), "woken by 5");
+        assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
+    }
+
+    #[test]
+    fn wakes_sent_during_the_settle_pause_join_the_same_poll() {
+        let (wake_tx, wake_rx) = mpsc::channel::<()>();
+        let settle = Duration::from_millis(500);
+        let rx = spawn_every(LONG, running(), Stop::WakeSettled(wake_rx, settle), |t| {
+            Some(label(t))
+        });
+        assert_eq!(rx.recv_timeout(PATIENCE).unwrap(), "start");
+
+        wake_tx.send(()).unwrap();
+        thread::sleep(Duration::from_millis(50));
+        wake_tx.send(()).unwrap();
+
+        assert_eq!(rx.recv_timeout(PATIENCE).unwrap(), "woken by 2");
         assert!(rx.recv_timeout(Duration::from_millis(100)).is_err());
     }
 

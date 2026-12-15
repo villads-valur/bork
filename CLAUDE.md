@@ -46,7 +46,8 @@ poller runs the loop in `poller.rs` (`poller::spawn_every` for a fixed interval
 and one result per poll, `poller::spawn` when a poll sends several results or
 sets its own wait), so don't write another `thread::spawn` + `loop`. A poller
 stops through its `Stop`: a wake channel (a message triggers an immediate poll,
-queued wakes are coalesced, dropping the sender stops it) or the shutdown flag.
+queued wakes are coalesced, dropping the sender stops it; `Stop::WakeSettled`
+adds a short pause so a burst of wakes gives one poll) or the shutdown flag.
 While a tmux popup or external editor owns the terminal, all pollers idle via a
 shared `poll_suspended` flag.
 
@@ -77,6 +78,7 @@ src/
 ├── global_config.rs  # Global project registry (~/.config/bork/projects.json)
 ├── paths.rs          # home_dir, xdg_config_home, expand_tilde, is_executable: the only readers of HOME / XDG_CONFIG_HOME
 ├── clock.rs          # unix_now: seconds since the epoch, the unit of every stored timestamp
+├── project_name.rs   # Which names a new project may take (`validate`): valid as a git branch part, tmux session name and folder. Checked by `bork init` and `bork project add`, never for projects already registered
 ├── poller.rs         # The loop every background poller runs: idle while suspended, poll, send, wait, stop
 ├── types.rs          # Domain types (Issue, Column, AgentKind, IssueKind, PrStatus, etc.)
 ├── text.rs           # Wording helpers for user-facing messages (`count_of`: "1 issue", "3 issues")
@@ -255,7 +257,7 @@ XDG_CONFIG_HOME=/tmp/bork-sandbox/xdg <worktree>/target/debug/bork issue create 
 
 ## Conventions
 
-- External commands: run them through `external::run` (`run::stdout` to capture, `run::status` when the command owns the terminal or streams to the user), normally via the tool's wrapper: `external::git_stdout(dir, args)`, `github::gh_graphql`, tmux's `tmux_run`/`tmux_stdout`, `rex`. Don't write another `.output()` + status check + lossy decode, and word a failure with `RunError::describe`. Only a streaming child, an `exec`, or a caller that needs the exit code spawns by hand.
+- External commands: run them through `external::run` (`run::stdout` to capture, `run::status` when the command owns the terminal or streams to the user), normally via the tool's wrapper: `external::git_stdout(dir, args)`, `github::gh_graphql`, tmux's `tmux_run`/`tmux_stdout`, `rex`. Don't write another `.output()` + status check + lossy decode, and word a failure with `RunError::describe`. Only a streaming child, an `exec`, or a caller that needs the exit code or the running child spawns by hand, with a one-line `// Not through `run`: ...` comment saying why (and `run::check` for its finished output). In code without its own error type, `RunError::into_anyhow` words the failure.
 - tmux is only spawned inside `external/tmux.rs`, so tests never hit the user's server. Each test process gets its own (`tmux::test_server`): panes run a plain `/bin/sh`, and a watchdog kills the server when the process ends. A test that creates a session holds a `tmux::KillOnDrop` for it and waits on panes with `test_support::wait_until`.
 - Every tmux `-t`/`-s` value that names a session goes through `tmux::exact_target` (`=name:`, `=name:window`). A plain name also matches a session that only starts with it (`bork-5` hits `bork-51`), and `=name` without the colon falls back to another session for window and pane commands.
 - HTTP goes through `external::curl` (`CurlConfig` + `curl::send`), never a hand-built curl argv.
