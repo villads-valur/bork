@@ -16,6 +16,8 @@ use std::sync::Mutex;
 
 use anyhow::{bail, Context};
 
+use crate::external::run;
+
 /// One file in the archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveEntry {
@@ -141,6 +143,7 @@ fn write_staged(
             .stderr(Stdio::piped())
             // Its own group, so an abort also stops a `gzip` it spawns.
             .process_group(0);
+        // Not through `run`: an abort needs the running child's pid.
         let child = spawn_registered(staging, &mut command)?;
         let output = child.wait_with_output();
         // Reaped: its pid may be reused, so an abort must not signal it.
@@ -149,12 +152,7 @@ fn write_staged(
         if aborted() {
             bail!(ABORTED);
         }
-        if !output.status.success() {
-            bail!(
-                "tar failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
+        run::check(&command, output).map_err(|error| error.into_anyhow("tar failed"))?;
         fs::File::open(tmp)?.sync_all()?;
         fs::rename(tmp, dest)?;
         Ok(fs::metadata(dest)?.len())
@@ -398,20 +396,16 @@ fn pid_alive(pid: u32) -> bool {
 
 /// Read `manifest.json` from an existing backup archive.
 pub fn read_manifest(file: &Path) -> anyhow::Result<super::manifest::Manifest> {
-    let output = Command::new("tar")
-        .arg("-xzOf")
-        .arg(file)
-        .arg(super::manifest::MANIFEST_FILE)
-        .output()
-        .context("running tar")?;
-    if !output.status.success() {
-        bail!(
-            "can't read the manifest of {}: {}",
-            file.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    serde_json::from_slice(&output.stdout)
+    let manifest = run::stdout_bytes(
+        Command::new("tar")
+            .arg("-xzOf")
+            .arg(file)
+            .arg(super::manifest::MANIFEST_FILE),
+    )
+    .map_err(|error| {
+        error.into_anyhow(&format!("can't read the manifest of {}", file.display()))
+    })?;
+    serde_json::from_slice(&manifest)
         .with_context(|| format!("parsing the manifest of {}", file.display()))
 }
 
@@ -576,6 +570,20 @@ pub(crate) mod tests {
             .output()
             .unwrap();
         String::from_utf8(out.stdout).unwrap()
+    }
+
+    #[test]
+    fn a_manifest_with_invalid_utf8_is_not_read() {
+        let dest_dir = tempfile::tempdir().unwrap();
+        let dest = dest_dir.path().join("bork-backup.tar.gz");
+        let mut manifest =
+            br#"{"version":1,"created_at":1,"bork_version":"x","host":"mac?","projects":[]}"#
+                .to_vec();
+        let damaged = manifest.iter().position(|byte| *byte == b'?').unwrap();
+        manifest[damaged] = 0xFF;
+        write(&dest, &manifest, &load(&[]).unwrap()).unwrap();
+
+        assert!(read_manifest(&dest).is_err());
     }
 
     #[test]
