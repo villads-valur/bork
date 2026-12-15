@@ -98,11 +98,9 @@ pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-/// The registered project at another path that is called `name`, if any.
 /// Agent sessions are named `{project_name}-{issue id}`, so two projects
-/// with one name would attach to, message and kill each other's sessions.
-/// The name comes from the project's config.toml, which is what sessions
-/// are named after (the registry's copy can lag behind an edit).
+/// with one name would attach to and kill each other's sessions. The name
+/// is read from config.toml, since the registry's copy can lag behind it.
 pub fn other_project_named<'a>(
     entries: &'a [ProjectEntry],
     name: &str,
@@ -116,9 +114,6 @@ pub fn other_project_named<'a>(
     })
 }
 
-/// Fails when another registered project is already called `name`. Checked
-/// wherever a project gets its name or starts a session: registering,
-/// `bork init`, the TUI's startup project and a session launch.
 pub fn ensure_name_free(name: &str, path: &Path) -> anyhow::Result<()> {
     name_free_among(&list_projects(), name, path)
 }

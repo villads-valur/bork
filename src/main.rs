@@ -1908,6 +1908,8 @@ fn find_project_root_from(path: &Path) -> Option<PathBuf> {
 
 fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<StartIssueReport> {
     let config = config::load_config_from(project_root);
+    // Before the card and worktree exist: the launch would refuse it anyway.
+    global_config::ensure_name_free(&config.project_name, project_root)?;
     let mut issue = ops::create_issue(
         project_root,
         ops::CreateOptions {
