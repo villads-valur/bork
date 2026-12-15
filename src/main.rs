@@ -3308,7 +3308,6 @@ impl Tui {
         {
             protected_imports.insert(id.clone());
         }
-        let query = app.search_query.clone();
         let focused = app.focused_project.clone();
         for (project_id, workers) in self.board_workers.boards() {
             let is_focused = *project_id == focused;
@@ -3319,7 +3318,7 @@ impl Tui {
                 continue;
             };
             let picker = picker_project.as_ref() == Some(project_id);
-            let outcome = project.keep_selection(&query, |project| {
+            let outcome = project.keep_selection(|project| {
                 drain_project_workers(project, workers, now, picker, &protected_imports)
             });
             self.needs_redraw |= apply_drain_outcome(app, project_id, outcome, &self.action_tx);
