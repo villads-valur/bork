@@ -2642,6 +2642,10 @@ fn handle_sidebar(app: &mut App, action: Action) -> PostAction {
                 return PostAction::None;
             }
             let name = app.project_display_name(&project_id);
+            if app.board_unsaved(&project_id) {
+                app.set_warning(format!("Can't remove '{name}' until its board is saved"));
+                return PostAction::None;
+            }
             app.start_confirm(
                 format!("Remove '{name}' from the project list? Files stay on disk (y/n)"),
                 ConfirmAction::RemoveProject { project_id },
@@ -6978,6 +6982,27 @@ mod tests {
 
         assert_eq!(app.input_mode(), InputMode::Sidebar);
         assert!(app.confirm().is_none());
+    }
+
+    #[test]
+    fn sidebar_remove_blocks_a_project_whose_board_is_not_saved() {
+        let mut app = test_multi_app();
+        app.projects[1].mark_save_failed(
+            "Couldn't save the beta board: read-only, retrying".into(),
+            Instant::now() + Duration::from_secs(5),
+        );
+        open_sidebar(&mut app, 1);
+
+        handle_sidebar(&mut app, Action::SidebarRemove);
+
+        assert!(app.confirm().is_none());
+        assert_eq!(
+            app.message(),
+            Some((
+                "Can't remove 'beta' until its board is saved",
+                MessageKind::Warning
+            ))
+        );
     }
 
     #[test]

@@ -214,7 +214,9 @@ fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
         _ => {}
     }
 
-    let unsaved = unsaved.map(|warning| (warning, MessageKind::Error));
+    let unsaved = unsaved
+        .as_deref()
+        .map(|warning| (warning, MessageKind::Error));
     if let Some((msg, kind)) = unsaved.or(app.message()) {
         render_message(frame, area, msg, kind);
         render_right_indicators(frame, app, area);
@@ -382,6 +384,26 @@ mod tests {
         let searching = footer_row(&app, 120);
         assert!(searching.starts_with(" /"), "{searching}");
         assert!(!searching.contains(WARNING));
+    }
+
+    #[test]
+    fn the_footer_says_when_more_than_one_board_is_unsaved() {
+        let mut app = App::new(test_config(), AppState::default());
+        app.add_background_project(
+            crate::test_support::test_config_named("beta"),
+            AppState::default(),
+        );
+        let retry_at = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        for project in &mut app.projects {
+            project.mark_save_failed("Couldn't save a board, retrying".into(), retry_at);
+        }
+
+        let row = footer_row(&app, 120);
+
+        assert!(
+            row.contains("Couldn't save a board, retrying (2 boards unsaved)"),
+            "{row}"
+        );
     }
 
     #[test]

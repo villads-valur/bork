@@ -3679,10 +3679,10 @@ fn record_wrapper_exit_error(path: &Path, error: &anyhow::Error) {
     let _ = fs::write(path, format!("{error:#}"));
 }
 
-/// Reads the error and removes the file, so it is reported once.
-fn take_wrapper_exit_error(path: &Path) -> Option<String> {
+/// The file stays until the next board starts, so every terminal that was
+/// attached reports the error.
+fn read_wrapper_exit_error(path: &Path) -> Option<String> {
     let error = fs::read_to_string(path).ok()?;
-    let _ = fs::remove_file(path);
     (!error.trim().is_empty()).then_some(error)
 }
 
@@ -3696,7 +3696,7 @@ fn wrapper_exit_code(
     if matches!(attached, Ok(external::tmux::EnsureResult::AlreadyInside)) {
         return Ok(None);
     }
-    if let Some(error) = take_wrapper_exit_error(exit_error_path) {
+    if let Some(error) = read_wrapper_exit_error(exit_error_path) {
         anyhow::bail!(error);
     }
     match attached? {
@@ -4348,7 +4348,15 @@ mod tests {
 
         let error = result.unwrap_err().to_string();
         assert_eq!(error, "Couldn't save the bork board");
-        // Reported once: the next attach that ends cleanly exits cleanly.
+        // A second terminal attached to the same board reports it too.
+        let result = wrapper_exit_code(&path, Ok(EnsureResult::Wrapped { exit_code: 0 }));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Couldn't save the bork board"
+        );
+
+        // The next board removes the file when it starts.
+        fs::remove_file(&path).unwrap();
         let result = wrapper_exit_code(&path, Ok(EnsureResult::Wrapped { exit_code: 0 }));
         assert_eq!(result.unwrap(), Some(0));
     }

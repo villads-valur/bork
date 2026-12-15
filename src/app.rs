@@ -2947,8 +2947,20 @@ impl App {
     /// Why a board isn't saved, while its last save failed. The status bar
     /// shows it ahead of `message()`, so nothing that sets or clears a
     /// message can hide it.
-    pub fn save_warning(&self) -> Option<&str> {
-        self.projects.iter().find_map(Project::save_warning)
+    pub fn save_warning(&self) -> Option<String> {
+        let mut warnings = self.projects.iter().filter_map(Project::save_warning);
+        let first = warnings.next()?;
+        let others = warnings.count();
+        if others == 0 {
+            return Some(first.to_string());
+        }
+        let unsaved = count_of(others + 1, "board");
+        Some(format!("{first} ({unsaved} unsaved)"))
+    }
+
+    pub fn board_unsaved(&self, id: &ProjectId) -> bool {
+        self.find_project(id)
+            .is_some_and(|project| project.save_warning().is_some())
     }
 
     /// Fold a backup worker report in. A new failure from a real check goes
