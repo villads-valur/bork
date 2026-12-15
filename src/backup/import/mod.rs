@@ -492,7 +492,7 @@ fn restore_project(
         opts.dry_run,
         &mut report.warnings,
     ));
-    // Read once: it decides checkouts, sessions and the pre-import copy.
+    // Decides the checkouts. The board itself is read again under the lock.
     let local = local_board(target);
     if local.is_none() && fs::metadata(target.join(STATE_FILE)).is_ok_and(|m| m.is_file()) {
         report.warnings.push(
@@ -654,7 +654,9 @@ fn save_pre_import(
 }
 
 /// The board, rewritten for a machine without the worktrees (see
-/// [`rewrite_state`]). A missing or unreadable board is a warning.
+/// [`rewrite_state`]). A missing or unreadable board is a warning. `local`
+/// is only what a dry run compares against: a real run reads the board
+/// again once it holds the state lock.
 fn restore_board(
     src: &Path,
     project: &ProjectManifest,
@@ -704,10 +706,8 @@ fn restore_board(
     if dry_run {
         return replace_board(state, project, target, local, true, now, report);
     }
-    // Under the lock every board write takes, and against the board as it
-    // is by then: a write another bork command was finishing is replaced
-    // (and kept as the pre-import copy), not lost or left to overwrite this.
-    // A running TUI merges the new board in before its next save.
+    // A write another bork command was finishing is replaced (and kept as
+    // the pre-import copy), not lost or left to overwrite this one.
     crate::config::with_state_lock(target, || {
         let local = local_board(target);
         replace_board(state, project, target, local.as_ref(), false, now, report)

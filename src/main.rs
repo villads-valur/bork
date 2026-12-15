@@ -149,7 +149,7 @@ fn flush_dirty_projects(app: &mut App, now: Instant) -> bool {
             }
         }
     }
-    let renumbered = app.report_renumbered_issues();
+    let renumbered = app.report_renumbered_issue();
     if let Some(failure) = failure {
         let shown_for = SAVE_RETRY_INTERVAL + Duration::from_secs(1);
         app.show_message_for(
@@ -4222,12 +4222,7 @@ mod tests {
             &root,
             ops::CreateOptions {
                 title: "From the CLI".to_string(),
-                column: None,
-                agent_kind: None,
-                agent_mode: None,
-                prompt: None,
-                model: None,
-                kind: None,
+                ..Default::default()
             },
         )
         .unwrap();

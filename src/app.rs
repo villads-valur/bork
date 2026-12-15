@@ -254,9 +254,9 @@ pub struct Project {
     /// project. Ephemeral; throttles both the check and its toast.
     pub last_auto_prune_check: Option<Instant>,
     pub last_config_mtime: Option<SystemTime>,
-    /// `(old id, new id)` of cards a merge renumbered, until the status bar
-    /// has said so (`App::report_renumbered_issues`).
-    pub renumbered_issues: Vec<(String, String)>,
+    /// `(old id, new id)` of the last card a merge renumbered, until the
+    /// status bar has said so (`App::report_renumbered_issue`).
+    pub renumbered_issue: Option<(String, String)>,
     /// Per-frame render caches keyed on cheap fingerprints of their inputs.
     /// Populated lazily by read-only query methods and invalidated implicitly
     /// when the fingerprint changes, so they never need explicit invalidation
@@ -328,7 +328,7 @@ impl Project {
             deleted_issues,
             last_auto_prune_check: None,
             last_config_mtime,
-            renumbered_issues: Vec::new(),
+            renumbered_issue: None,
             render_cache: RefCell::new(RenderCache::default()),
         };
         project.refresh_available_agents();
@@ -550,47 +550,47 @@ impl Project {
                 .collect()
         };
         let base_ids = ids(&self.base_issues, &self.base_deleted_issues);
-        let file_ids = ids(file_issues, file_deleted);
-        let taken: Vec<String> = self
+        let created_here: Vec<String> = self
             .issues
             .iter()
             .map(|issue| &issue.id)
-            .filter(|id| file_ids.contains(*id) && !base_ids.contains(*id))
+            .filter(|id| !base_ids.contains(*id))
             .filter(|id| crate::ops::allocated_number(id, &project_name).is_some())
             .cloned()
             .collect();
-        for old_id in taken {
+        if created_here.is_empty() {
+            return;
+        }
+        let file_ids = ids(file_issues, file_deleted);
+        let used = ids(&self.issues, &self.deleted_issues);
+        let taken = created_here.into_iter().filter(|id| file_ids.contains(id));
+        for (offset, old_id) in taken.enumerate() {
             let new_id = crate::ops::next_issue_id_past(
-                ids(&self.issues, &self.deleted_issues)
-                    .iter()
-                    .chain(&file_ids)
-                    .map(String::as_str),
+                used.iter().chain(&file_ids).map(String::as_str),
                 &project_name,
-                0,
+                offset as u32,
             );
             self.renumber_issue(&old_id, &new_id);
-            self.renumbered_issues.push((old_id, new_id));
+            self.renumbered_issue = Some((old_id, new_id));
         }
     }
 
-    /// Change a card's id, along with the links, marks and link filter that
-    /// name it.
     fn renumber_issue(&mut self, old_id: &str, new_id: &str) {
         for issue in &mut self.issues {
             if issue.id == old_id {
                 issue.id = new_id.to_string();
             }
             for linked in &mut issue.linked_issues {
-                if linked.eq_ignore_ascii_case(old_id) {
+                if crate::ops::same_issue_id(linked, old_id) {
                     *linked = new_id.to_string();
                 }
             }
         }
-        if self.marked_issues.remove(&old_id.to_lowercase()) {
-            self.marked_issues.insert(new_id.to_lowercase());
+        if self.marked_issues.remove(&crate::ops::issue_id_key(old_id)) {
+            self.marked_issues.insert(crate::ops::issue_id_key(new_id));
         }
         if let Some(anchor) = &mut self.filter.linked_to {
-            if anchor.eq_ignore_ascii_case(old_id) {
+            if crate::ops::same_issue_id(anchor, old_id) {
                 *anchor = new_id.to_string();
             }
         }
@@ -2967,15 +2967,14 @@ impl App {
         });
     }
 
-    /// Tell the user about cards a merge renumbered since the last call.
     /// Returns whether the status bar changed.
-    pub fn report_renumbered_issues(&mut self) -> bool {
-        let renumbered: Vec<(String, String)> = self
+    pub fn report_renumbered_issue(&mut self) -> bool {
+        let renumbered = self
             .projects
             .iter_mut()
-            .flat_map(|project| project.renumbered_issues.drain(..))
-            .collect();
-        let Some((old_id, new_id)) = renumbered.last() else {
+            .filter_map(|project| project.renumbered_issue.take())
+            .last();
+        let Some((old_id, new_id)) = renumbered else {
             return false;
         };
         self.set_warning(format!(
@@ -9443,8 +9442,8 @@ mod tests {
         assert!(project.marked_issues.contains("bork-4"));
         assert_eq!(project.filter.linked_to.as_deref(), Some("bork-4"));
         assert_eq!(
-            project.renumbered_issues,
-            [("bork-2".to_string(), "bork-4".to_string())]
+            project.renumbered_issue,
+            Some(("bork-2".to_string(), "bork-4".to_string()))
         );
     }
 
@@ -9489,7 +9488,7 @@ mod tests {
             ids_and_titles(&project),
             [("bork-1", "Test issue bork-1"), ("eng-7", "Mine")]
         );
-        assert!(project.renumbered_issues.is_empty());
+        assert_eq!(project.renumbered_issue, None);
     }
 
     #[test]
