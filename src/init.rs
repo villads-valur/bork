@@ -170,6 +170,10 @@ pub fn run_init(
         );
     }
 
+    crate::project_name::validate_unregistered(dir_name, &container).map_err(|error| {
+        anyhow::anyhow!("{error} Pass another name after the repo: bork init {repo} <name>")
+    })?;
+
     let clone_url = normalize_repo_url(repo);
     let main_dir = container.join("main");
 
@@ -650,6 +654,33 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn init_refuses_a_name_another_project_has_before_cloning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registered = tmp.path().join("elsewhere/api");
+        fs::create_dir_all(registered.join(".bork")).unwrap();
+        fs::write(
+            registered.join(".bork/config.toml"),
+            "project_name = \"api\"\n",
+        )
+        .unwrap();
+
+        with_isolated_config(tmp.path(), || {
+            crate::global_config::register_project("api", &registered).unwrap();
+
+            let err = run_init(
+                "owner/repo",
+                Some("api"),
+                AgentKind::Claude,
+                Some(tmp.path()),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("already registered"), "{err}");
+        });
+        assert!(!tmp.path().join("api").exists());
     }
 
     #[test]

@@ -1962,6 +1962,8 @@ fn find_project_root_from(path: &Path) -> Option<PathBuf> {
 
 fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<StartIssueReport> {
     let config = config::load_config_from(project_root);
+    // Before the card and worktree exist: the launch would refuse it anyway.
+    global_config::ensure_name_free(&config.project_name, project_root)?;
     let mut issue = ops::create_issue(
         project_root,
         ops::CreateOptions {
@@ -2808,6 +2810,8 @@ fn startup_project() -> anyhow::Result<(config::AppConfig, config::AppState)> {
         entry.path
     };
     let config = config::load_config_from(&root);
+    // Its board would show the other project's sessions as its own.
+    global_config::ensure_name_free(&config.project_name, &config.project_root)?;
     let state = load_state_for_tui(&root);
     config::ensure_agent_status_dir(&config.project_root);
     Ok((config, state))

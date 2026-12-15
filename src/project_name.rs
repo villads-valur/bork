@@ -30,8 +30,13 @@ pub fn validate(name: &str) -> Result<(), String> {
 
 /// [`validate`] for a project that exists on disk and is about to be
 /// registered. One the registry already has, by path or by name (it was
-/// moved), passes whatever it is called.
+/// moved), passes whatever it is called. A name match is only a move when
+/// the registered folder is gone: a project still there is another project,
+/// and two can't share a name.
 pub fn validate_unregistered(name: &str, project_root: &Path) -> Result<(), String> {
+    if let Some(taken) = crate::global_config::name_taken(name, project_root) {
+        return Err(taken);
+    }
     if crate::global_config::knows_project(name, project_root) {
         return Ok(());
     }
@@ -121,6 +126,34 @@ mod tests {
                 Ok(())
             );
             assert!(validate_unregistered("other project", new_place.path()).is_err());
+        });
+    }
+
+    #[test]
+    fn a_name_whose_registered_project_is_still_there_is_refused() {
+        let home = tempfile::tempdir().unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(first.path().join(".bork")).unwrap();
+        std::fs::write(
+            first.path().join(".bork/config.toml"),
+            "project_name = \"api\"\n",
+        )
+        .unwrap();
+        crate::global_config::with_test_config_home(home.path(), || {
+            crate::global_config::register_project("api", first.path()).unwrap();
+
+            let error = validate_unregistered("api", second.path()).unwrap_err();
+            assert!(error.contains("already registered"), "{error}");
+            assert!(
+                error.contains(&first.path().display().to_string()),
+                "{error}"
+            );
+            assert_eq!(validate_unregistered("api", first.path()), Ok(()));
+
+            // Its folder is gone, so the same name at a new path is a move.
+            std::fs::remove_file(first.path().join(".bork/config.toml")).unwrap();
+            assert_eq!(validate_unregistered("api", second.path()), Ok(()));
         });
     }
 

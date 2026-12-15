@@ -225,6 +225,7 @@ pub struct LaunchOutcome {
 /// so bulk launches, which run one after another, can't pick up each
 /// other's ids.
 pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome, AppError> {
+    name_is_this_projects(&config.project_name, &config.project_root)?;
     let session_name = issue.session_name(&config.project_name);
     let cwd = &config.project_root;
 
@@ -523,7 +524,18 @@ fn setup_result(status: std::process::ExitStatus) -> Result<(), AppError> {
 ///
 /// Returns whether a live tmux session was killed. An already-absent session
 /// is a successful no-op.
+/// A session is found by its name alone, so one named after a project that
+/// another registered project is also called may be the other project's.
+fn name_is_this_projects(project_name: &str, project_root: &Path) -> Result<(), AppError> {
+    crate::global_config::ensure_name_free(project_name, project_root)
+        .map_err(|err| AppError::Launch(format!("{err:#}")))
+}
+
 pub fn terminate_session(project_root: &Path, session_name: &str) -> Result<bool, AppError> {
+    name_is_this_projects(
+        &config::load_config_from(project_root).project_name,
+        project_root,
+    )?;
     let process_sessions = capture_process_sessions(session_name)?;
     let killed = kill_tmux_session(session_name)?;
 
@@ -986,6 +998,59 @@ mod tests {
     use super::*;
 
     const TEST_DEFAULT: &str = "The source code is in main/.";
+
+    #[test]
+    fn two_projects_with_one_name_never_share_a_session() {
+        if !crate::external::tmux::tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let name = format!("twin{}", std::process::id());
+        let project_named = |root: &Path| {
+            fs::create_dir_all(root.join(".bork")).unwrap();
+            fs::write(
+                root.join(".bork/config.toml"),
+                format!("project_name = \"{name}\"\n"),
+            )
+            .unwrap();
+            AppConfig {
+                project_root: root.to_path_buf(),
+                ..crate::test_support::test_config_named(&name)
+            }
+        };
+        let home = tempfile::tempdir().unwrap();
+        let first_dir = tempfile::tempdir().unwrap();
+        let second_dir = tempfile::tempdir().unwrap();
+        let first = project_named(first_dir.path());
+        let second = project_named(second_dir.path());
+        let issue =
+            crate::test_support::test_issue(&format!("{name}-1"), crate::types::Column::InProgress);
+
+        // A session the first project started, named the way bork always has.
+        let session = format!("{name}-{name}-1");
+        crate::external::tmux::create_session(&session, first_dir.path()).unwrap();
+        let _cleanup = crate::external::tmux::KillOnDrop(&session);
+
+        crate::global_config::with_test_config_home(home.path(), || {
+            crate::global_config::register_project(&name, first_dir.path()).unwrap();
+
+            let found = launch_session(&issue, &first).unwrap();
+            assert_eq!(found.session_name, session);
+
+            let refused = match launch_session(&issue, &second) {
+                Ok(outcome) => panic!("attached to {}", outcome.session_name),
+                Err(err) => err.to_string(),
+            };
+            assert!(refused.contains("already registered"), "{refused}");
+
+            let kill = terminate_session(second_dir.path(), &session);
+            assert!(kill.is_err(), "the second project killed the session");
+            assert_eq!(
+                terminate_session(first_dir.path(), &session).ok(),
+                Some(false)
+            );
+        });
+    }
 
     fn linear(identifier: &str, url: &str) -> LinkedLinear {
         LinkedLinear {

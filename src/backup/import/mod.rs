@@ -374,12 +374,7 @@ fn check_names(projects: &[&ProjectManifest], targets: &[PathBuf]) -> anyhow::Re
     // otherwise replace it with just the restored projects.
     let registry = crate::global_config::try_list_projects()?;
     for (project, target) in projects.iter().zip(targets) {
-        let target = crate::global_config::normalize_path(target);
-        let clash = registry.iter().find(|entry| {
-            entry.name == project.name
-                && crate::global_config::normalize_path(&entry.path) != target
-                && entry.path.join(".bork").join("config.toml").exists()
-        });
+        let clash = crate::global_config::other_project_named(&registry, &project.name, target);
         if let Some(entry) = clash {
             bail!(
                 "a project named '{}' is already registered at {}; two projects with one name share issue ids and tmux sessions.\nRestore to that path, or unregister it first (`bork project remove {}`).",
