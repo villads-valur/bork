@@ -62,14 +62,12 @@ pub fn host_name() -> String {
 fn local_host_name() -> Option<String> {
     // Absolute path: a trimmed PATH (launchd, cron, agents) often lacks
     // /usr/sbin, and silently falling back would change the file name.
-    let out = std::process::Command::new("/usr/sbin/scutil")
-        .args(["--get", "LocalHostName"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    crate::external::run::stdout(
+        std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", "LocalHostName"])
+            .stdin(std::process::Stdio::null()),
+    )
+    .ok()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -575,12 +573,7 @@ fn project_part(
 /// Whether the checkout at `repo` has at least one remote. A repo git can't
 /// read counts as having none, so it gets reported rather than ignored.
 fn has_remote(repo: &Path) -> bool {
-    crate::external::git_command()
-        .arg("-C")
-        .arg(repo)
-        .arg("remote")
-        .output()
-        .is_ok_and(|out| out.status.success() && !out.stdout.trim_ascii().is_empty())
+    crate::external::git_stdout(repo, &["remote"]).is_ok_and(|remotes| !remotes.is_empty())
 }
 
 /// Write the archive unless its content matches the last one written to the

@@ -119,14 +119,27 @@ pub fn ensure_name_free(name: &str, path: &Path) -> anyhow::Result<()> {
 }
 
 fn name_free_among(entries: &[ProjectEntry], name: &str, path: &Path) -> anyhow::Result<()> {
-    let Some(other) = other_project_named(entries, name, path) else {
+    let Some(taken) = name_taken_among(entries, name, path) else {
         return Ok(());
     };
     anyhow::bail!(
-        "a project named '{name}' is already registered at {}. Agent sessions are named after the project, so two projects with one name would share tmux sessions. Give this one another name: set project_name in {}",
-        other.path.display(),
+        "{taken} Give this one another name: set project_name in {}",
         path.join(".bork").join("config.toml").display()
     )
+}
+
+/// Why `name` can't be used for the project at `path`, when another
+/// registered project has it. The caller adds how to pick another name.
+pub fn name_taken(name: &str, path: &Path) -> Option<String> {
+    name_taken_among(&list_projects(), name, path)
+}
+
+fn name_taken_among(entries: &[ProjectEntry], name: &str, path: &Path) -> Option<String> {
+    let other = other_project_named(entries, name, path)?;
+    Some(format!(
+        "a project named '{name}' is already registered at {}. Agent sessions are named after the project, so two projects with one name would share tmux sessions.",
+        other.path.display()
+    ))
 }
 
 pub fn register_project(name: &str, path: &Path) -> anyhow::Result<()> {
@@ -153,17 +166,26 @@ pub fn register_project(name: &str, path: &Path) -> anyhow::Result<()> {
     save_global_config(&config)
 }
 
+/// Whether the registry already has a project at `path` or one called
+/// `name` (a registered project that was moved keeps its name).
+pub fn knows_project(name: &str, path: &Path) -> bool {
+    let config = load_global_config();
+    has_path(&config, &normalize_path(path)) || config.projects.iter().any(|e| e.name == name)
+}
+
+fn has_path(config: &GlobalConfig, canonical: &Path) -> bool {
+    config
+        .projects
+        .iter()
+        .any(|e| normalize_path(&e.path) == canonical)
+}
+
 pub fn register_if_absent(name: &str, path: &Path) -> anyhow::Result<()> {
     let _lock = lock_config_file();
     let canonical = normalize_path(path);
     let config = load_global_config();
 
-    let already_registered = config
-        .projects
-        .iter()
-        .any(|e| normalize_path(&e.path) == canonical);
-
-    if !already_registered {
+    if !has_path(&config, &canonical) {
         name_free_among(&config.projects, name, path)?;
         let mut config = config;
         config.projects.push(ProjectEntry {
