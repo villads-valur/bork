@@ -78,6 +78,7 @@ src/
 ├── global_config.rs  # Global project registry (~/.config/bork/projects.json)
 ├── paths.rs          # home_dir, xdg_config_home, expand_tilde, is_executable: the only readers of HOME / XDG_CONFIG_HOME
 ├── clock.rs          # unix_now: seconds since the epoch, the unit of every stored timestamp
+├── project_name.rs   # Which names a new project may take (`validate`): valid as a git branch part, tmux session name and folder. Checked by `bork init` and `bork project add`, never for projects already registered
 ├── poller.rs         # The loop every background poller runs: idle while suspended, poll, send, wait, stop
 ├── types.rs          # Domain types (Issue, Column, AgentKind, IssueKind, PrStatus, etc.)
 ├── text.rs           # Wording helpers for user-facing messages (`count_of`: "1 issue", "3 issues")

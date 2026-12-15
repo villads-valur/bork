@@ -158,6 +158,9 @@ pub fn run_init(
 
     let repo_name = extract_repo_name(repo)?;
     let dir_name = directory.unwrap_or(&repo_name);
+    crate::project_name::validate(dir_name).map_err(|error| {
+        anyhow::anyhow!("{error} Pass a name after the repo: bork init {repo} <name>")
+    })?;
     let container = cwd.join(dir_name);
 
     if container.exists() {
@@ -566,33 +569,29 @@ mod tests {
     }
 
     #[test]
-    fn init_writes_a_config_that_reads_back_a_name_with_quotes_and_backslashes() {
+    fn init_refuses_a_name_that_cant_be_a_branch_and_creates_nothing() {
         let tmp = tempfile::tempdir().unwrap();
-        // Unescaped, the reader takes the `#` after a closed quote as a
-        // comment and `\n` as a newline.
-        let name = r##"my "#1" \new project"##;
+        let name = r#"my "quoted" proj"#;
 
-        with_isolated_config(tmp.path(), || {
-            let bare_repo = tmp.path().join("repo.git");
-            fs::create_dir_all(&bare_repo).unwrap();
-            Command::new("git")
-                .args(["init", "--bare"])
-                .current_dir(&bare_repo)
-                .output()
-                .unwrap();
+        let error = run_init("acme/repo", Some(name), AgentKind::Claude, Some(tmp.path()))
+            .unwrap_err()
+            .to_string();
 
-            let result = run_init(
-                bare_repo.to_str().unwrap(),
-                Some(name),
-                AgentKind::Claude,
-                Some(tmp.path()),
-            );
-            assert!(result.is_ok(), "run_init failed: {:?}", result.err());
-        });
+        assert!(error.contains("for example 'my-quoted-proj'"), "{error}");
+        assert!(error.contains("bork init acme/repo <name>"), "{error}");
+        assert!(!tmp.path().join(name).exists());
+    }
 
-        let config = crate::config::load_config_from(&tmp.path().join(name));
-        assert_eq!(config.project_name, name);
-        assert_eq!(config.agent_kind, AgentKind::Claude);
+    #[test]
+    fn init_refuses_a_repo_name_that_cant_be_a_project_name() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let error = run_init("vercel/next.js", None, AgentKind::Claude, Some(tmp.path()))
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("for example 'next-js'"), "{error}");
+        assert!(!tmp.path().join("next.js").exists());
     }
 
     #[test]

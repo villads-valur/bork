@@ -19,6 +19,7 @@ mod ops;
 mod overlay;
 mod paths;
 mod poller;
+mod project_name;
 mod prune;
 mod review_import;
 mod rex_sync;
@@ -1523,6 +1524,14 @@ fn run_project_command(command: ProjectCommand) -> anyhow::Result<()> {
                 );
             }
             let config = config::load_config_from(&target);
+            if !global_config::is_registered(&target) {
+                project_name::validate(&config.project_name).map_err(|error| {
+                    anyhow::anyhow!(
+                        "{error} Set project_name in {} and try again.",
+                        config::config_path(&target).display()
+                    )
+                })?;
+            }
             global_config::register_project(&config.project_name, &target)?;
             println!(
                 "Registered project '{}' at {}",

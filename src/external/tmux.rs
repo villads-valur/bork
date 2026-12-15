@@ -298,11 +298,18 @@ fn is_missing_target(error: &RunError) -> bool {
 /// through its window layer and says "can't find window" (tmux 3.7c). Missing
 /// the latter makes a dead session look like a hard error, which is enough to
 /// wedge a card that can then never be deleted.
+///
+/// No server means no session either. tmux says "no server running" when
+/// the socket is left over from a server that quit, and "error connecting
+/// to <socket> (No such file or directory)" when none was ever started.
+/// Other connection errors (no permission) stay failures.
 fn is_missing_session_error(stderr: &str) -> bool {
     stderr.contains("can't find session")
         || stderr.contains("can't find window")
         || stderr.contains("session not found")
         || stderr.contains("no server running")
+        || (stderr.contains("error connecting to")
+            && stderr.contains("(No such file or directory)"))
 }
 
 pub fn send_keys(session: &str, keys: &str) -> Result<(), AppError> {
@@ -912,6 +919,25 @@ mod tests {
             error.contains("tmux list-windows failed for 'bork-no-such-session': "),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_server_that_was_never_started_has_no_sessions() {
+        if !tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("never-started");
+        for args in [
+            &["has-session", "-t", "=bork-1:"][..],
+            &["kill-session", "-t", "=bork-1:"],
+            &["list-panes", "-s", "-t", "=bork-1:", "-F", "#{pane_pid}"],
+        ] {
+            let error =
+                run::stdout(Command::new("tmux").arg("-S").arg(&socket).args(args)).unwrap_err();
+            assert!(is_missing_target(&error), "{args:?}: {error}");
+        }
     }
 
     #[test]
