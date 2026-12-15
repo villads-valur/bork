@@ -14,6 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock};
@@ -425,16 +426,30 @@ pub fn send_keys(target: &str, keys: &str) -> Result<(), AppError> {
 /// the `bork_board` action in the user's Rex config to switch back to.
 pub const BOARD_SESSION_FILE: &str = "rex-board-session";
 
-/// Save the Rex session the board runs in. Best effort: without it only the
-/// back-to-board key stops working.
-pub fn record_board_session(config_dir: &Path) {
-    forget_board_session(config_dir);
-    let Ok(snapshot) = Snapshot::load() else {
-        return;
-    };
-    if let Some(board) = snapshot.board() {
-        let _ = fs::write(config_dir.join(BOARD_SESSION_FILE), &board.session_id);
+pub fn record_board_session(config_dir: &Path) -> Option<fs::File> {
+    let mut marker = acquire_board_marker(config_dir).ok()?;
+    if let Ok(snapshot) = Snapshot::load() {
+        if let Some(board) = snapshot.board() {
+            let _ = marker.write_all(board.session_id.as_bytes());
+        }
     }
+    Some(marker)
+}
+
+pub(super) fn acquire_board_marker(config_dir: &Path) -> std::io::Result<fs::File> {
+    let path = config_dir.join(BOARD_SESSION_FILE);
+    let pending = path.with_extension("tmp");
+    let marker = fs::File::create(&pending)?;
+    marker.try_lock()?;
+    fs::rename(pending, path)?;
+    Ok(marker)
+}
+
+pub fn board_running(config_dir: &Path) -> bool {
+    let Ok(marker) = fs::File::open(config_dir.join(BOARD_SESSION_FILE)) else {
+        return false;
+    };
+    matches!(marker.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
 }
 
 /// Remove the saved board session on quit, so Ctrl+q reaches other

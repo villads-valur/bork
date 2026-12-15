@@ -16,18 +16,23 @@ pub enum Backend {
     Rex,
 }
 
-/// The backend this process uses, picked once from the global config's
-/// `multiplexer` setting and the terminal bork runs in.
-#[cfg(not(test))]
-pub fn backend() -> Backend {
-    static BACKEND: std::sync::OnceLock<Backend> = std::sync::OnceLock::new();
-    *BACKEND.get_or_init(|| {
+static BACKEND: std::sync::OnceLock<Backend> = std::sync::OnceLock::new();
+
+pub fn init(is_cli: bool) {
+    BACKEND.get_or_init(|| {
+        let board_dir = is_cli.then(crate::global_config::global_config_dir);
         choose_backend(
             crate::config::multiplexer_setting().as_deref(),
             std::env::var_os("TMUX").is_some(),
             rex::current_block().is_some(),
+            board_dir.as_deref(),
         )
-    })
+    });
+}
+
+#[cfg(not(test))]
+pub fn backend() -> Backend {
+    *BACKEND.get().expect("multiplexer initialized in main")
 }
 
 /// Tests always use tmux, against its private test server.
@@ -36,12 +41,17 @@ pub fn backend() -> Backend {
     Backend::Tmux
 }
 
-/// `"rex"` always uses Rex. `"auto"` uses Rex inside a Rex terminal that
-/// isn't itself running tmux. Anything else, or no setting, uses tmux.
-fn choose_backend(setting: Option<&str>, in_tmux: bool, in_rex: bool) -> Backend {
+fn choose_backend(
+    setting: Option<&str>,
+    in_tmux: bool,
+    in_rex: bool,
+    board_dir: Option<&Path>,
+) -> Backend {
     match setting {
         Some("rex") => Backend::Rex,
-        Some("auto") if in_rex && !in_tmux => Backend::Rex,
+        Some("auto") if !in_tmux && (in_rex || board_dir.is_some_and(rex::board_running)) => {
+            Backend::Rex
+        }
         _ => Backend::Tmux,
     }
 }
@@ -228,21 +238,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tmux_is_the_default() {
-        assert_eq!(choose_backend(None, false, true), Backend::Tmux);
-        assert_eq!(choose_backend(Some("tmux"), false, true), Backend::Tmux);
-        assert_eq!(choose_backend(Some("bogus"), false, true), Backend::Tmux);
+    fn only_background_auto_commands_follow_a_live_rex_board() {
+        let config = tempfile::tempdir().unwrap();
+        let _board = rex::acquire_board_marker(config.path()).unwrap();
+        let cli = |setting, in_tmux| choose_backend(setting, in_tmux, false, Some(config.path()));
+
+        assert_eq!(cli(Some("auto"), false), Backend::Rex);
+        assert_eq!(cli(Some("auto"), true), Backend::Tmux);
+        assert_eq!(cli(Some("tmux"), false), Backend::Tmux);
+        assert_eq!(cli(None, false), Backend::Tmux);
     }
 
     #[test]
-    fn auto_picks_rex_only_in_rex_outside_tmux() {
-        assert_eq!(choose_backend(Some("auto"), false, true), Backend::Rex);
-        assert_eq!(choose_backend(Some("auto"), true, true), Backend::Tmux);
-        assert_eq!(choose_backend(Some("auto"), false, false), Backend::Tmux);
+    fn a_crashed_rex_board_cannot_redirect_a_later_tmux_board() {
+        let config = tempfile::tempdir().unwrap();
+        let background = || choose_backend(Some("auto"), false, false, Some(config.path()));
+        assert_eq!(background(), Backend::Tmux);
+
+        let board = rex::acquire_board_marker(config.path()).unwrap();
+        std::fs::write(config.path().join(rex::BOARD_SESSION_FILE), "session:board").unwrap();
+        assert_eq!(background(), Backend::Rex);
+        drop(board);
+        assert_eq!(background(), Backend::Tmux);
+
+        let _tmux = crate::config::lock_exclusive(&config.path().join("bork.pid")).unwrap();
+        assert_eq!(background(), Backend::Tmux);
+    }
+
+    #[test]
+    fn tmux_is_the_default() {
+        for setting in [None, Some("tmux"), Some("bogus")] {
+            assert_eq!(choose_backend(setting, false, true, None), Backend::Tmux);
+        }
+    }
+
+    #[test]
+    fn auto_uses_terminal_context_for_tui_startup() {
+        let tui = |in_tmux, in_rex| choose_backend(Some("auto"), in_tmux, in_rex, None);
+        assert_eq!(tui(false, true), Backend::Rex);
+        assert_eq!(tui(true, true), Backend::Tmux);
+        assert_eq!(tui(false, false), Backend::Tmux);
     }
 
     #[test]
     fn rex_setting_always_picks_rex() {
-        assert_eq!(choose_backend(Some("rex"), true, false), Backend::Rex);
+        assert_eq!(choose_backend(Some("rex"), true, false, None), Backend::Rex);
     }
 }

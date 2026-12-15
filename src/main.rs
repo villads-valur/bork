@@ -1122,6 +1122,7 @@ fn main() -> anyhow::Result<()> {
     let matches = command.get_matches();
     let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
 
+    external::mux::init(cli.command.is_some());
     match cli.command {
         Some(Command::Init {
             repo,
@@ -1699,7 +1700,9 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
                 println!("Linked:   {}", linked);
             }
             println!("Session:  {}", report.session_name);
-            println!("Attach:   tmux attach -t {}", report.session_name);
+            if external::mux::backend() == external::mux::Backend::Tmux {
+                println!("Attach:   tmux attach -t {}", report.session_name);
+            }
             Ok(())
         }
         IssueCommand::Update {
@@ -2697,8 +2700,8 @@ impl Drop for TuiSession {
 /// Also run by the UI thread's panic hook, since `TuiSession` is never
 /// dropped if the panic aborts. Safe to call twice.
 fn leave_tui(lock_root: &Path, terminal_entered: bool) {
-    lock::release_lock(lock_root);
     external::rex::forget_board_session(lock_root);
+    lock::release_lock(lock_root);
     if !terminal_entered {
         return;
     }
@@ -2818,9 +2821,11 @@ fn run_tui() -> anyhow::Result<()> {
     let lock_root = global_config::global_config_dir();
     lock::acquire_lock(&lock_root)?;
     let mut session = TuiSession::new(lock_root.clone());
-    if external::mux::backend() == external::mux::Backend::Rex {
-        external::rex::record_board_session(&lock_root);
-    }
+    external::rex::forget_board_session(&lock_root);
+    let _board_session = match external::mux::backend() {
+        external::mux::Backend::Rex => external::rex::record_board_session(&lock_root),
+        external::mux::Backend::Tmux => None,
+    };
 
     // --- Panic hook ---
     let panic_lock_root = lock_root.clone();

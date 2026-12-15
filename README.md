@@ -494,7 +494,7 @@ bork can host agent sessions in [Rex](https://www.superlogical.com/rex) instead 
 
 ```toml
 # ~/.config/bork/config.toml
-multiplexer = "auto"   # "tmux" (default), "rex", or "auto": Rex when bork runs in a Rex terminal outside tmux
+multiplexer = "auto"   # "tmux" (default), "rex", or "auto"
 ```
 
 Or run `bork config set multiplexer auto --global`. Any other value means tmux.
@@ -505,7 +505,9 @@ Rex tells bork when sessions change, so the session list refreshes at once (with
 
 `bork install` writes a marked block into Rex's `init.lua` (`REX_CONFIG`, else `~/.config/rex/init.lua`) and reloads Rex's config; `bork uninstall` removes it. The block ([`src/external/rex_board.lua`](src/external/rex_board.lua)) binds Ctrl+q to switch back to the board's session, which bork records in `~/.config/bork/rex-board-session`, and adds two palette actions: `New bork Card…` and `bork Card Actions…` (from an agent session: open its PR, or move the card). The actions run the `bork` on your shell's `PATH` when `bork install` runs (else the binary that ran it), since Rex.app's `PATH` may not find it; `bork install` prints which. If the file already defines `bork_board` outside the block, `bork install` leaves it alone.
 
-Requirements and limits: the `rex` CLI must be on `PATH`, and Rex.app needs Remote Control turned on (Settings → General) so bork can switch it to a card's session. Sessions started under tmux aren't visible to a Rex board, and the other way round. With `auto`, each bork process picks for itself, so a `bork issue start` run outside Rex starts its agent in tmux; use `rex` if you also run bork from other terminals.
+Requirements and limits: the `rex` CLI must be on `PATH`, and Rex.app needs Remote Control turned on (Settings → General) so bork can switch it to a card's session. Sessions started under tmux aren't visible to a Rex board, and the other way round.
+
+With `auto`, bork uses tmux inside tmux and Rex in a native Rex terminal. Outside both, CLI commands such as `bork issue start` follow the running board, falling back to tmux when no board is running. Starting the board outside both still uses tmux. A Rex board holds an exclusive lock on `rex-board-session` while it runs, so a file left after a crash cannot select Rex. Restart a board launched with an older version to enable this detection.
 
 ### Worktree Setup & Teardown Scripts
 
