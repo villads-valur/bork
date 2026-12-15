@@ -164,7 +164,7 @@ fn render_message(frame: &mut Frame, area: Rect, message: &str, kind: MessageKin
 fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
     // Takes the row from everything except an overlay typing into it.
     let unsaved = app.save_warning();
-    match &app.overlay {
+    match app.overlay() {
         Overlay::Confirm(confirm) => {
             let line = Line::from(Span::styled(
                 format!(" {}", confirm.message),
@@ -346,8 +346,7 @@ fn render_right_indicators(frame: &mut Frame, app: &App, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AppState;
-    use crate::test_support::test_config;
+    use crate::test_support::test_app;
 
     fn footer_row(app: &App, width: u16) -> String {
         crate::ui::test_screen(width, 1, |frame| render_footer(frame, app, frame.area())).remove(0)
@@ -355,7 +354,7 @@ mod tests {
 
     #[test]
     fn right_aligned_content_does_not_move_when_the_spinner_starts() {
-        let mut app = App::new(test_config(), AppState::default());
+        let mut app = test_app(vec![]);
         app.update_available = true;
         let idle = footer_row(&app, 120);
         let notice = idle.find("\u{2191} Update Available").unwrap();
@@ -371,7 +370,7 @@ mod tests {
     #[test]
     fn an_unsaved_board_takes_the_footer_except_from_an_overlay_typing_into_it() {
         const WARNING: &str = "Couldn't save the bork board: read-only, retrying";
-        let mut app = App::new(test_config(), AppState::default());
+        let mut app = test_app(vec![]);
         let retry_at = std::time::Instant::now() + std::time::Duration::from_secs(5);
         app.project_mut().mark_save_failed(WARNING.into(), retry_at);
         app.set_message("Moved bork-1 to Done");
@@ -380,7 +379,7 @@ mod tests {
         app.open_sidebar();
         assert!(footer_row(&app, 120).contains(WARNING));
 
-        app.overlay = Overlay::Search;
+        app.set_overlay(Overlay::Search);
         let searching = footer_row(&app, 120);
         assert!(searching.starts_with(" /"), "{searching}");
         assert!(!searching.contains(WARNING));
@@ -388,10 +387,10 @@ mod tests {
 
     #[test]
     fn the_footer_says_when_more_than_one_board_is_unsaved() {
-        let mut app = App::new(test_config(), AppState::default());
+        let mut app = test_app(vec![]);
         app.add_background_project(
             crate::test_support::test_config_named("beta"),
-            AppState::default(),
+            crate::config::AppState::default(),
         );
         let retry_at = std::time::Instant::now() + std::time::Duration::from_secs(5);
         for project in &mut app.projects {
@@ -408,7 +407,7 @@ mod tests {
 
     #[test]
     fn footer_hints_use_the_shared_key_format() {
-        let app = App::new(test_config(), AppState::default());
+        let app = test_app(vec![]);
         let row = footer_row(&app, 120);
         assert!(row.starts_with(" h/l:focus  j/k:nav  Enter:open"), "{row}");
     }

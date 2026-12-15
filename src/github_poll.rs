@@ -726,6 +726,7 @@ pub fn poll(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::test_project;
 
     fn pr(number: u32) -> PrStatus {
         PrStatus {
@@ -764,13 +765,6 @@ mod tests {
         }
     }
 
-    fn empty_project() -> Project {
-        Project::new(
-            crate::test_support::test_config(),
-            crate::config::AppState::default(),
-        )
-    }
-
     fn snapshot_with_pr(number: u32) -> Snapshot {
         Snapshot {
             prs: HashMap::from([(format!("branch-{number}"), pr(number))]),
@@ -781,7 +775,7 @@ mod tests {
 
     #[test]
     fn the_first_snapshot_counts_as_new_data_even_when_empty() {
-        let mut project = empty_project();
+        let mut project = test_project(vec![]);
 
         assert_eq!(
             Snapshot::default().apply_to(&mut project),
@@ -795,7 +789,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_stores_its_prs_and_the_same_one_again_changes_nothing() {
-        let mut project = empty_project();
+        let mut project = test_project(vec![]);
 
         assert_eq!(
             snapshot_with_pr(7).apply_to(&mut project),
@@ -817,7 +811,7 @@ mod tests {
 
     #[test]
     fn a_started_refresh_only_turns_the_spinner_on_until_its_data_arrives() {
-        let mut project = empty_project();
+        let mut project = test_project(vec![]);
         snapshot_with_pr(7).apply_to(&mut project);
         let started = Snapshot {
             started: true,
@@ -838,7 +832,7 @@ mod tests {
 
     #[test]
     fn a_new_github_user_alone_is_a_redraw_and_a_missing_one_keeps_the_last() {
-        let mut project = empty_project();
+        let mut project = test_project(vec![]);
         Snapshot::default().apply_to(&mut project);
         let with_user = Snapshot {
             github_user: Some("octocat".into()),
@@ -855,7 +849,7 @@ mod tests {
 
     #[test]
     fn a_snapshot_without_stacks_keeps_the_last_ones_but_marks_them_unavailable() {
-        let mut project = empty_project();
+        let mut project = test_project(vec![]);
         let with_stacks = Snapshot {
             stacks: Some(vec![stack(1, 7)]),
             ..Snapshot::default()
@@ -874,7 +868,7 @@ mod tests {
 
     #[test]
     fn a_missing_gh_marks_github_as_unavailable_for_the_project() {
-        let mut project = empty_project();
+        let mut project = test_project(vec![]);
         let missing = Snapshot {
             gh_missing: true,
             ..Snapshot::default()
