@@ -1720,6 +1720,15 @@ pub fn apply_lost_sessions(app: &mut App, lost: LostSessions) {
     }
 }
 
+/// Merge a board another command saved since the last poll, so the id the
+/// new card gets is free on disk too. A card whose id still clashes at the
+/// save is renumbered, but by then a queued key may have launched or moved
+/// it under the old id.
+fn read_board_before_creating(app: &mut App, ctx: &ActionContext) {
+    app.context_project_mut(ctx)
+        .merge_external_state_if_changed();
+}
+
 fn submit_dialog(app: &mut App, ctx: &ActionContext, action_tx: &mpsc::Sender<ActionResult>) {
     let Some(dialog) = app.take_dialog() else {
         return;
@@ -1752,6 +1761,7 @@ fn submit_dialog(app: &mut App, ctx: &ActionContext, action_tx: &mpsc::Sender<Ac
         return;
     }
 
+    read_board_before_creating(app, ctx);
     let Some(p) = app.find_project(&proj_id) else {
         app.set_warning("Project no longer available");
         return;
@@ -2048,6 +2058,7 @@ fn import_linear_project(app: &mut App, ctx: &ActionContext) {
     let Some(linear_project) = selected_linear_project(app) else {
         return;
     };
+    read_board_before_creating(app, ctx);
 
     let proj_id = ctx.project_id.clone();
     let Some(project) = app.find_project(&proj_id) else {
@@ -2105,6 +2116,7 @@ fn import_github_pr(app: &mut App, ctx: &ActionContext) {
         },
         None => return,
     };
+    read_board_before_creating(app, ctx);
 
     let proj_id = ctx.project_id.clone();
     let Some(project) = app.find_project(&proj_id) else {
@@ -2294,6 +2306,9 @@ fn attach_selected_stack(app: &mut App, ctx: &ActionContext) {
         app.focus_github_picker_pr(selected_number);
         return;
     }
+    let title = pr.title().to_string();
+    read_board_before_creating(app, ctx);
+    let project = app.context_project(ctx);
     if project
         .issues
         .iter()
@@ -2304,11 +2319,7 @@ fn attach_selected_stack(app: &mut App, ctx: &ActionContext) {
     }
     let issue = Issue {
         github_stack: Some(number),
-        ..project.new_issue(
-            project.next_issue_id(),
-            pr.title().to_string(),
-            Column::CodeReview,
-        )
+        ..project.new_issue(project.next_issue_id(), title, Column::CodeReview)
     };
     let project = app.context_project_mut(ctx);
     project.add_issue(issue);
@@ -5513,6 +5524,31 @@ mod tests {
         act(&mut app, Action::CreateIssue);
         assert_eq!(app.input_mode(), InputMode::Dialog);
         assert!(app.dialog().is_some());
+    }
+
+    #[test]
+    fn a_new_issue_skips_an_id_the_cli_took_since_the_last_poll() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let mut app = app_with_issues();
+        app.project_mut().config.project_root = root.to_path_buf();
+        let project = app.project_mut();
+        crate::config::save_state(&project.to_state(), root).unwrap();
+        project.update_base_snapshot();
+
+        let mut state = crate::config::load_state(root);
+        state.issues.push(test_issue("bork-4", Column::Todo));
+        crate::config::save_state(&state, root).unwrap();
+        // Same-second writes can share an mtime, so mark the file as unseen.
+        app.project_mut().last_state_mtime = Some(std::time::SystemTime::UNIX_EPOCH);
+
+        act(&mut app, Action::CreateIssue);
+        act(&mut app, Action::DialogChar('x'));
+        act(&mut app, Action::DialogSubmit);
+
+        assert_eq!(app.message().unwrap().0, "Created bork-5");
+        let ids: Vec<_> = app.project().issues.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["bork-1", "bork-2", "bork-3", "bork-4", "bork-5"]);
     }
 
     #[test]
