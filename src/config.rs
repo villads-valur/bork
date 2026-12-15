@@ -2043,9 +2043,6 @@ args = ["--dangerously-skip-permissions"]
         assert_eq!(saved, OLDER_STATE);
     }
 
-    // The cloud agents experiment is gone, but a board or config written
-    // while it existed can still carry its field and its setting.
-
     #[test]
     fn state_with_a_leftover_cloud_field_loads_and_drops_it_on_save() {
         let dir = temp_project();
