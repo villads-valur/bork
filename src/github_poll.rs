@@ -125,6 +125,10 @@ pub struct Snapshot {
     pub github_user: Option<String>,
     pub loading_more: bool,
     pub error: Option<String>,
+    /// A whole poll cycle has run since startup without an error, so this is
+    /// GitHub's state now rather than the cache from the last session.
+    #[serde(skip)]
+    pub fresh: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,6 +159,7 @@ impl Snapshot {
             || live.review_prs_ready != Some(self.reviews_ready)
             || live.stack_errors != self.stack_errors
             || !live.pr_poll_done
+            || live.pr_poll_fresh != self.fresh
             || live.pr_loading_more != self.loading_more
             || live.github_error != self.error
             || live.stacks_available != self.stacks.is_some()
@@ -198,6 +203,7 @@ impl Snapshot {
         live.review_stacks = self.review_stacks;
         live.changes_requested_prs = self.changes_requested_prs;
         live.pr_poll_done = true;
+        live.pr_poll_fresh = self.fresh;
         Applied::DataChanged
     }
 }
@@ -251,6 +257,12 @@ impl Cache {
             return;
         }
         let _ = crate::config::atomic_write(path, &bytes);
+    }
+
+    /// Whether GitHub rate-limited the last poll, so polls are skipped until
+    /// the cooldown ends.
+    pub fn cooling_down(&self, now: u64) -> bool {
+        now < self.retry_after
     }
 
     pub fn snapshot(&self, targets: &Targets) -> Snapshot {
@@ -813,6 +825,21 @@ mod tests {
             Applied::DataChanged
         );
         assert!(!project.live.pr_statuses.contains_key("branch-7"));
+    }
+
+    #[test]
+    fn a_fresh_snapshot_marks_the_prs_fresh_even_with_the_same_data() {
+        let mut project = empty_project();
+        snapshot_with_pr(7).apply_to(&mut project);
+        assert!(!project.live.pr_poll_fresh);
+
+        let fresh = Snapshot {
+            fresh: true,
+            ..snapshot_with_pr(7)
+        };
+
+        assert_eq!(fresh.apply_to(&mut project), Applied::DataChanged);
+        assert!(project.live.pr_poll_fresh);
     }
 
     #[test]
