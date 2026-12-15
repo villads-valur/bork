@@ -258,6 +258,14 @@ pub struct Project {
     render_cache: RefCell<RenderCache>,
 }
 
+/// Whether `Project::cards_in` narrows the cards by the board search.
+#[derive(Clone, Copy)]
+enum Search {
+    Applied,
+    /// Only for placing the cursor on a card the user just added.
+    Ignored,
+}
+
 /// Memoized results for hot read-only queries used by the render path. Each
 /// entry stores the fingerprint of the inputs it was computed from; a lookup is
 /// a hit only when the current fingerprint matches. Interior mutability keeps
@@ -385,15 +393,19 @@ impl Project {
 
     /// Add a card the user just created or imported: put it on the board,
     /// move the cursor to it (the last row of its column) and mark the state
-    /// dirty. The cursor stays put when the board's filters hide the column's
-    /// cards. Cards added in the background (auto-imports, merges) push to
-    /// `issues` directly, so they don't move the cursor.
+    /// dirty. The cursor stays put when the link or needs-you filter hides the
+    /// column's cards. A search doesn't hold it back: the cursor goes to the
+    /// card's column even when the search hides the card, so the card is
+    /// selected once the search is cleared. Cards added in the background
+    /// (auto-imports, merges) push to `issues` directly, so they don't move
+    /// the cursor.
     pub fn add_issue(&mut self, issue: Issue) {
         let column = issue.column;
         self.issues.push(issue);
-        let count = self.column_count(column);
+        let count = self.cards_in(column, Search::Ignored).len();
         if count > 0 {
             self.cursor.place(column, count - 1);
+            self.clamp_row_in(column);
         }
         self.mark_dirty();
     }
@@ -528,7 +540,14 @@ impl Project {
     /// applied, so everything that reads cards through it (the drawn board,
     /// the cursor, counts, moves) agrees on what is visible.
     pub fn issues_in_column(&self, column: Column) -> Vec<(usize, &Issue)> {
-        let needle = self.filter.query().to_lowercase();
+        self.cards_in(column, Search::Applied)
+    }
+
+    fn cards_in(&self, column: Column, search: Search) -> Vec<(usize, &Issue)> {
+        let needle = match search {
+            Search::Applied => self.filter.query().to_lowercase(),
+            Search::Ignored => String::new(),
+        };
         let matches: Vec<(usize, &Issue)> = self
             .issues
             .iter()
@@ -7922,6 +7941,25 @@ mod tests {
             .add_issue(test_issue_titled("bork-4", "Add docs", Column::Todo));
 
         assert_eq!(selected_id(&app), Some("bork-3"));
+    }
+
+    #[test]
+    fn a_new_card_the_search_hides_is_selected_once_the_search_is_cleared() {
+        let mut app = test_app(vec![test_issue_titled(
+            "bork-1",
+            "Fix login",
+            Column::InProgress,
+        )]);
+        app.set_search_query("fix");
+        app.project_mut().cursor.place(Column::InProgress, 0);
+
+        app.project_mut()
+            .add_issue(test_issue_titled("bork-2", "Add docs", Column::Todo));
+        assert_eq!(selected_id(&app), None);
+
+        let ctx = app.action_context();
+        app.clear_search(&ctx);
+        assert_eq!(selected_id(&app), Some("bork-2"));
     }
 
     #[test]
