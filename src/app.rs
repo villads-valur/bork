@@ -1448,22 +1448,43 @@ impl Project {
         removable.len()
     }
 
+    /// The known title of every PR a card was imported from. Taken before a
+    /// PR poll is applied, it tells `refresh_imported_pr_titles` which PRs
+    /// the poll renamed.
+    pub fn imported_pr_titles(&self) -> HashMap<u32, String> {
+        self.issues
+            .iter()
+            .filter_map(|issue| {
+                let pr = self.pr_by_number(issue.imported_pr_number()?)?;
+                Some((pr.number, pr.title.clone()))
+            })
+            .collect()
+    }
+
     /// Retitles the cards imported from a PR whose title changed on GitHub
-    /// (the rule is `Issue::follow_imported_pr_title`). Marks the board
-    /// dirty and returns true when a title changed.
-    pub fn refresh_imported_pr_titles(&mut self) -> bool {
-        let fresh_titles: Vec<(usize, String)> = self
+    /// (the rule is `Issue::follow_imported_pr_title`). `previous` is
+    /// `imported_pr_titles` from before the poll. A `protected` card is
+    /// open in the edit dialog, whose save would put the old title back.
+    /// Marks the board dirty and returns true when a title changed.
+    pub fn refresh_imported_pr_titles(
+        &mut self,
+        previous: &HashMap<u32, String>,
+        protected: &HashSet<String>,
+    ) -> bool {
+        let fresh_titles: Vec<(usize, u32, String)> = self
             .issues
             .iter()
             .enumerate()
+            .filter(|(_, issue)| !protected.contains(&issue.id))
             .filter_map(|(index, issue)| {
                 let pr = self.pr_by_number(issue.imported_pr_number()?)?;
-                (pr.title != issue.title).then(|| (index, pr.title.clone()))
+                (pr.title != issue.title).then(|| (index, pr.number, pr.title.clone()))
             })
             .collect();
         let mut changed = false;
-        for (index, title) in fresh_titles {
-            changed |= self.issues[index].follow_imported_pr_title(&title);
+        for (index, number, title) in fresh_titles {
+            let before = previous.get(&number).map(String::as_str);
+            changed |= self.issues[index].follow_imported_pr_title(before, &title);
         }
         if changed {
             self.mark_dirty();
@@ -5619,9 +5640,8 @@ mod tests {
         assert!(!issue.is_untouched_pr_import());
     }
 
-    /// A board whose only card was auto-imported from PR 7, with the PR
-    /// since renamed on GitHub.
-    fn board_with_renamed_imported_pr() -> App {
+    /// A board whose only card was auto-imported from PR 7.
+    fn board_with_auto_imported_pr() -> App {
         let mut app = test_app(vec![]);
         let live = &mut app.project_mut().live;
         live.user_prs = vec![test_pr(7, "feature/login")];
@@ -5629,15 +5649,48 @@ mod tests {
         assert!(app.project_mut().sync_prs_as_issues().0);
         assert_eq!(app.project().issues[0].title, "PR #7");
         app.project_mut().state_dirty = false;
-        app.project_mut().live.user_prs[0].title = "Fix the login redirect".into();
         app
+    }
+
+    /// A board whose only card links PR 7 (titled "PR #7"), imported from
+    /// the picker or attached by hand.
+    fn board_with_linked_pr(imported: bool) -> App {
+        let source = imported.then_some(PrImportSource::Authored);
+        let mut issue = issue_linked_to_pr("bork-1", 7, source);
+        issue.title = "PR #7".into();
+        let mut app = test_app(vec![issue]);
+        let live = &mut app.project_mut().live;
+        live.pr_statuses_by_number
+            .insert(7, test_pr(7, "feature/login"));
+        app
+    }
+
+    /// A PR poll that finds PR 7 renamed to `title`. Returns whether a card
+    /// was retitled.
+    fn poll_finds_pr_renamed(app: &mut App, title: &str, protected: &[&str]) -> bool {
+        let project = app.project_mut();
+        let previous = project.imported_pr_titles();
+        let live = &mut project.live;
+        let known = live
+            .user_prs
+            .iter_mut()
+            .chain(live.pr_statuses_by_number.values_mut());
+        for pr in known.filter(|pr| pr.number == 7) {
+            pr.title = title.into();
+        }
+        let protected = protected.iter().map(|id| id.to_string()).collect();
+        project.refresh_imported_pr_titles(&previous, &protected)
     }
 
     #[test]
     fn imported_card_takes_the_new_title_of_its_pr() {
-        let mut app = board_with_renamed_imported_pr();
+        let mut app = board_with_auto_imported_pr();
 
-        assert!(app.project_mut().refresh_imported_pr_titles());
+        assert!(poll_finds_pr_renamed(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
 
         let project = app.project();
         assert_eq!(project.issues[0].title, "Fix the login redirect");
@@ -5648,70 +5701,103 @@ mod tests {
 
     #[test]
     fn imported_card_with_an_unchanged_pr_title_is_left_alone() {
-        let mut app = board_with_renamed_imported_pr();
-        app.project_mut().live.user_prs[0].title = "PR #7".into();
+        let mut app = board_with_auto_imported_pr();
 
-        assert!(!app.project_mut().refresh_imported_pr_titles());
+        assert!(!poll_finds_pr_renamed(&mut app, "PR #7", &[]));
         assert!(!app.project().state_dirty);
     }
 
     #[test]
-    fn imported_card_with_a_hand_edited_title_keeps_it() {
-        let mut app = board_with_renamed_imported_pr();
-        app.project_mut().issues[0].title = "Login bug (mine)".into();
+    fn imported_cards_with_a_hand_edited_title_keep_it() {
+        for mut app in [board_with_auto_imported_pr(), board_with_linked_pr(true)] {
+            app.project_mut().issues[0].title = "Login bug (mine)".into();
 
-        assert!(!app.project_mut().refresh_imported_pr_titles());
+            assert!(!poll_finds_pr_renamed(
+                &mut app,
+                "Fix the login redirect",
+                &[]
+            ));
+            // A later poll with no rename must not undo the edit either.
+            assert!(!poll_finds_pr_renamed(
+                &mut app,
+                "Fix the login redirect",
+                &[]
+            ));
 
-        assert_eq!(app.project().issues[0].title, "Login bug (mine)");
-        assert!(!app.project().state_dirty);
+            assert_eq!(app.project().issues[0].title, "Login bug (mine)");
+            assert!(!app.project().state_dirty);
+        }
     }
 
     #[test]
     fn card_imported_from_the_picker_follows_its_pr() {
-        let mut app = test_app(vec![issue_linked_to_pr(
-            "bork-1",
-            7,
-            Some(PrImportSource::Authored),
-        )]);
-        let mut pr = test_pr(7, "feature/login");
-        pr.title = "Fix the login redirect".into();
-        app.project_mut().live.pr_statuses_by_number.insert(7, pr);
+        let mut app = board_with_linked_pr(true);
 
-        assert!(app.project_mut().refresh_imported_pr_titles());
+        assert!(poll_finds_pr_renamed(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
 
         assert_eq!(app.project().issues[0].title, "Fix the login redirect");
     }
 
     #[test]
+    fn card_open_in_the_edit_dialog_is_not_retitled_under_it() {
+        let mut app = board_with_auto_imported_pr();
+        let id = app.project().issues[0].id.clone();
+
+        assert!(!poll_finds_pr_renamed(
+            &mut app,
+            "Fix the login redirect",
+            &[&id]
+        ));
+        assert_eq!(app.project().issues[0].title, "PR #7");
+
+        // The dialog saved the title unchanged, so the next poll catches up.
+        assert!(poll_finds_pr_renamed(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
+    }
+
+    #[test]
     fn card_the_user_created_keeps_its_title_when_a_pr_is_attached() {
-        let mut app = test_app(vec![issue_linked_to_pr("bork-1", 7, None)]);
-        let live = &mut app.project_mut().live;
-        live.pr_statuses_by_number
-            .insert(7, test_pr(7, "feature/login"));
+        let mut app = board_with_linked_pr(false);
 
-        assert!(!app.project_mut().refresh_imported_pr_titles());
+        assert!(!poll_finds_pr_renamed(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
 
-        assert_eq!(app.project().issues[0].title, "Test issue bork-1");
+        assert_eq!(app.project().issues[0].title, "PR #7");
     }
 
     #[test]
     fn card_with_several_prs_follows_the_one_it_was_imported_from() {
-        let mut issue = issue_linked_to_pr("bork-1", 8, None);
-        issue.github_pr_links.push(LinkedGithubPr {
-            number: 7,
-            imported: true,
-            import_source: Some(PrImportSource::Authored),
-        });
-        let mut app = test_app(vec![issue]);
-        let live = &mut app.project_mut().live;
-        live.pr_statuses_by_number
-            .insert(7, test_pr(7, "feature/login"));
-        live.pr_statuses_by_number
-            .insert(8, test_pr(8, "feature/follow-up"));
+        let mut app = board_with_linked_pr(true);
+        let project = app.project_mut();
+        project.issues[0].github_pr_links.insert(
+            0,
+            LinkedGithubPr {
+                number: 8,
+                imported: false,
+                import_source: None,
+            },
+        );
+        let mut attached = test_pr(8, "feature/follow-up");
+        attached.title = "Follow-up".into();
+        project.live.pr_statuses_by_number.insert(8, attached);
 
-        assert!(app.project_mut().refresh_imported_pr_titles());
+        assert!(poll_finds_pr_renamed(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
 
-        assert_eq!(app.project().issues[0].title, "PR #7");
+        assert_eq!(app.project().issues[0].title, "Fix the login redirect");
     }
 
     #[test]

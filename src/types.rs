@@ -969,21 +969,25 @@ impl Issue {
 
     /// Takes the current title of the PR this card was imported from, and
     /// returns whether the card's title changed. A title the user edited
-    /// stays, like the rest of an edited import: the import baseline holds
-    /// the title bork gave the card, so it moves with the PR's. A card with
-    /// no baseline (imported from the picker, or before baselines existed)
-    /// has no record of an edit and follows the PR.
-    pub fn follow_imported_pr_title(&mut self, pr_title: &str) -> bool {
-        if self.title == pr_title {
+    /// stays, like the rest of an edited import, so the card only follows
+    /// while it still has the title bork gave it: the import baseline's, or
+    /// without one (a picker import, or one from before baselines existed)
+    /// the title the PR had before this poll.
+    pub fn follow_imported_pr_title(&mut self, previous: Option<&str>, current: &str) -> bool {
+        if self.title == current {
+            return false;
+        }
+        let given = match &self.pr_import_baseline {
+            Some(baseline) => Some(baseline.title.as_str()),
+            None => previous,
+        };
+        if given != Some(self.title.as_str()) {
             return false;
         }
         if let Some(baseline) = &mut self.pr_import_baseline {
-            if self.title != baseline.title {
-                return false;
-            }
-            baseline.title = pr_title.to_string();
+            baseline.title = current.to_string();
         }
-        self.title = pr_title.to_string();
+        self.title = current.to_string();
         true
     }
 

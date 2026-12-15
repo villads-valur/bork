@@ -2465,8 +2465,10 @@ fn drain_project_workers(
     // --- PR status ---
     let mut pr_data_changed = false;
     let mut refreshed_stacks = HashSet::new();
+    let mut titles_before_poll = None;
     while let Ok(snapshot) = workers.pr_rx.try_recv() {
         refreshed_stacks.extend(&snapshot.refreshed_stacks);
+        titles_before_poll.get_or_insert_with(|| project.imported_pr_titles());
         let applied = snapshot.apply_to(project);
         needs_redraw |= applied != github_poll::Applied::Unchanged;
         if applied != github_poll::Applied::DataChanged {
@@ -2478,7 +2480,8 @@ fn drain_project_workers(
     // --- Retitle imported cards and auto-import open PRs as issues (only
     // when new PR data arrived) ---
     if pr_data_changed {
-        project.refresh_imported_pr_titles();
+        project
+            .refresh_imported_pr_titles(&titles_before_poll.unwrap_or_default(), protected_imports);
         let stack_changed = project.sync_stack_reviews(protected_imports);
         let reconciled = project.reconcile_stack_imports(&refreshed_stacks, protected_imports);
         let (changed, msg) = project.sync_prs_as_issues();
@@ -3995,6 +3998,9 @@ mod tests {
                 ..Default::default()
             },
         );
+        let mut known = test_support::test_pr(7, "feature/login");
+        known.title = "Old PR title".into();
+        project.live.pr_statuses_by_number.insert(7, known);
         let (workers, pr_tx) = workers_fed_by_test(&project);
         let mut renamed = test_support::test_pr(7, "feature/login");
         renamed.title = "New PR title".into();
