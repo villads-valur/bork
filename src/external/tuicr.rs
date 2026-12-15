@@ -458,6 +458,25 @@ fn main() {
 }
 "#;
 
+    fn fake_tuicr_bin() -> &'static Path {
+        static BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        BIN.get_or_init(|| {
+            let bin = tmux::test_scratch_dir().join("fake-tuicr");
+            std::fs::create_dir_all(&bin).unwrap();
+            let source = bin.join("fake_tuicr.rs");
+            std::fs::write(&source, FAKE_TUICR).unwrap();
+            run::status(
+                Command::new("rustc")
+                    .arg("-o")
+                    .arg(bin.join("tuicr"))
+                    .arg(&source),
+            )
+            .unwrap();
+            std::fs::copy(bin.join("tuicr"), bin.join("slow-shell")).unwrap();
+            bin
+        })
+    }
+
     const SYNC_MARKER: &str = "sync-";
 
     impl FakeTuicrSession {
@@ -472,27 +491,13 @@ fn main() {
 
         fn start_with_shell(label: &str, shell: &str) -> Self {
             let dir = tempfile::tempdir().unwrap();
-            let bin = dir.path().join("bin");
-            std::fs::create_dir_all(&bin).unwrap();
-            let source = dir.path().join("fake_tuicr.rs");
-            std::fs::write(&source, FAKE_TUICR).unwrap();
-            let compiled = Command::new("rustc")
-                .arg("-o")
-                .arg(bin.join("tuicr"))
-                .arg(&source)
-                .status()
-                .unwrap();
-            assert!(compiled.success());
-            std::fs::copy(bin.join("tuicr"), bin.join("slow-shell")).unwrap();
-
             let log = dir.path().join("launches");
             let release = dir.path().join("release-slow-shells");
             let name = session_name(label);
             tmux::create_session(&name, dir.path()).unwrap();
-            // A login shell would rebuild PATH from the system profile.
             let default_command = format!(
                 "PATH='{}:/usr/bin:/bin' FAKE_TUICR_LOG='{}' FAKE_SHELL_RELEASE='{}' exec {shell}",
-                bin.display(),
+                fake_tuicr_bin().display(),
                 log.display(),
                 release.display()
             );

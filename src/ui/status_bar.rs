@@ -4,7 +4,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
-use crate::app::{App, InputMode, MessageKind};
+use crate::app::{App, MessageKind, Overlay};
 use crate::ui::styles;
 
 /// Dot-matrix Pillar Sweep spinner. Filled dots use ACCENT, empty dots use DIM.
@@ -25,12 +25,7 @@ fn spinner_spans(app: &App) -> Vec<Span<'static>> {
 
 pub fn render_header(frame: &mut Frame, app: &App, area: Rect) {
     let has_swimlanes = app.visible_swimlane_count() > 1;
-    let mut title_spans = vec![Span::styled(
-        " BORK ",
-        Style::default()
-            .fg(styles::ACCENT)
-            .add_modifier(Modifier::BOLD),
-    )];
+    let mut title_spans = vec![Span::styled(" BORK ", styles::accent_bold())];
     if !has_swimlanes {
         title_spans.push(Span::styled(
             format!("- {} ", app.active_project().display_name()),
@@ -97,34 +92,46 @@ fn backup_warning_span(app: &App, compact: bool) -> Option<Span<'static>> {
     Some(Span::styled(text, Style::default().fg(color)))
 }
 
-pub const SPINNER_WIDTH: u16 = 8;
+const SPINNER_WIDTH: u16 = 8;
 
-pub fn render_loading_spinner(frame: &mut Frame, app: &App, area: Rect) {
-    if area.width < SPINNER_WIDTH || area.height == 0 {
-        return;
+/// Reserves the spinner corner at the right of a footer row and returns the
+/// rest for content, drawing the spinner while `loading`. Use it for every
+/// footer that can show a spinner: the corner stays reserved when idle, so
+/// right-aligned content doesn't jump as the spinner starts and stops.
+pub fn footer_with_spinner(frame: &mut Frame, app: &App, area: Rect, loading: bool) -> Rect {
+    let content = Rect {
+        width: area.width.saturating_sub(SPINNER_WIDTH),
+        ..area
+    };
+    if loading && area.width >= SPINNER_WIDTH && area.height > 0 {
+        let corner = Rect::new(content.right(), area.bottom() - 1, SPINNER_WIDTH, 1);
+        let mut spans = vec![Span::raw("  ")];
+        spans.extend(spinner_spans(app));
+        spans.push(Span::raw(" "));
+        frame.render_widget(Paragraph::new(Line::from(spans)), corner);
     }
-    let target = Rect::new(
-        area.right() - SPINNER_WIDTH,
-        area.bottom() - 1,
-        SPINNER_WIDTH,
-        1,
-    );
-    let mut spans = vec![Span::raw("  ")];
-    spans.extend(spinner_spans(app));
-    spans.push(Span::raw(" "));
-    frame.render_widget(Paragraph::new(Line::from(spans)), target);
+    content
 }
 
 pub fn render_footer(frame: &mut Frame, app: &App, area: Rect) {
     let loading = app.is_busy_visible() || app.github_loading_visible();
-    let mut content = area;
-    if loading {
-        content.width = content.width.saturating_sub(SPINNER_WIDTH);
-    }
+    let content = footer_with_spinner(frame, app, area, loading);
     render_footer_content(frame, app, content);
-    if loading {
-        render_loading_spinner(frame, app, area);
+}
+
+fn render_hints(
+    frame: &mut Frame,
+    area: Rect,
+    lead: Option<Span<'static>>,
+    hints: &[(&str, &str)],
+) {
+    let mut line = Line::from(" ");
+    if let Some(lead) = lead {
+        line.push_span(lead);
+        line.push_span("  ");
     }
+    line.extend(styles::key_hints(hints));
+    frame.render_widget(Paragraph::new(line), area);
 }
 
 /// One-line text field with a block cursor, used by search and rename.
@@ -136,17 +143,16 @@ fn render_text_input(frame: &mut Frame, area: Rect, text: &str) {
                 .fg(styles::TEXT)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled("\u{2588}", Style::default().fg(styles::ACCENT)),
+        styles::text_cursor(),
     ]);
     frame.render_widget(Paragraph::new(line), area);
 }
 
 fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
-    // Confirm mode
-    if app.input_mode == InputMode::Confirm {
-        if let Some(ref msg) = app.confirm_message {
+    match &app.overlay {
+        Overlay::Confirm(confirm) => {
             let line = Line::from(Span::styled(
-                format!(" {msg}"),
+                format!(" {}", confirm.message),
                 Style::default()
                     .fg(ratatui::style::Color::Yellow)
                     .add_modifier(Modifier::BOLD),
@@ -154,65 +160,43 @@ fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
             frame.render_widget(Paragraph::new(line), area);
             return;
         }
-    }
-
-    // Search mode: show /query with cursor
-    if app.input_mode == InputMode::Search {
-        render_text_input(frame, area, &format!(" /{}", app.search_query));
-        return;
-    }
-
-    if app.input_mode == InputMode::SidebarRename {
-        let buffer = app
-            .sidebar
-            .as_ref()
-            .and_then(|sidebar| sidebar.rename.as_ref())
-            .map_or("", |rename| rename.buffer.as_str());
-        render_text_input(frame, area, &format!(" Rename: {buffer}"));
-        return;
-    }
-
-    // Sidebar mode
-    if app.input_mode == InputMode::Sidebar {
-        let line = Line::from(vec![
-            Span::styled(" j", styles::statusbar_key_style()),
-            Span::styled("/", styles::statusbar_desc_style()),
-            Span::styled("k", styles::statusbar_key_style()),
-            Span::styled(":nav  ", styles::statusbar_desc_style()),
-            Span::styled("Enter", styles::statusbar_key_style()),
-            Span::styled(":switch  ", styles::statusbar_desc_style()),
-            Span::styled("Space", styles::statusbar_key_style()),
-            Span::styled(":swimlane  ", styles::statusbar_desc_style()),
-            Span::styled("Shift+J", styles::statusbar_key_style()),
-            Span::styled("/", styles::statusbar_desc_style()),
-            Span::styled("K", styles::statusbar_key_style()),
-            Span::styled(":move  ", styles::statusbar_desc_style()),
-            Span::styled("Shift+R", styles::statusbar_key_style()),
-            Span::styled(":rename  ", styles::statusbar_desc_style()),
-            Span::styled("Shift+D", styles::statusbar_key_style()),
-            Span::styled(":remove  ", styles::statusbar_desc_style()),
-            Span::styled("Esc", styles::statusbar_key_style()),
-            Span::styled(":close", styles::statusbar_desc_style()),
-        ]);
-        frame.render_widget(Paragraph::new(line), area);
-        return;
-    }
-
-    // Overlay modes: footer is handled by the overlay itself
-    if matches!(
-        app.input_mode,
-        InputMode::Dialog
-            | InputMode::StackDetails
-            | InputMode::LinearPicker
-            | InputMode::LinkPicker
-            | InputMode::Help
-            | InputMode::DebugInspector
-    ) {
-        return;
+        Overlay::Search => {
+            render_text_input(frame, area, &format!(" /{}", app.search_query));
+            return;
+        }
+        Overlay::SidebarRename(rename) => {
+            render_text_input(frame, area, &format!(" Rename: {}", rename.buffer));
+            return;
+        }
+        Overlay::Sidebar => {
+            render_hints(
+                frame,
+                area,
+                None,
+                &[
+                    ("j/k", "nav"),
+                    ("Enter", "switch"),
+                    ("Space", "swimlane"),
+                    ("Shift+J/K", "move"),
+                    ("Shift+R", "rename"),
+                    ("Shift+D", "remove"),
+                    ("Esc", "close"),
+                ],
+            );
+            return;
+        }
+        // These draw their own footer.
+        Overlay::Dialog(_)
+        | Overlay::StackDetails(_)
+        | Overlay::ImportPicker(_)
+        | Overlay::LinkPicker(_)
+        | Overlay::Help { .. }
+        | Overlay::DebugInspector(_) => return,
+        Overlay::None | Overlay::PruneDialog(_) => {}
     }
 
     // Temporary message
-    if let Some((ref msg, kind)) = app.message {
+    if let Some((msg, kind)) = app.message() {
         let color = match kind {
             MessageKind::Info => styles::DIM,
             MessageKind::Warning => ratatui::style::Color::Yellow,
@@ -226,47 +210,32 @@ fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
 
     // Active link filter indicator
     if let Some(anchor) = &app.active_project().link_filter {
-        let line = Line::from(vec![
-            Span::styled(
-                format!(" \u{221e} linked: {}", anchor),
-                Style::default().fg(styles::ACCENT),
-            ),
-            Span::raw("  "),
-            Span::styled("f/Esc", styles::statusbar_key_style()),
-            Span::styled(":clear", styles::statusbar_desc_style()),
-        ]);
-        frame.render_widget(Paragraph::new(line), area);
+        let filter = Span::styled(
+            format!("\u{221e} linked: {}", anchor),
+            Style::default().fg(styles::ACCENT),
+        );
+        render_hints(frame, area, Some(filter), &[("f/Esc", "clear")]);
         render_right_indicators(frame, app, area);
         return;
     }
 
     if app.attention_filter_active() {
-        let line = Line::from(vec![
-            Span::styled(
-                " \u{25cf} needs you",
-                Style::default().fg(ratatui::style::Color::Yellow),
-            ),
-            Span::raw("  "),
-            Span::styled("!/Esc", styles::statusbar_key_style()),
-            Span::styled(":clear", styles::statusbar_desc_style()),
-        ]);
-        frame.render_widget(Paragraph::new(line), area);
+        let filter = Span::styled(
+            "\u{25cf} needs you",
+            Style::default().fg(ratatui::style::Color::Yellow),
+        );
+        render_hints(frame, area, Some(filter), &[("!/Esc", "clear")]);
         render_right_indicators(frame, app, area);
         return;
     }
 
     // Active search filter indicator
     if app.has_active_search() {
-        let line = Line::from(vec![
-            Span::styled(
-                format!(" /{}", app.search_query),
-                Style::default().fg(styles::ACCENT),
-            ),
-            Span::raw("  "),
-            Span::styled("Esc", styles::statusbar_key_style()),
-            Span::styled(":clear", styles::statusbar_desc_style()),
-        ]);
-        frame.render_widget(Paragraph::new(line), area);
+        let filter = Span::styled(
+            format!("/{}", app.search_query),
+            Style::default().fg(styles::ACCENT),
+        );
+        render_hints(frame, area, Some(filter), &[("Esc", "clear")]);
         render_right_indicators(frame, app, area);
         return;
     }
@@ -294,20 +263,11 @@ fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
         bindings.insert(0, ("s", "view stack"));
     }
     if swimlane_count > 1 {
-        bindings.insert(0, ("Tab", "lane"));
+        bindings.insert(0, ("Ctrl+j/k", "lane"));
     }
 
     let mut spans = vec![Span::raw(" ")];
-    for (i, (key, desc)) in bindings.iter().enumerate() {
-        if i > 0 {
-            spans.push(Span::raw("  "));
-        }
-        spans.push(Span::styled(*key, styles::statusbar_key_style()));
-        spans.push(Span::styled(
-            format!(":{desc}"),
-            styles::statusbar_desc_style(),
-        ));
-    }
+    spans.extend(styles::key_hints(&bindings));
 
     // Right side: swimlane indicator and/or update banner
     let mut right_spans: Vec<Span> = Vec::new();
@@ -366,4 +326,37 @@ fn render_right_indicators(frame: &mut Frame, app: &App, area: Rect) {
     let line = Line::from(spans);
     let right = Paragraph::new(line).alignment(Alignment::Right);
     frame.render_widget(right, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::AppState;
+    use crate::test_support::test_config;
+
+    fn footer_row(app: &App, width: u16) -> String {
+        crate::ui::test_screen(width, 1, |frame| render_footer(frame, app, frame.area())).remove(0)
+    }
+
+    #[test]
+    fn right_aligned_content_does_not_move_when_the_spinner_starts() {
+        let mut app = App::new(test_config(), AppState::default());
+        app.update_available = true;
+        let idle = footer_row(&app, 120);
+        let notice = idle.find("\u{2191} Update Available").unwrap();
+
+        app.project_mut().live.pr_loading_more = true;
+        let loading = footer_row(&app, 120);
+        assert_ne!(idle, loading, "the spinner should be drawn");
+        assert_eq!(loading.find("\u{2191} Update Available"), Some(notice));
+        // The corner stays empty while idle.
+        assert!(idle.ends_with(&" ".repeat(SPINNER_WIDTH as usize)));
+    }
+
+    #[test]
+    fn footer_hints_use_the_shared_key_format() {
+        let app = App::new(test_config(), AppState::default());
+        let row = footer_row(&app, 120);
+        assert!(row.starts_with(" h/l:focus  j/k:nav  Enter:open"), "{row}");
+    }
 }

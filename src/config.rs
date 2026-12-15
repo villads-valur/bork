@@ -235,7 +235,7 @@ pub fn append_error_log(project_root: &Path, lines: &[String]) {
     else {
         return;
     };
-    let now = crate::app::unix_now();
+    let now = crate::clock::unix_now();
     for line in lines {
         let _ = writeln!(file, "[{now}] {line}");
     }
@@ -734,9 +734,28 @@ pub fn with_state_lock<T>(
     f()
 }
 
+/// `Ok(None)` without running `f` while another process holds the lock.
+pub fn try_with_state_lock<T>(
+    project_root: &Path,
+    f: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<Option<T>> {
+    let dir = config_dir(project_root);
+    fs::create_dir_all(&dir)?;
+
+    match flock_file(&dir.join("state.lock"), libc::LOCK_EX | libc::LOCK_NB) {
+        Ok(_lock) => f().map(Some),
+        Err(error) if error.raw_os_error() == Some(libc::EWOULDBLOCK) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 /// Open (creating if needed) `path` and take a blocking exclusive `flock` on
 /// it. The lock is held until the returned file is dropped.
 pub fn lock_exclusive(path: &Path) -> std::io::Result<fs::File> {
+    flock_file(path, libc::LOCK_EX)
+}
+
+fn flock_file(path: &Path, operation: libc::c_int) -> std::io::Result<fs::File> {
     let file = fs::OpenOptions::new()
         .create(true)
         .read(true)
@@ -744,7 +763,7 @@ pub fn lock_exclusive(path: &Path) -> std::io::Result<fs::File> {
         .truncate(false)
         .open(path)?;
     // SAFETY: the fd is a valid descriptor owned by `file` for the call's duration.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+    if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(file)
