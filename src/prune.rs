@@ -517,7 +517,7 @@ mod tests {
         tmp
     }
 
-    use crate::issue_plan::test_support::{
+    use crate::issue_plan::plan_fixtures::{
         enable_backups, enable_broken_backups, saved_plan, write_plan,
     };
 

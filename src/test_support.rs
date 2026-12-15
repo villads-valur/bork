@@ -34,6 +34,15 @@ pub fn test_issue_titled(id: &str, title: &str, column: Column) -> Issue {
     Issue::new(id, title, column, AgentKind::OpenCode)
 }
 
+/// App with one project (`test_config`) holding `issues`.
+pub fn test_app(issues: Vec<Issue>) -> App {
+    let state = AppState {
+        issues,
+        ..AppState::default()
+    };
+    App::new(test_config(), state)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -67,13 +76,4 @@ mod tests {
         let titled = test_issue_titled("bork-2", "Fix login", Column::Todo);
         assert_eq!(titled.title, "Fix login");
     }
-}
-
-/// App with one project (`test_config`) holding `issues`.
-pub fn test_app(issues: Vec<Issue>) -> App {
-    let state = AppState {
-        issues,
-        ..AppState::default()
-    };
-    App::new(test_config(), state)
 }

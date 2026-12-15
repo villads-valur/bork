@@ -21,25 +21,34 @@ Main Thread (50ms tick event loop)
 │   ├── Update Check Worker (every 6h - new-version banner, plus cache mtime poll every 2s)
 │   └── Backup Worker (checks 15s after startup, then hourly; runs `backup::run` when no
 │                      success in 24h or on `Shift+B`; feeds the header's backup warning)
-├── Primary ProjectWorkers (for focused project)
+├── Board workers (`BoardWorkers`: one ProjectWorkers set per shown board, i.e. the focused
+│   │              project and each visible swimlane, all started, drained and stopped the same way)
 │   ├── Agent Status Worker (polls every 2s - agent status files; under Rex, with the agents' own `OSC 7501` status records laid over them)
 │   ├── Git Status Worker (adaptive: in-progress worktrees ~5s, others 15-30s, done
 │   │                       skipped; per-worktree `git status` under a global
 │   │                       concurrency bound + one batched `git worktree list
 │   │                       --porcelain` for branches)
 │   └── PR Status Worker (polls every 60s - GitHub PRs via gh api graphql)
-├── Swimlane Workers (one ProjectWorkers set per visible swimlane, excluding focused)
 ├── Background PR Workers (per hidden project: PR poll every 180s + branch resolution
 │                          every 60s into `live.background_branches`; feed the sidebar's
 │                          needs-you dot only, no imports, assignment or cleanup)
 └── Action Threads (fire-and-forget per user action)
 ```
 
+The event loop is `Tui` in main.rs. `Tui::iteration` is one pass, in this order: draw, save
+dirty boards, read input, apply action results, sync workers (`sync_workers`), drain worker
+results (`drain_workers`, one `drain_*` method per worker), clock-driven work (`tick`). Add
+a new step as a method there instead of growing one of the others.
+
 Workers send results over per-worker `mpsc` channels drained on the main loop tick.
-Results are diffed against the previous data before triggering a redraw. Wake
-channels (`sleep_with_wake`) let user actions trigger an immediate poll; queued
-wakes are coalesced. While a tmux popup or external editor owns the terminal,
-all pollers idle via a shared `poll_suspended` flag.
+Results are diffed against the previous data before triggering a redraw. Every
+poller runs the loop in `poller.rs` (`poller::spawn_every` for a fixed interval
+and one result per poll, `poller::spawn` when a poll sends several results or
+sets its own wait), so don't write another `thread::spawn` + `loop`. A poller
+stops through its `Stop`: a wake channel (a message triggers an immediate poll,
+queued wakes are coalesced, dropping the sender stops it) or the shutdown flag.
+While a tmux popup or external editor owns the terminal, all pollers idle via a
+shared `poll_suspended` flag.
 
 ### Data Flow
 
@@ -59,6 +68,7 @@ src/
 ├── app.rs            # App/Project/LiveState/SidebarState structs, navigation, worktree detection
 ├── agent_config.rs   # Agent preferences from layered config + PATH detection
 ├── toml_lite.rs      # Shared minimal TOML reader and writer (`upsert`, `quote`) for config files
+├── overlay.rs        # Overlay: what is open over the board (help, sidebar, prompt, dialog, pickers, search) and its data
 ├── handler.rs        # Action dispatch, state mutations, dialog submit/confirm
 ├── undo.rs           # Single-slot undo (UndoEntry + Change variants: column moves, deletes; 10s window)
 ├── rex_sync.rs       # Rex only: keeps the Rex sidebar, agent tab names and needs-you records in step with the board
@@ -66,6 +76,7 @@ src/
 ├── global_config.rs  # Global project registry (~/.config/bork/projects.json)
 ├── paths.rs          # home_dir, xdg_config_home, expand_tilde, is_executable: the only readers of HOME / XDG_CONFIG_HOME
 ├── clock.rs          # unix_now: seconds since the epoch, the unit of every stored timestamp
+├── poller.rs         # The loop every background poller runs: idle while suspended, poll, send, wait, stop
 ├── types.rs          # Domain types (Issue, Column, AgentKind, IssueKind, PrStatus, etc.)
 ├── text.rs           # Wording helpers for user-facing messages (`count_of`: "1 issue", "3 issues")
 ├── test_support.rs   # Test-only fixtures (test_config, test_config_named, test_issue, test_issue_titled); use these instead of new copies
@@ -116,9 +127,22 @@ src/
     ├── dialog.rs      # New/edit issue dialog overlay
     ├── help.rs        # Help overlay (keybinding reference popup)
     ├── linear_picker.rs # Import picker for Linear issues, Linear projects, and GitHub PRs
-    ├── status_bar.rs  # Header + footer (swimlane indicator)
-    └── styles.rs      # Colors, styles, shared UI utilities (ANSI 16 only)
+    ├── picker.rs      # Shared list shell: `render_list` (any overlay list with a cursor) and `Picker` (search, list, footer)
+    ├── status_bar.rs  # Header + footer (swimlane indicator), `footer_with_spinner`
+    └── styles.rs      # Colors, styles, shared UI utilities (ANSI 16 only): `popup`, `key_hints`, `accent_bold`
 ```
+
+### Overlays
+
+Build overlays from the shared pieces instead of laying them out by hand:
+
+- `styles::popup(frame, title, width, height)` clears and frames a centred overlay and returns the inner area.
+- `styles::key_hints(&[(key, desc)])` builds every hint row (`Key:desc`, two spaces apart).
+- `picker::render_list` draws a scrolling list with the `▸` pointer from `Vec<Line>` rows. `picker::render` with a `Picker` is the whole search-and-pick overlay. Build rows for `picker::row_width` (a `Picker`) or `picker::list_row_width` (a bare list) and size the truncated part with `picker::remaining_width`.
+- `picker::footer_line` builds an overlay footer: hints on the left, a position counter on the right edge.
+- `status_bar::footer_with_spinner` reserves the spinner corner of a footer row, loading or not.
+- Render tests draw through `ui::test_screen(width, height, draw)` and assert on the returned rows.
+- Measure text with `Span::width`/`Line::width`, not `.len()`.
 
 ## Data Model
 
@@ -128,16 +152,17 @@ App
 ├── focused_project: ProjectId      # Primary project (has main workers); a ProjectId is the canonical project root
 ├── focused_swimlane: usize         # Which swimlane receives keyboard input (index into the visible swimlanes)
 ├── sidebar: Option<SidebarState>   # None if single project
-│   ├── visible: bool                 # Open; opening it moves keyboard input to it
 │   └── swimlanes: Vec<ProjectId>     # Source of truth for visible swimlanes
-└── (global UI state: input_mode, dialog, picker, message, etc.)
+├── overlay: Overlay                # What is open over the board, and so where keys go (overlay.rs)
+├── tools: Tools                    # Is Linear / tuicr installed and set up (app-wide, set once by a startup check)
+└── (global UI state: search_query, message, etc.)
 
 Project
 ├── issues: Vec<Issue>              # Persistent (saved to state.json)
 ├── config: AppConfig               # From .bork/config.toml
 ├── label: Option<String>           # Sidebar rename from projects.json; display_name() falls back to config.project_name
 ├── available_agents: Vec<AgentKind> # Resolved at startup from layered config + PATH
-├── selected_column/row             # Board cursor (per-project)
+├── cursor: BoardCursor             # Selected column and the row remembered in each (per-project)
 ├── live: LiveState                 # Ephemeral worker data (sessions, git, PRs, etc.)
 └── state_dirty: bool               # Triggers flush to disk
 ```
@@ -145,6 +170,8 @@ Project
 Key accessors:
 - `app.project()` → primary focused project (has workers)
 - `app.active_project()` → project in the focused swimlane (receives user actions)
+
+`App::overlay` is the only record of what is open: help, the sidebar, a y/n prompt, the issue dialog, a picker, search. Each `Overlay` variant owns the data that exists while it is open (the dialog's fields, a picker's selection and what it is for, the prompt's message and action), so don't add an `App` field for it. Read it through the accessors (`app.dialog()`, `app.import_picker()`, `app.confirm()`, `app.sidebar_open()`), and close with `app.close_overlay()`, which goes back to what was underneath (the dialog under an attach picker, the sidebar under a help or prompt opened from it). `app.close_overlays()` drops everything. `InputMode` is derived from the overlay (`app.input_mode()`) and only picks the key map.
 
 ## Project Layout
 
@@ -184,7 +211,7 @@ Legacy: `~/.config/bork/agents.toml` is no longer read (bork-119). A one-line st
 - Per project: `.bork/state.json` + `.bork/config.toml` (symlinks followed), every container entry except `main/`, worktrees (union of `git worktree list`, `issue.worktree` and dirs with a `.git` entry), nested checkouts at any depth (dirs with a `.git` entry) and ephemeral files, plus each live worktree's `.claude/planning.md` as `_issues/<issue-id>/planning.md`. Skipped checkouts (nested at any depth, or standalone top-level clones with a `.git` dir) that have no remote are reported as `local_only_repos` in the plan, outcome and status record, and printed as a warning by the CLI.
 - Unchanged content (fingerprint over manifest without `created_at` + every file) skips the write. Read errors other than NotFound fail the run and keep the previous file. The path may not be inside a registered project.
 - `backup::save_issue_plan(root, issue_id, worktree_dir)` copies a worktree's plan into the container's `plans/<issue-id>/planning.md` (no-op when backups are off).
-- Removal paths save plans through `issue_plan::save_before_removal`, called inside both removal primitives: `worktree::remove_worktree_in` (archive, takes the issue id) and `prune::execute_removals` (`PruneTarget` carries the issue id; orphans have none and save to `plans/_orphans/<worktree>/` via `backup::save_orphan_plan`). Don't add a removal path that bypasses them. The plan is saved before the teardown, and a failed save stops before the teardown runs, keeping the worktree (`ForceRequired::PlanNotSaved`, `RemoveOutcome::PlanNotSaved`) until forced. The TUI's force retry runs the still-due teardown for those (`ConfirmAction::ArchiveIssue.teardown_due`); `Removal::ForceSkipTeardown` skips both the save and the teardown, so a TUI retry never overwrites the saved plan with what the teardown left (a CLI `--force` run is a fresh `Removal::Force`, which saves the current plan again). Forcing happens via the TUI y/n prompt or `--force` on `bork issue archive` / `bork prune`, and a forced loss is logged to `.bork/errors.log`. Purging a deleted issue removes `plans/<issue-id>/` (`issue_plan::remove_saved_plans` via `ops::remove_purged_plans`, backups-on projects only), which for an orchestrator is its live plan; a delete keeps it so a restore gets it back. Plan paths come from `backup::issue_plan_dir` / `PLANS_DIR`.
+- Removal paths save plans through `issue_plan::save_before_removal`, called inside both removal primitives: `worktree::remove_worktree_in` (archive, takes the issue id) and `prune::execute_removals` (`PruneTarget` carries the issue id; orphans have none and save to `plans/_orphans/<worktree>/` via `backup::save_orphan_plan`). Don't add a removal path that bypasses them. The plan is saved before the teardown, and a failed save stops before the teardown runs, keeping the worktree (`ForceRequired::PlanNotSaved`, `RemoveOutcome::PlanNotSaved`) until forced. The TUI's force retry runs the still-due teardown for those (`ArchiveAttempt::Forced.teardown_due`); `Removal::ForceSkipTeardown` skips both the save and the teardown, so a TUI retry never overwrites the saved plan with what the teardown left (a CLI `--force` run is a fresh `Removal::Force`, which saves the current plan again). Forcing happens via the TUI y/n prompt or `--force` on `bork issue archive` / `bork prune`, and a forced loss is logged to `.bork/errors.log`. Purging a deleted issue removes `plans/<issue-id>/` (`issue_plan::remove_saved_plans` via `ops::remove_purged_plans`, backups-on projects only), which for an orchestrator is its live plan; a delete keeps it so a restore gets it back. Plan paths come from `backup::issue_plan_dir` / `PLANS_DIR`.
 - Runs are serialized with a required flock on `~/.config/bork/backup.lock`.
 - `bork import [file]` (`backup/import/`, see the module docs): any backup file path; without one, `backup::full_backup_file()`.
   - Before writing: `manifest.version` first; every target and name checked (duplicates, names registered elsewhere, an unreadable `projects.json`); per target, refuse a symlink, a repo, an existing dir inside a repo (real path), and a (dev, inode) clash with an earlier target.
@@ -225,12 +252,14 @@ XDG_CONFIG_HOME=/tmp/bork-sandbox/xdg <worktree>/target/debug/bork issue create 
 ## Conventions
 
 - External commands: run them through `external::run` (`run::stdout` to capture, `run::status` when the command owns the terminal or streams to the user), normally via the tool's wrapper: `external::git_stdout(dir, args)`, `github::gh_graphql`, tmux's `tmux_run`/`tmux_stdout`, `rex`. Don't write another `.output()` + status check + lossy decode, and word a failure with `RunError::describe`. Only a streaming child, an `exec`, or a caller that needs the exit code spawns by hand.
-- tmux is only spawned inside `external/tmux.rs`, so tests always hit the private `bork-test` server.
+- tmux is only spawned inside `external/tmux.rs`, so tests never hit the user's server. Each test process gets its own (`tmux::test_server`): panes run a plain `/bin/sh`, and a watchdog kills the server when the process ends.- Every tmux `-t`/`-s` value that names a session goes through `tmux::exact_target` (`=name:`, `=name:window`). A plain name also matches a session that only starts with it (`bork-5` hits `bork-51`), and `=name` without the colon falls back to another session for window and pane commands.
 - HTTP goes through `external::curl` (`CurlConfig` + `curl::send`), never a hand-built curl argv.
 - `HOME` and `XDG_CONFIG_HOME` are read only in `paths.rs`. An agent's own dir comes from its provider (`agent::claude::config_dir()`, `agent::codex::codex_dir()`, `agent::pi::agent_dir()`, `agent::opencode::config_dir()`).
 - Vim-style navigation: h/j/k/l for column jumping and vertical movement
 - State: {project_root}/.bork/state.json (atomic writes via .tmp.{pid} + rename)
-- CLI state writes go through `ops::with_state` / `ops::with_issue` (state lock, load, mutate, save when changed). Don't call `config::save_state` from CLI code (`bork import` is the exception: it writes a whole restored board), and keep slow work (teardown, git, network, session kills) outside the closure. A nested call for the same project fails rather than hanging on its own lock. The TUI mutates its in-memory board and `mark_dirty()`s instead, and its flush doesn't take the lock.
+- CLI state writes go through `ops::with_state` / `ops::with_issue` (state lock, load, mutate, save when changed). Don't call `config::save_state` from CLI code (`bork import` is the exception: it writes a whole restored board), and keep slow work (teardown, git, network, session kills) outside the closure. A nested call for the same project fails rather than hanging on its own lock. The TUI mutates its in-memory board and `mark_dirty()`s instead. The event loop saves dirty projects once per tick, after the draw (`flush_dirty_projects` in main.rs): merge and save under the same state lock (skipped until the next tick while another bork command holds it), a failed save stays dirty, shows in the status bar and is retried every 5s, and one that still fails at exit is printed after the terminal is restored.
+- Key handlers never run a command or search files themselves: they `begin_busy()`, spawn a thread and send an `ActionResult` (see `submit_edit`, which kills a session before applying an edit, and `handler::open_edit_dialog`, which looks up lost sessions after the dialog is open). Every result ends one `begin_busy()`, except a launch's, which is tracked in `App.launches` (`begin_launch` / `finish_launch`, keyed by project and issue).
+- Terminal: `TuiSession` (main.rs) restores the terminal and releases the instance lock when dropped, so a terminal error never returns out of `run_tui` early: the step sets `Tui::fatal` and returns `ControlFlow::Break`, which ends `Tui::run` and still runs `Tui::shut_down`. The panic hook (`tui_panic_hook`) tears the terminal down only for the UI thread; a worker's panic is shown in the status bar and logged to `.bork/errors.log`.
 - Issue ids from user input are matched case-insensitively with `ops::find_issue` / `find_issue_mut` / `same_issue_id`, not a hand-written compare.
 - Config: {project_root}/.bork/config.toml
 - Issue IDs: {project_name}-{number} (e.g. bork-1, bork-2)

@@ -1,15 +1,16 @@
 use ratatui::layout::Rect;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::Paragraph;
 use ratatui::Frame;
 
 use crate::app::{App, Project};
+use crate::text::count_of;
 use crate::types::{GithubStackPullRequest, PrState};
-use crate::ui::{card, styles};
+use crate::ui::{card, picker, status_bar, styles};
 
 pub fn render(frame: &mut Frame, app: &App) {
-    let Some(details) = &app.stack_details else {
+    let Some(details) = app.stack_details() else {
         return;
     };
     let Some(project) = app.find_project(&details.project_id) else {
@@ -32,23 +33,12 @@ pub fn render(frame: &mut Frame, app: &App) {
     if width < 10 || height < 5 {
         return;
     }
-    let area = Rect::new(
-        size.x + (size.width - width) / 2,
-        size.y + (size.height - height) / 2,
-        width,
-        height,
-    );
-    frame.render_widget(Clear, area);
     let title = match issue.github_stack {
-        Some(number) => format!(" Stack #{number} · {} ", issue.id),
-        None => format!(" PRs · {} ", issue.id),
+        Some(number) => format!("Stack #{number} · {}", issue.id),
+        None => format!("PRs · {}", issue.id),
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(title)
-        .border_style(Style::default().fg(styles::ACCENT));
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = styles::popup(frame, &title, width, height);
+    let footer_area = Rect::new(inner.x, inner.bottom() - 1, inner.width, 1);
 
     let refresh_error = project
         .live
@@ -59,8 +49,8 @@ pub fn render(frame: &mut Frame, app: &App) {
         let members = project.linked_pr_members(issue);
         let summary = refresh_error.unwrap_or_else(|| {
             format!(
-                "{} PRs · CI: {}",
-                members.len(),
+                "{} · CI: {}",
+                count_of(members.len(), "PR"),
                 project.member_checks(&members).label()
             )
         });
@@ -76,37 +66,33 @@ pub fn render(frame: &mut Frame, app: &App) {
         return;
     }
     let Some(stack) = project.attached_stack(issue) else {
-        if project.live.github_loading() {
-            if project.live.github_fetching() {
-                super::status_bar::render_loading_spinner(frame, app, inner);
-            }
+        let loading = project.live.github_loading();
+        if !loading {
             frame.render_widget(
-                Paragraph::new("Esc close"),
-                Rect::new(
-                    inner.x,
-                    inner.bottom() - 1,
-                    inner.width.saturating_sub(super::status_bar::SPINNER_WIDTH),
-                    1,
-                ),
+                Paragraph::new(format!(
+                    "Stack {} · {}",
+                    project.live.missing_github_status(),
+                    project.live.github_error.as_deref().unwrap_or("")
+                )),
+                inner,
             );
-            return;
         }
-        frame.render_widget(
-            Paragraph::new(format!(
-                "Stack {} · {} · P refresh · Esc close",
-                project.live.missing_github_status(),
-                project.live.github_error.as_deref().unwrap_or("")
-            )),
-            inner,
-        );
+        let hints: &[(&str, &str)] = if loading {
+            &[("Esc", "close")]
+        } else {
+            &[("P", "refresh"), ("Esc", "close")]
+        };
+        let fetching = loading && project.live.github_fetching();
+        let hint_area = status_bar::footer_with_spinner(frame, app, footer_area, fetching);
+        frame.render_widget(Paragraph::new(styles::key_hints(hints)), hint_area);
         return;
     };
     let summary = if let Some(error) = refresh_error {
         error
     } else if project.live.stacks_available {
         format!(
-            "{} PRs · base {} · CI: {}",
-            stack.pull_requests.len(),
+            "{} · base {} · CI: {}",
+            count_of(stack.pull_requests.len(), "PR"),
             stack.base_ref,
             project.stack_checks(stack).label()
         )
@@ -144,11 +130,15 @@ fn render_members(
         Rect::new(inner.x, inner.y, inner.width, 1),
     );
 
-    let visible = inner.height.saturating_sub(3) as usize;
-    let offset = selected
-        .min(members.len().saturating_sub(1))
-        .saturating_sub(visible.saturating_sub(1));
-    for (row, member) in members.iter().skip(offset).take(visible).enumerate() {
+    let list_area = Rect::new(
+        inner.x,
+        inner.y + 2,
+        inner.width,
+        inner.height.saturating_sub(3),
+    );
+    let row_width = picker::list_row_width(list_area);
+    let mut rows = Vec::with_capacity(members.len());
+    for (index, member) in members.iter().enumerate() {
         let pr = project.pr_by_number(member.number);
         let mut status_spans = if member.state != PrState::Open {
             vec![Span::styled(
@@ -171,46 +161,40 @@ fn render_members(
                 Style::default().fg(styles::ACCENT),
             ));
         }
-        let pointer = if offset + row == selected { "▸" } else { " " };
-        let prefix = format!("{pointer}{:>2} #{} ", offset + row + 1, member.number);
+        let prefix = Span::styled(
+            format!("{:>2} #{} ", index + 1, member.number),
+            styles::dim_style(),
+        );
         let title = pr
             .map(|pr| pr.title.as_str())
             .unwrap_or(&member.head_branch);
-        let budget = (inner.width as usize).saturating_sub(
-            prefix.chars().count() + status_spans.iter().map(Span::width).sum::<usize>() + 2,
-        );
-        let mut spans = vec![
-            Span::styled(prefix, styles::dim_style()),
-            Span::raw(styles::truncate(title, budget)),
-        ];
+        let mut fixed = vec![&prefix];
+        fixed.extend(&status_spans);
+        let budget = picker::remaining_width(row_width, &fixed).saturating_sub(1);
+        let mut spans = vec![prefix, Span::raw(styles::truncate(title, budget))];
         spans.extend(status_spans);
-        let line = Line::from(spans);
-        frame.render_widget(
-            Paragraph::new(line),
-            Rect::new(inner.x, inner.y + row as u16 + 2, inner.width, 1),
-        );
+        rows.push(Line::from(spans));
     }
-    let footer = if let Some((message, _)) = &app.message {
-        message.clone()
+    let selected = selected.min(members.len().saturating_sub(1));
+    picker::render_list(frame, list_area, rows, selected);
+    let footer_area = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
+    let content_area = status_bar::footer_with_spinner(frame, app, footer_area, loading);
+    let footer = if let Some((message, _)) = app.message() {
+        Line::styled(message, styles::dim_style())
     } else {
-        format!(
-            "j/k move  o open  O open all  R review all  P refresh  Esc close  {}/{}",
-            (offset + visible).min(members.len()),
-            members.len()
+        picker::footer_line(
+            &[
+                ("j/k", "move"),
+                ("o", "open"),
+                ("O", "open all"),
+                ("R", "review all"),
+                ("P", "refresh"),
+                ("Esc", "close"),
+            ],
+            selected,
+            members.len(),
+            content_area.width as usize,
         )
     };
-    let footer_area = Rect::new(inner.x, inner.y + inner.height - 1, inner.width, 1);
-    let mut content_area = footer_area;
-    if loading {
-        content_area.width = content_area
-            .width
-            .saturating_sub(super::status_bar::SPINNER_WIDTH);
-    }
-    frame.render_widget(
-        Paragraph::new(footer).style(styles::dim_style()),
-        content_area,
-    );
-    if loading {
-        super::status_bar::render_loading_spinner(frame, app, footer_area);
-    }
+    frame.render_widget(Paragraph::new(footer), content_area);
 }

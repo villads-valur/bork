@@ -2355,7 +2355,7 @@ mod tests {
     fn delete_and_archive_keep_the_saved_plans_until_purge() {
         let dir = setup_project();
         let root = dir.path();
-        crate::issue_plan::test_support::enable_backups(root);
+        crate::issue_plan::plan_fixtures::enable_backups(root);
         for title in ["Delete me", "Archive me"] {
             create_issue(
                 root,

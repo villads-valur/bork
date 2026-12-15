@@ -177,7 +177,7 @@ pub fn import(file: &Path, opts: &Options) -> anyhow::Result<Report> {
     check_targets(&targets, opts.force)?;
     check_names(&selected, &targets)?;
 
-    let now = crate::app::unix_now();
+    let now = crate::clock::unix_now();
     let mut projects = Vec::new();
     let mut restored_dirs = HashMap::new();
     for (project, target) in selected.iter().zip(&targets) {
@@ -1100,7 +1100,7 @@ fn restore_global_config(
         Path::new(&rel),
         &dir,
         Path::new(GLOBAL_CONFIG),
-        crate::app::unix_now(),
+        crate::clock::unix_now(),
         opts.dry_run,
     )?;
     match copy_entry(
