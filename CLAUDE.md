@@ -127,13 +127,15 @@ src/
     ├── mod.rs         # Root render, layout composition, swimlane splitting
     ├── board.rs       # 4-column kanban board with adaptive card sizes
     ├── card.rs        # Issue card widget (Full/Medium sizes)
+    ├── card_facts.rs  # What a card shows (PRs, attention, comments...), gathered once and unstyled for every theme
     ├── sidebar.rs     # Project sidebar with needs-you markers
     ├── dialog.rs      # New/edit issue dialog overlay
     ├── help.rs        # Help overlay (keybinding reference popup)
     ├── linear_picker.rs # Import picker for Linear issues, Linear projects, and GitHub PRs
     ├── picker.rs      # Shared list shell: `render_list` (any overlay list with a cursor) and `Picker` (search, list, footer)
     ├── status_bar.rs  # Header + footer (swimlane indicator), `footer_with_spinner`
-    └── styles.rs      # Colors, styles, shared UI utilities (ANSI 16 only): `popup`, `key_hints`, `accent_bold`
+    ├── styles.rs      # Colors, styles, shared UI utilities (ANSI 16 only): `popup`, `key_hints`, `accent_bold`
+    └── theme/         # Theme trait in mod.rs (card height and drawing, column frames, gaps; `App.theme`), one file per theme: `classic.rs`
 ```
 
 ### Overlays

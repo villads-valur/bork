@@ -2780,6 +2780,8 @@ pub struct App {
     /// Header warning derived from `backup` and the clock; refreshed by
     /// `refresh_backup_warning` so rendering stays pure.
     pub backup_warning: Option<String>,
+    /// How the board looks.
+    pub theme: &'static dyn crate::ui::theme::Theme,
 }
 
 impl App {
@@ -2809,6 +2811,7 @@ impl App {
             backup: Default::default(),
             backup_manual_pending: false,
             backup_warning: None,
+            theme: &crate::ui::theme::Classic,
             backup_local_only: Vec::new(),
             backup_status_warning: None,
         }
