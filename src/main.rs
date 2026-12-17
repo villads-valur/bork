@@ -235,9 +235,9 @@ fn flush_before_exit(app: &mut App) -> anyhow::Result<()> {
     )
 }
 
-/// Single shared `tmux list-sessions` poller. Tmux sessions are server-global,
+/// Single shared session poller (`mux::list_sessions`). Sessions are server-global,
 /// so one worker serves every project/swimlane instead of N identical polls.
-fn spawn_tmux_session_worker(
+fn spawn_session_worker(
     suspended: Arc<AtomicBool>,
     wake_rx: mpsc::Receiver<()>,
 ) -> mpsc::Receiver<HashSet<String>> {
@@ -2140,8 +2140,8 @@ fn run_integration_command(command: IntegrationCommand) -> anyhow::Result<()> {
 }
 
 struct SharedWorkers {
-    tmux_rx: mpsc::Receiver<HashSet<String>>,
-    tmux_wake_tx: mpsc::Sender<()>,
+    mux_sessions_rx: mpsc::Receiver<HashSet<String>>,
+    mux_wake_tx: mpsc::Sender<()>,
     port_rx: mpsc::Receiver<PortPollResult>,
     port_sessions: Arc<Mutex<HashSet<String>>>,
     linear_rx: Option<mpsc::Receiver<LinearPollResult>>,
@@ -2189,9 +2189,9 @@ fn spawn_shared_workers(app: &App) -> SharedWorkers {
     let shutdown = Arc::new(AtomicBool::new(false));
     let poll_suspended = Arc::new(AtomicBool::new(false));
 
-    let (tmux_wake_tx, tmux_wake_rx) = mpsc::channel::<()>();
-    external::mux::watch_sessions(tmux_wake_tx.clone(), poll_suspended.clone());
-    let tmux_rx = spawn_tmux_session_worker(poll_suspended.clone(), tmux_wake_rx);
+    let (mux_wake_tx, mux_wake_rx) = mpsc::channel::<()>();
+    external::mux::watch_sessions(mux_wake_tx.clone(), poll_suspended.clone());
+    let mux_sessions_rx = spawn_session_worker(poll_suspended.clone(), mux_wake_rx);
 
     let port_sessions = Arc::new(Mutex::new(HashSet::<String>::new()));
     let port_rx = spawn_port_poll_worker(
@@ -2216,8 +2216,8 @@ fn spawn_shared_workers(app: &App) -> SharedWorkers {
     let update_check_rx = spawn_update_check_worker(poll_suspended.clone(), shutdown.clone());
 
     SharedWorkers {
-        tmux_rx,
-        tmux_wake_tx,
+        mux_sessions_rx,
+        mux_wake_tx,
         port_rx,
         port_sessions,
         linear_rx: None,
@@ -3206,12 +3206,12 @@ impl Tui {
             self.apply_action_result(result);
         }
 
-        // Completed actions usually changed tmux session state (launch, kill,
+        // Completed actions usually changed mux session state (launch, kill,
         // terminal). Wake the session pollers so cards update within ms, not
         // a full 2s poll interval.
         if arrived {
             self.needs_redraw = true;
-            let _ = self.shared.tmux_wake_tx.send(());
+            let _ = self.shared.mux_wake_tx.send(());
             self.board_workers.wake_session_pollers();
         }
 
@@ -3352,13 +3352,13 @@ impl Tui {
         self.drain_reloads();
     }
 
-    /// Tmux sessions are server-global, so one poll goes to every project.
+    /// Mux sessions are server-global, so one poll goes to every project.
     /// A fresh poll also clears the done-TTL attempt counter for any session
     /// it confirms is gone (see `apply_session_poll`). Returns whether any
     /// project's sessions changed.
     fn drain_sessions(&mut self) -> bool {
         let mut sessions_changed = false;
-        while let Ok(sessions) = self.shared.tmux_rx.try_recv() {
+        while let Ok(sessions) = self.shared.mux_sessions_rx.try_recv() {
             for project in &mut self.app.projects {
                 sessions_changed |= project.apply_session_poll(&sessions);
             }
