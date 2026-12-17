@@ -215,8 +215,8 @@ pub struct LaunchOutcome {
 }
 
 /// Launch an agent session for an issue.
-/// Creates a tmux session with one window: the agent, launched at the project
-/// root with issue context.
+/// Creates a tmux session with one window, named after the agent: the agent,
+/// launched at the project root with issue context.
 ///
 /// The pane only gets a short `bork issue launch <id>` line; that command
 /// (`exec_launch`) runs setup, builds the agent command and execs it. The
@@ -259,6 +259,10 @@ pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome
             (BORK_STATUS_DIR_VAR, status_dir_str),
             (BORK_ISSUE_ID_VAR, &issue.id),
         ],
+        // Otherwise tmux names the window after the running command, which
+        // for a versioned install (Claude Code's `versions/2.1.322`) is the
+        // version.
+        provider.display_name(),
     )?;
     let started = start_in_session(&session_name, &launch_cmd, &handoff);
     let (session_id, setup_ran, replaced_lost_session) = match started {

@@ -171,16 +171,18 @@ pub fn list_sessions() -> HashSet<String> {
 }
 
 pub fn create_session(name: &str, cwd: &Path) -> Result<(), AppError> {
-    create_session_with_env(name, cwd, &[])
+    create_session_with_env(name, cwd, &[], None)
 }
 
 /// Like `create_session`, but the session's shells start with `env` set, so a
 /// command typed into the pane later (say `claude -r` after the agent exits)
-/// inherits it too.
+/// inherits it too. A `window` name also switches off `automatic-rename` for
+/// the first window, so it keeps that name whatever runs in it.
 pub fn create_session_with_env(
     name: &str,
     cwd: &Path,
     env: &[(&str, &str)],
+    window: Option<&str>,
 ) -> Result<(), AppError> {
     let env_args: Vec<String> = env
         .iter()
@@ -196,6 +198,9 @@ pub fn create_session_with_env(
     ];
     for env_arg in &env_args {
         args.extend(["-e", env_arg]);
+    }
+    if let Some(window) = window {
+        args.extend(["-n", window]);
     }
     tmux_run(&args, name)?;
 
@@ -814,7 +819,7 @@ mod tests {
         }
         let session = format!("bork-env-{}", std::process::id());
         let cwd = std::env::temp_dir();
-        create_session_with_env(&session, &cwd, &[("BORK_SESSION", "bork-bork-7")]).unwrap();
+        create_session_with_env(&session, &cwd, &[("BORK_SESSION", "bork-bork-7")], None).unwrap();
         let _cleanup = KillOnDrop(&session);
         send_keys(&session, "sh -c 'echo seen-$BORK_SESSION'").unwrap();
         let history = wait_for_history(&session, 50, "the echoed BORK_SESSION", |history| {
@@ -825,6 +830,24 @@ mod tests {
             history.lines().any(|line| line == "seen-bork-bork-7"),
             "{history}"
         );
+    }
+
+    #[test]
+    fn a_session_created_with_a_window_name_keeps_it() {
+        if !tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let session = format!("bork-window-name-{}", std::process::id());
+        let cwd = std::env::temp_dir();
+        create_session_with_env(&session, &cwd, &[], Some("Claude")).unwrap();
+        let _cleanup = KillOnDrop(&session);
+        let names = window_names(&session);
+        let target = exact_target(&session);
+        let auto_rename = tmux_stdout(&["show-options", "-wv", "-t", &target, "automatic-rename"]);
+
+        assert_eq!(names, vec!["Claude"]);
+        assert_eq!(auto_rename.unwrap().trim(), "off");
     }
 
     #[test]

@@ -280,8 +280,9 @@ pub fn create_session_with_env(
     name: &str,
     cwd: &Path,
     env: &[(&str, &str)],
+    window: Option<&str>,
 ) -> Result<(), AppError> {
-    create_session_in(name, cwd, env, None)
+    create_session_in(name, cwd, env, window)
 }
 
 /// Create a session whose first window is already named `window`, so
@@ -1763,7 +1764,7 @@ mod tests {
             format!("bork-test-a-{tag}"),
         ];
         for name in &names {
-            create_session_with_env(name, &cwd, &[]).unwrap();
+            create_session_with_env(name, &cwd, &[], None).unwrap();
         }
         let snapshot = Snapshot::load().unwrap();
         let board_block = snapshot.live(&names[0]).unwrap().windows[0].blocks[0].clone();
@@ -1809,7 +1810,7 @@ mod tests {
         // Act from another session's block, as the board does in Rex, so a
         // command missing `-s` looks in the wrong session and fails.
         let board = format!("bork-test-board-{}", std::process::id());
-        create_session_with_env(&board, &cwd, &[]).unwrap();
+        create_session_with_env(&board, &cwd, &[], None).unwrap();
         let board_block =
             Snapshot::load().unwrap().live(&board).unwrap().windows[0].blocks[0].clone();
         std::env::set_var(REX_BLOCK_ENV, &board_block);
@@ -1818,9 +1819,9 @@ mod tests {
             Some(board.as_str())
         );
 
-        create_session_with_env(&name, &cwd, &[("BORK_SESSION", name.as_str())]).unwrap();
+        create_session_with_env(&name, &cwd, &[("BORK_SESSION", name.as_str())], None).unwrap();
         assert!(session_exists(&name));
-        assert!(create_session_with_env(&name, &cwd, &[]).is_err());
+        assert!(create_session_with_env(&name, &cwd, &[], None).is_err());
         assert!(list_sessions().contains(&name));
         assert!(is_pane_alive(&name));
         std::thread::sleep(std::time::Duration::from_secs(1));
