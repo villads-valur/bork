@@ -443,7 +443,7 @@ pub fn open_popup(session: &str, title: &str) -> Result<(), AppError> {
     }
 
     let attach_cmd = format!("tmux attach -t {}", shell_escape(&target));
-    let popup_title = format!(" {} ", title);
+    let popup_title = popup_border_title(title, runs_in_wrapper_session());
 
     tmux_run(
         &[
@@ -459,6 +459,16 @@ pub fn open_popup(session: &str, title: &str) -> Result<(), AppError> {
         ],
         session,
     )
+}
+
+/// The popup's border title. Ctrl+q is only bound in the wrapper session's
+/// server, so the way back is only named there.
+fn popup_border_title(title: &str, in_wrapper: bool) -> String {
+    if in_wrapper {
+        format!(" {title} · Ctrl+q: back to board ")
+    } else {
+        format!(" {title} ")
+    }
 }
 
 fn shell_escape(s: &str) -> String {
@@ -651,6 +661,18 @@ impl Drop for KillOnDrop<'_> {
 mod tests {
     use super::*;
     use crate::test_support::wait_until;
+
+    #[test]
+    fn the_popup_title_names_the_way_back_only_where_ctrl_q_is_bound() {
+        assert_eq!(
+            popup_border_title("bork-1: Fix it", true),
+            " bork-1: Fix it · Ctrl+q: back to board "
+        );
+        assert_eq!(
+            popup_border_title("bork-1: Fix it", false),
+            " bork-1: Fix it "
+        );
+    }
 
     fn wait_for_history(
         session: &str,

@@ -137,8 +137,11 @@ fn run_action(
     ch: &handler::ActionChannels<'_>,
 ) -> PostAction {
     use input::action::Action;
-    // Quitting must work while a stuck command holds the lock.
-    if !matches!(action, Action::Quit | Action::Noop) && !save_new_cards(app, ctx) {
+    // Quitting must work while a stuck command holds the lock, and so must
+    // answering its prompt.
+    let quitting = matches!(action, Action::Quit)
+        || matches!(app.pending_confirm(), Some(app::ConfirmAction::Quit));
+    if !quitting && action != Action::Noop && !save_new_cards(app, ctx) {
         return PostAction::None;
     }
     handler::handle_action(app, action, ctx, ch)
@@ -2755,24 +2758,37 @@ type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>;
 
 /// A worker's panic leaves the board running, so tearing the terminal down
 /// or printing would break the screen under it. Its message is kept for
-/// `report_worker_panics` instead.
+/// `report_worker_panics` instead. `teardown` gets the UI thread's panic
+/// message to record it: inside the tmux wrapper the pane it is printed to
+/// closes with the board.
 fn tui_panic_hook(
     ui_thread: thread::ThreadId,
-    teardown: impl Fn() + Send + Sync + 'static,
+    teardown: impl Fn(&str) + Send + Sync + 'static,
     previous: PanicHook,
 ) -> PanicHook {
     Box::new(move |panic_info| {
+        let message = panic_info.to_string().replace('\n', " ");
         if thread::current().id() == ui_thread {
-            teardown();
+            teardown(&message);
             previous(panic_info);
             return;
         }
-        let message = panic_info.to_string().replace('\n', " ");
         WORKER_PANICS
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(message);
     })
+}
+
+/// Keeps a UI thread panic findable after the board is gone: in
+/// `.bork/errors.log`, and inside the tmux wrapper also in the file the
+/// `bork` that attached prints on its way out.
+fn record_ui_panic(project_root: &Path, wrapper_error_path: Option<&Path>, message: &str) {
+    let line = format!("bork crashed: {message}");
+    if let Some(path) = wrapper_error_path {
+        let _ = fs::write(path, format!("{line}\nAlso logged to .bork/errors.log"));
+    }
+    config::append_error_log(project_root, &[line]);
 }
 
 fn report_worker_panics(app: &mut App) -> bool {
@@ -2890,9 +2906,16 @@ fn run_board(config: config::AppConfig, state: config::AppState) -> anyhow::Resu
 
     // --- Panic hook ---
     let panic_lock_root = lock_root.clone();
+    let panic_project_root = config.project_root.clone();
+    let wrapper_error_path = (external::mux::backend() == external::mux::Backend::Tmux
+        && external::tmux::runs_in_wrapper_session())
+    .then(wrapper_exit_error_path);
     std::panic::set_hook(tui_panic_hook(
         thread::current().id(),
-        move || leave_tui(&panic_lock_root, true),
+        move |message| {
+            leave_tui(&panic_lock_root, true);
+            record_ui_panic(&panic_project_root, wrapper_error_path.as_deref(), message);
+        },
         std::panic::take_hook(),
     ));
 
@@ -4768,6 +4791,32 @@ mod tests {
     }
 
     #[test]
+    fn a_ui_panic_is_logged_and_left_for_the_wrapper_to_print() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::create_dir(dir.path().join(".bork")).unwrap();
+        let wrapper_error = dir.path().join("wrapper-exit-error");
+
+        record_ui_panic(
+            dir.path(),
+            Some(&wrapper_error),
+            "panicked at src/ui/card.rs:1:1",
+        );
+
+        let log = fs::read_to_string(config::error_log_path(dir.path())).unwrap();
+        assert!(
+            log.contains("bork crashed: panicked at src/ui/card.rs:1:1"),
+            "{log}"
+        );
+        let attached = Ok(external::tmux::EnsureResult::Wrapped { exit_code: 0 });
+        let result = wrapper_exit_code(&wrapper_error, attached);
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("bork crashed: panicked at src/ui/card.rs:1:1"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn only_a_ui_thread_panic_tears_the_terminal_down() {
         let teardowns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = teardowns.clone();
@@ -4776,7 +4825,8 @@ mod tests {
         let previous = harness_hook.clone();
         std::panic::set_hook(tui_panic_hook(
             thread::current().id(),
-            move || {
+            move |message| {
+                assert!(message.contains("ui went down in test"), "{message}");
                 counter.fetch_add(1, Ordering::SeqCst);
             },
             Box::new(move |info| previous(info)),

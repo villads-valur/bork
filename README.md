@@ -289,8 +289,9 @@ bork update --check   # force a fresh check without pulling
 | `?` | Show keybinding help overlay |
 | `I` | Import issue from Linear |
 | `i` | Open linked Linear issue in browser (or all marked issues' Linear issues) |
-| `q` / `Ctrl+c` | Quit |
-| `Ctrl+q` | Close the open modal, or ask to close the bork window (bork keeps running, run `bork` to reopen) |
+| `q` / `Ctrl+c` | Ask to quit bork (agent sessions keep running) |
+| `Ctrl+q` | Ask to close the bork window (bork keeps running, run `bork` to reopen). In an agent or terminal popup: back to the board |
+| `Esc` / `Ctrl+q` / `Ctrl+c` | Close the open modal |
 
 ### Issue Management
 

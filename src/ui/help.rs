@@ -102,8 +102,9 @@ const SECTIONS: &[Section] = &[
             ("i", "Open in Linear"),
             ("I", "Import from Linear"),
             ("w", "Assign worktree"),
-            ("q", "Quit"),
-            ("Ctrl+q", "Close window or modal"),
+            ("q / Ctrl+c", "Quit bork (asks first)"),
+            ("Ctrl+q", "Close the window (bork keeps running)"),
+            ("Esc", "Close the open modal (also Ctrl+q, Ctrl+c)"),
         ],
     },
 ];
