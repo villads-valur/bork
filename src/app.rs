@@ -2465,6 +2465,8 @@ pub enum ConfirmAction {
     RemoveProject { project_id: ProjectId },
     /// Close the bork window. bork keeps running in its tmux session.
     CloseWindow,
+    /// Quit bork. Agent sessions keep running in tmux.
+    Quit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

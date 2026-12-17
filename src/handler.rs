@@ -104,6 +104,7 @@ pub struct IssueEdit {
 }
 
 const SESSION_RESETTING: &str = "Session is being reset, try again in a moment";
+const QUIT_PROMPT: &str = "Quit bork? Agent sessions keep running (y/n)";
 
 /// At quit: a reset whose kill already started would otherwise lose its edit.
 /// Returns one line per edit that was dropped anyway, because the kill
@@ -665,7 +666,7 @@ fn handle_normal(
             PostAction::None
         }
         Action::Quit => {
-            app.should_quit = true;
+            app.start_confirm(QUIT_PROMPT.to_string(), ConfirmAction::Quit);
             PostAction::None
         }
         Action::CloseWindow => {
@@ -1281,12 +1282,8 @@ fn handle_search(app: &mut App, action: Action, ctx: &ActionContext) {
 }
 
 fn handle_help(app: &mut App, action: Action) {
-    match action {
-        Action::CloseHelp => app.close_overlay(),
-        Action::Quit => {
-            app.should_quit = true;
-        }
-        _ => {}
+    if action == Action::CloseHelp {
+        app.close_overlay();
     }
 }
 
@@ -1309,9 +1306,6 @@ fn handle_debug_inspector(app: &mut App, action: Action) {
         }
         Action::DebugInspectorScrollBottom => {
             inspector.scroll = inspector.last_line();
-        }
-        Action::Quit => {
-            app.should_quit = true;
         }
         _ => {}
     }
@@ -2640,10 +2634,6 @@ fn handle_sidebar(app: &mut App, action: Action) -> PostAction {
             app.open_help();
             PostAction::None
         }
-        Action::Quit => {
-            app.should_quit = true;
-            PostAction::None
-        }
         _ => PostAction::None,
     }
 }
@@ -2768,6 +2758,7 @@ fn handle_confirm(app: &mut App, action: Action, action_tx: &mpsc::Sender<Action
                         unregister_sidebar_project(app, project_id)
                     }
                     ConfirmAction::CloseWindow => app.close_window_requested = true,
+                    ConfirmAction::Quit => app.should_quit = true,
                     ConfirmAction::ForcePrune {
                         project_id,
                         targets,
@@ -2791,7 +2782,7 @@ fn handle_confirm(app: &mut App, action: Action, action_tx: &mpsc::Sender<Action
                 }
             }
         }
-        Action::ConfirmNo | Action::Quit => {
+        Action::ConfirmNo => {
             app.close_overlay();
         }
         _ => {}
@@ -6394,10 +6385,31 @@ mod tests {
     // ================================================================
 
     #[test]
-    fn quit_sets_should_quit() {
+    fn quit_asks_before_quitting() {
         let mut app = test_app();
         act(&mut app, Action::Quit);
+        assert_eq!(
+            app.confirm().map(|confirm| confirm.message.as_str()),
+            Some("Quit bork? Agent sessions keep running (y/n)")
+        );
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn quit_quits_once_confirmed() {
+        let mut app = test_app();
+        act(&mut app, Action::Quit);
+        act(&mut app, Action::ConfirmYes);
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn quit_keeps_the_board_open_when_declined() {
+        let mut app = test_app();
+        act(&mut app, Action::Quit);
+        act(&mut app, Action::ConfirmNo);
+        assert!(!app.should_quit);
+        assert_eq!(app.input_mode(), InputMode::Normal);
     }
 
     #[test]
