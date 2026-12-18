@@ -2561,10 +2561,6 @@ fn merge_deleted_issues(
     merged
 }
 
-fn crossed_orchestrator_boundary(issue: &Issue, base: &Issue) -> bool {
-    (issue.kind == IssueKind::Orchestrator) != (base.kind == IssueKind::Orchestrator)
-}
-
 /// 3-way field merge: for each field, if file diverged from base but memory didn't,
 /// take the file value. If both diverged, memory wins.
 fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
@@ -2598,7 +2594,8 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
         linked_issues: _,
         parked_after_pr_close: _,
         rolled_up: _,
-        // Merged entry-wise, interleaved with the kind/orchestrator logic below.
+        kind_brief_pending: _,
+        // Merged entry-wise below.
         sessions: _,
         // Legacy fields are zeroed on both sides by migrate_legacy_fields at
         // load (types.rs), so they never diverge and need no merge.
@@ -2611,9 +2608,6 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
         pr_imported: _,
         pr_import_source: _,
     } = memory;
-
-    // Must be captured before merge_field!(kind) overwrites memory.kind.
-    let memory_crossed_boundary = crossed_orchestrator_boundary(memory, base);
 
     macro_rules! merge_field {
         ($field:ident) => {
@@ -2648,37 +2642,21 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
     merge_field!(parked_after_pr_close);
     merge_field!(rolled_up);
 
+    merge_field!(kind_brief_pending);
+
     // `sessions` merges entry-wise: per-agent entries are independent, so a
     // concurrent write to one agent's session (e.g. `bork issue start` from a
     // spawned agent) must not clobber another agent's entry held in memory.
-    // Exception: a memory-side crossing of the orchestrator boundary cleared
-    // the whole map, and that clear must win over concurrent file-side
-    // inserts — resuming any pre-conversion session would skip the new
-    // kind's prompt.
-    if !memory_crossed_boundary {
-        for agent in AgentKind::ALL {
-            if memory.sessions.get(&agent) == base.sessions.get(&agent)
-                && file.sessions.get(&agent) != base.sessions.get(&agent)
-            {
-                match file.sessions.get(&agent) {
-                    Some(sid) => memory.sessions.insert(agent, sid.clone()),
-                    None => memory.sessions.remove(&agent),
-                };
-            }
+    // A kind change keeps the sessions, so it needs no special case here.
+    for agent in AgentKind::ALL {
+        if memory.sessions.get(&agent) == base.sessions.get(&agent)
+            && file.sessions.get(&agent) != base.sessions.get(&agent)
+        {
+            match file.sessions.get(&agent) {
+                Some(sid) => memory.sessions.insert(agent, sid.clone()),
+                None => memory.sessions.remove(&agent),
+            };
         }
-    }
-
-    // A file-side crossing of the orchestrator boundary clears sessions
-    // atomically with the kind (`set_kind`). When that kind change won the
-    // merge, its session clear must win too — otherwise a concurrent
-    // memory-side session write survives and resumes the pre-conversion
-    // conversation on the next launch.
-    let file_crossed_boundary = crossed_orchestrator_boundary(file, base);
-    // Skip when memory crossed too: its own set_kind already cleared the
-    // pre-conversion sessions, and anything it recorded since (e.g. the new
-    // orchestrator's session) is newer than the file's empty map.
-    if file_crossed_boundary && !memory_crossed_boundary && memory.kind == file.kind {
-        memory.sessions = file.sessions.clone();
     }
 
     // Kind and projects merge separately, so a kind change on one side and a
@@ -3822,8 +3800,9 @@ mod tests {
             serde_json::from_str::<Issue>(&legacy).unwrap().github_stack,
             None
         );
-        let _ = memory.set_kind(IssueKind::Orchestrator);
-        assert_eq!(memory.github_stack, None);
+        // A stack is a PR link, so becoming an orchestrator keeps it.
+        let _ = memory.set_kind(IssueKind::Orchestrator, true);
+        assert_eq!(memory.github_stack, Some(42));
     }
 
     /// The cards `column` shows while searching for `query`.
@@ -9468,23 +9447,26 @@ mod tests {
     }
 
     #[test]
-    fn merge_memory_side_conversion_rejects_file_session_insert() {
-        // TUI converts to orchestrator (clears sessions) while an external
-        // `bork issue start` writes a brand-new session entry to disk. The
-        // in-memory clear is part of the conversion and must win.
+    fn merge_memory_side_conversion_adopts_a_file_session_insert() {
+        // TUI converts to orchestrator while an external launch records a
+        // session. The conversion keeps sessions, so the new one merges in.
         let base = test_issue_titled("a", "Original", Column::Todo);
         let mut memory = base.clone();
-        let _ = memory.set_kind(IssueKind::Orchestrator);
+        let _ = memory.set_kind(IssueKind::Orchestrator, true);
         let mut file = base.clone();
         file.sessions
             .insert(AgentKind::OpenCode, "ses_external".to_string());
 
         merge_issue_fields(&mut memory, &base, &file);
         assert_eq!(memory.kind, IssueKind::Orchestrator);
-        assert!(
-            memory.sessions.is_empty(),
-            "conversion's clear must not adopt concurrent file-side sessions"
+        assert_eq!(
+            memory
+                .sessions
+                .get(&AgentKind::OpenCode)
+                .map(String::as_str),
+            Some("ses_external")
         );
+        assert!(memory.kind_brief_pending);
     }
 
     #[test]
@@ -9501,38 +9483,16 @@ mod tests {
     }
 
     #[test]
-    fn merge_orchestrator_conversion_clears_memory_sessions() {
-        // File side converted to orchestrator (set_kind cleared sessions);
-        // a concurrent memory-side session write must not survive the merge.
+    fn merge_file_side_conversion_keeps_a_memory_session_and_the_owed_brief() {
+        // The CLI converted the issue to an orchestrator while the TUI
+        // recorded a session: the session stays and the brief is still owed.
         let base = test_issue_titled("a", "Original", Column::Todo);
         let mut memory = base.clone();
         memory
             .sessions
-            .insert(AgentKind::OpenCode, "ses_stale".to_string());
+            .insert(AgentKind::OpenCode, "ses_running".to_string());
         let mut file = base.clone();
-        file.kind = IssueKind::Orchestrator;
-
-        merge_issue_fields(&mut memory, &base, &file);
-        assert_eq!(memory.kind, IssueKind::Orchestrator);
-        assert!(
-            memory.sessions.is_empty(),
-            "conversion's session clear wins over the concurrent write"
-        );
-    }
-
-    #[test]
-    fn merge_double_crossing_keeps_memory_post_conversion_session() {
-        // Both sides converted to orchestrator; memory then launched it and
-        // recorded the new orchestrator's session. The file's empty map is
-        // older than that write and must not wipe it.
-        let base = test_issue_titled("a", "Original", Column::Todo);
-        let mut memory = base.clone();
-        let _ = memory.set_kind(IssueKind::Orchestrator);
-        memory
-            .sessions
-            .insert(AgentKind::OpenCode, "ses_orch".to_string());
-        let mut file = base.clone();
-        let _ = file.set_kind(IssueKind::Orchestrator);
+        let _ = file.set_kind(IssueKind::Orchestrator, true);
 
         merge_issue_fields(&mut memory, &base, &file);
         assert_eq!(memory.kind, IssueKind::Orchestrator);
@@ -9541,9 +9501,9 @@ mod tests {
                 .sessions
                 .get(&AgentKind::OpenCode)
                 .map(String::as_str),
-            Some("ses_orch"),
-            "memory's post-conversion session survives a concurrent file-side conversion"
+            Some("ses_running")
         );
+        assert!(memory.kind_brief_pending);
     }
 
     #[test]
@@ -10592,7 +10552,7 @@ mod tests {
         let mut memory = base.clone();
         memory.rolled_up = true;
         let mut file = base.clone();
-        let _ = file.set_kind(IssueKind::Agentic);
+        let _ = file.set_kind(IssueKind::Agentic, true);
 
         merge_issue_fields(&mut memory, &base, &file);
 

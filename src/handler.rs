@@ -49,6 +49,10 @@ pub struct LaunchReport {
     /// The one-time worktree setup ran, so the issue's `setup_ran` flag must
     /// be saved even if session-id detection failed.
     pub setup_ran: bool,
+    /// The kind the launch ran as, when the issue owed its agent a kind
+    /// brief: the launch started it in that role or resumed it with the
+    /// brief, so unless the kind changed again nothing is owed any more.
+    pub briefed_kind: Option<IssueKind>,
 }
 
 impl LaunchReport {
@@ -58,6 +62,7 @@ impl LaunchReport {
             session: None,
             forget_lost_session: None,
             setup_ran: false,
+            briefed_kind: None,
         }
     }
 }
@@ -88,6 +93,18 @@ pub struct ActionResult {
     pub force_archive_offers: Vec<(ProjectId, String, ForceRequired)>,
     pub lost_sessions: Option<LostSessions>,
     pub session_reset: Option<SessionReset>,
+    /// This issue's live session was told about its new kind.
+    pub kind_brief_delivered: Option<LaunchKey>,
+}
+
+/// An issue whose kind crossed the orchestrator boundary, for the thread
+/// that tells its live session (`send_kind_brief`).
+pub struct KindBrief {
+    key: LaunchKey,
+    issue: Issue,
+    config: crate::config::AppConfig,
+    /// The worktree the change unlinked, for the status bar.
+    unlinked_worktree: Option<String>,
 }
 
 pub struct LostSessions {
@@ -605,6 +622,10 @@ pub fn finish_launch(app: &mut App, report: LaunchReport, started: bool) -> Opti
     // when the id was never captured, and it must not run a second time.
     if report.setup_ran && !issue.setup_ran {
         issue.setup_ran = true;
+        changed = true;
+    }
+    if issue.kind_brief_pending && report.briefed_kind == Some(issue.kind) {
+        issue.kind_brief_pending = false;
         changed = true;
     }
     if let Some(launched) = report.session {
@@ -1473,14 +1494,14 @@ struct SessionChange {
     /// Sessions to forget that are still stored, so the message doesn't
     /// claim a reset a background change already made.
     forgotten: Vec<AgentKind>,
-    /// A live session would otherwise be re-attached with the old kind's
-    /// prompt and cwd, or the old agent's process.
+    /// A live session would otherwise be re-attached with the old agent's
+    /// process or a forgotten conversation. A kind change keeps it.
     kills_session: bool,
 }
 
 impl SessionChange {
     fn of(issue: &Issue, dialog: &DialogState) -> Self {
-        let crossed_orchestrator_boundary = issue.kind_change_resets_session(dialog.kind);
+        let crossed_orchestrator_boundary = issue.crosses_orchestrator_boundary(dialog.kind);
         let agent_changed = picker_moved(dialog) && dialog.agent_kind != issue.agent_kind;
         let forgotten: Vec<AgentKind> = dialog
             .forgotten_sessions
@@ -1494,9 +1515,7 @@ impl SessionChange {
             .iter()
             .any(|agent| issue.forgetting_kills_session(*agent));
         SessionChange {
-            kills_session: crossed_orchestrator_boundary
-                || agent_changed
-                || current_session_forgotten,
+            kills_session: agent_changed || current_session_forgotten,
             crossed_orchestrator_boundary,
             agent_changed,
             forgotten,
@@ -1528,7 +1547,9 @@ fn submit_edit(app: &mut App, action_tx: &mpsc::Sender<ActionResult>, edit: Issu
     };
     let issue = &project.issues[idx];
     if !SessionChange::of(issue, &edit.dialog).kills_session {
-        apply_edit(app, edit);
+        if let Some(brief) = apply_edit(app, edit) {
+            send_kind_brief(app, action_tx, brief);
+        }
         return;
     }
 
@@ -1573,6 +1594,9 @@ fn submit_edit(app: &mut App, action_tx: &mpsc::Sender<ActionResult>, edit: Issu
     });
 }
 
+/// Apply the edit a session kill was waiting for. The session is gone, so a
+/// kind change in the same edit has no live agent to tell: its brief goes
+/// out with the next launch.
 pub fn finish_session_reset(app: &mut App, reset: SessionReset) {
     app.session_resets.remove(&reset.key);
     let Some(edit) = reset.edit else {
@@ -1582,10 +1606,71 @@ pub fn finish_session_reset(app: &mut App, reset: SessionReset) {
     if let Some(project) = app.find_project_mut(&reset.key.project_id) {
         project.live.active_sessions.remove(&reset.session_name);
     }
-    apply_edit(app, *edit);
+    let _ = apply_edit(app, *edit);
 }
 
-fn apply_edit(app: &mut App, edit: IssueEdit) {
+/// Tell the issue's live session about its new kind, off the UI thread.
+/// Without a live session the issue keeps `kind_brief_pending` and the next
+/// launch resumes with the brief.
+fn send_kind_brief(app: &mut App, action_tx: &mpsc::Sender<ActionResult>, brief: KindBrief) {
+    app.begin_busy();
+    let tx = action_tx.clone();
+    thread::spawn(move || {
+        let KindBrief {
+            key,
+            issue,
+            config,
+            unlinked_worktree,
+        } = brief;
+        let unlinked = unlinked_worktree
+            .map(|wt| format!("; worktree {wt} unlinked, remove it manually"))
+            .unwrap_or_default();
+        let result = match agent::deliver_kind_brief(&issue, &config) {
+            Ok(true) => ActionResult {
+                message: format!(
+                    "Updated {} (agent kept and told about its new role{unlinked})",
+                    issue.id
+                ),
+                kind_brief_delivered: Some(key),
+                ..Default::default()
+            },
+            Ok(false) => ActionResult {
+                message: format!(
+                    "Updated {} (agent is told about its new role on the next launch{unlinked})",
+                    issue.id
+                ),
+                ..Default::default()
+            },
+            Err(e) => ActionResult {
+                message: format!(
+                    "Could not tell the agent of {} about its new role: {e}",
+                    issue.id
+                ),
+                message_kind: MessageKind::Warning,
+                ..Default::default()
+            },
+        };
+        let _ = tx.send(result);
+    });
+}
+
+/// The live session heard about the kind change, so no brief is owed.
+pub fn finish_kind_brief(app: &mut App, key: &LaunchKey) {
+    let Some(project) = app.find_project_mut(&key.project_id) else {
+        return;
+    };
+    let Ok(issue) = crate::ops::find_issue_mut(&mut project.issues, &key.issue_id) else {
+        return;
+    };
+    if issue.kind_brief_pending {
+        issue.kind_brief_pending = false;
+        project.mark_dirty();
+    }
+}
+
+/// Apply a saved edit. Returns the brief to send when the edit changed the
+/// kind across the orchestrator boundary.
+fn apply_edit(app: &mut App, edit: IssueEdit) -> Option<KindBrief> {
     let IssueEdit {
         project_id,
         dialog,
@@ -1594,14 +1679,19 @@ fn apply_edit(app: &mut App, edit: IssueEdit) {
     } = &edit;
     let Some(project) = app.find_project_mut(project_id) else {
         app.set_warning("Project no longer available");
-        return;
+        return None;
     };
     let Some(idx) = edited_issue_index(project, &edit) else {
         app.set_warning("Issue no longer exists");
-        return;
+        return None;
     };
+    // A worktree the git poller hasn't reported on (a Done card's) counts as
+    // in use, so it stays linked.
+    let worktree_clean = project
+        .worktree_status_for(&project.issues[idx])
+        .is_some_and(|status| status.is_clean());
     let issue = &mut project.issues[idx];
-    let detached_worktree = issue.worktree.clone();
+    let worktree_before = issue.worktree.clone();
     let change = SessionChange::of(issue, dialog);
 
     issue.title = title.clone();
@@ -1610,7 +1700,7 @@ fn apply_edit(app: &mut App, edit: IssueEdit) {
         let _ = issue.set_agent_kind(dialog.agent_kind);
     }
     issue.agent_mode = dialog.agent_mode;
-    let _ = issue.set_kind(dialog.kind);
+    let _ = issue.set_kind(dialog.kind, worktree_clean);
 
     apply_linear_fields(issue, dialog);
     apply_linear_project_fields(issue, dialog);
@@ -1620,16 +1710,20 @@ fn apply_edit(app: &mut App, edit: IssueEdit) {
     }
 
     let updated_id = issue.id.clone();
+    let unlinked_worktree = worktree_before.filter(|_| issue.worktree.is_none());
+    let brief = change.crossed_orchestrator_boundary.then(|| KindBrief {
+        key: LaunchKey::new(project_id, &issue.id),
+        issue: issue.clone(),
+        config: project.config.clone(),
+        unlinked_worktree: unlinked_worktree.clone(),
+    });
     project.mark_dirty();
 
-    if change.crossed_orchestrator_boundary {
-        match detached_worktree.filter(|_| dialog.kind == IssueKind::Orchestrator) {
-            Some(wt) => app.set_message(format!(
-                "Updated {} (session reset; worktree {} detached, remove it manually)",
-                updated_id, wt
-            )),
-            None => app.set_message(format!("Updated {} (session reset)", updated_id)),
-        }
+    if let Some(wt) = unlinked_worktree {
+        app.set_message(format!(
+            "Updated {} (worktree {} unlinked, remove it manually)",
+            updated_id, wt
+        ));
     } else if change.agent_changed && change.forgotten.contains(&dialog.agent_kind) {
         app.set_message(format!(
             "Updated {} (switched to {}, starts a new session)",
@@ -1648,6 +1742,7 @@ fn apply_edit(app: &mut App, edit: IssueEdit) {
     } else {
         app.set_message(format!("Updated {}", updated_id));
     }
+    brief
 }
 
 /// Open the edit dialog for `issue` right away, and look up which of its
@@ -1811,11 +1906,7 @@ fn apply_linear_project_fields(issue: &mut Issue, dialog: &crate::app::DialogSta
 }
 
 fn apply_pr_fields(issue: &mut Issue, dialog: &crate::app::DialogState) {
-    issue.github_stack = if dialog.kind == IssueKind::Orchestrator {
-        None
-    } else {
-        dialog.github_stack
-    };
+    issue.github_stack = dialog.github_stack;
     if issue
         .stack_review_import
         .as_ref()
@@ -1823,8 +1914,7 @@ fn apply_pr_fields(issue: &mut Issue, dialog: &crate::app::DialogState) {
     {
         issue.stack_review_import = None;
     }
-    // Orchestrators have no PR field; drop any links left from a kind change.
-    if dialog.kind == IssueKind::Orchestrator || dialog.github_pr_cleared {
+    if dialog.github_pr_cleared {
         issue.github_pr_links.clear();
     } else if !dialog.github_prs.is_empty() {
         issue.github_pr_links = dialog.github_prs.clone();
@@ -3155,6 +3245,7 @@ fn launch_result(key: LaunchKey, issue: Issue, outcome: agent::LaunchOutcome) ->
             }),
             forget_lost_session,
             setup_ran: outcome.setup_ran,
+            briefed_kind: issue.kind_brief_pending.then_some(issue.kind),
         }),
         ..Default::default()
     }
@@ -3188,6 +3279,8 @@ pub fn terminate_to_result(
 mod tests {
     use std::path::PathBuf;
     use std::sync::mpsc;
+
+    use crate::types::WorktreeStatus;
 
     use super::*;
     use crate::app::{App, DialogField, InputMode};
@@ -4300,7 +4393,23 @@ mod tests {
             }),
             forget_lost_session: None,
             setup_ran: true,
+            briefed_kind: None,
         }
+    }
+
+    #[test]
+    fn a_finished_launch_settles_the_owed_kind_brief() {
+        let mut app = test_app();
+        let mut issue = test_issue("bork-1", Column::InProgress);
+        let _ = issue.set_kind(IssueKind::Orchestrator, true);
+        app.project_mut().issues.push(issue);
+        let key = begin_open_launch(&mut app, "bork-1");
+        let mut report = LaunchReport::failed(key);
+        report.briefed_kind = Some(IssueKind::Orchestrator);
+
+        finish_launch(&mut app, report, true);
+
+        assert!(!app.project().issues[0].kind_brief_pending);
     }
 
     #[test]
@@ -4753,7 +4862,7 @@ mod tests {
         app.tools.linear = true;
         app.project_mut().live.linear_error = Some("linear api failed: no API key".into());
         let mut issue = test_issue_titled("bork-1", "Orchestrate", Column::Todo);
-        let _ = issue.set_kind(IssueKind::Orchestrator);
+        let _ = issue.set_kind(IssueKind::Orchestrator, true);
         app.project_mut().issues.push(issue);
 
         let ctx = app.action_context();
@@ -4782,7 +4891,7 @@ mod tests {
             status_name: "Started".into(),
         }];
         let mut issue = test_issue_titled("bork-1", "Orchestrate", Column::Todo);
-        let _ = issue.set_kind(IssueKind::Orchestrator);
+        let _ = issue.set_kind(IssueKind::Orchestrator, true);
         app.project_mut().issues.push(issue);
 
         let ctx = app.action_context();
@@ -4888,6 +4997,95 @@ mod tests {
         let dialog = app.dialog_mut().unwrap();
         dialog.focused = DialogField::Agent;
         ctx
+    }
+
+    /// Save the open edit dialog as `kind` and return the result of the
+    /// thread that tells the agent.
+    fn save_dialog_with_kind(app: &mut App, ctx: &ActionContext, kind: IssueKind) -> ActionResult {
+        app.dialog_mut().unwrap().kind = kind;
+        let (action_tx, action_rx) = mpsc::channel();
+        let ch = ActionChannels {
+            action_tx: &action_tx,
+            ..test_channels()
+        };
+        handle_action(app, Action::DialogSubmit, ctx, &ch);
+        action_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the brief thread reports back")
+    }
+
+    fn app_editing_issue_with_worktree() -> (App, ActionContext) {
+        let mut app = test_app();
+        let mut issue = issue_with_two_sessions();
+        issue.worktree = Some("bork-1-wip".to_string());
+        app.project_mut().issues.push(issue);
+        let ctx = app.action_context();
+        let issue = app.project().issues[0].clone();
+        app.open_edit_dialog(&issue, 0, &ctx);
+        (app, ctx)
+    }
+
+    #[test]
+    fn converting_to_an_orchestrator_keeps_the_session_and_owes_a_brief() {
+        let (mut app, ctx) = app_editing_issue_with_worktree();
+
+        let result = save_dialog_with_kind(&mut app, &ctx, IssueKind::Orchestrator);
+
+        let issue = &app.project().issues[0];
+        assert_eq!(issue.kind, IssueKind::Orchestrator);
+        assert_eq!(issue.current_session_id(), Some("ses_old"));
+        assert!(app.session_resets.is_empty(), "no session kill was started");
+        // No session is live in the test tmux server, so the brief waits
+        // for the next launch.
+        assert!(result.kind_brief_delivered.is_none());
+        assert!(issue.kind_brief_pending);
+        // The git poller never reported on the worktree, so it stays.
+        assert_eq!(issue.worktree.as_deref(), Some("bork-1-wip"));
+    }
+
+    #[test]
+    fn converting_to_an_orchestrator_unlinks_a_clean_worktree() {
+        let (mut app, ctx) = app_editing_issue_with_worktree();
+        app.project_mut()
+            .live
+            .worktree_statuses
+            .insert("bork-1-wip".to_string(), WorktreeStatus::default());
+
+        save_dialog_with_kind(&mut app, &ctx, IssueKind::Orchestrator);
+
+        assert!(app.project().issues[0].worktree.is_none());
+    }
+
+    #[test]
+    fn converting_to_an_orchestrator_keeps_a_worktree_with_uncommitted_changes() {
+        let (mut app, ctx) = app_editing_issue_with_worktree();
+        app.project_mut().live.worktree_statuses.insert(
+            "bork-1-wip".to_string(),
+            WorktreeStatus {
+                staged: 0,
+                unstaged: 2,
+            },
+        );
+
+        save_dialog_with_kind(&mut app, &ctx, IssueKind::Orchestrator);
+
+        assert_eq!(
+            app.project().issues[0].worktree.as_deref(),
+            Some("bork-1-wip")
+        );
+    }
+
+    #[test]
+    fn a_delivered_brief_is_no_longer_owed() {
+        let mut app = test_app();
+        let mut issue = issue_with_two_sessions();
+        let _ = issue.set_kind(IssueKind::Orchestrator, true);
+        app.project_mut().issues.push(issue);
+        let key = LaunchKey::new(&app.project().id(), "bork-1");
+
+        finish_kind_brief(&mut app, &key);
+
+        assert!(!app.project().issues[0].kind_brief_pending);
     }
 
     fn issue_with_two_sessions() -> Issue {

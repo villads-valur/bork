@@ -485,7 +485,7 @@ fn delete_tree(path: &Path) -> std::io::Result<()> {
 }
 
 /// The same check `git worktree remove` makes.
-fn uncommitted_changes(worktree_path: &Path) -> Result<bool, String> {
+pub(crate) fn uncommitted_changes(worktree_path: &Path) -> Result<bool, String> {
     git_stdout(
         worktree_path,
         &["status", "--porcelain", "--ignore-submodules=none"],

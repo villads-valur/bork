@@ -1751,6 +1751,7 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
             session,
         } => {
             let attaching = session.is_some();
+            let kind_given = kind.is_some();
             let issue = ops::update_issue(
                 &project_root,
                 &id,
@@ -1771,6 +1772,17 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
                     "Attached {} session {sid}; the next launch resumes it",
                     issue.agent_kind
                 );
+            }
+            if kind_given && issue.kind_brief_pending {
+                match ops::tell_agent_of_kind_change(&project_root, &issue) {
+                    Ok(true) => println!("Told the running agent about its new role"),
+                    Ok(false) => {
+                        println!("The agent is told about its new role on its next launch")
+                    }
+                    Err(e) => eprintln!(
+                        "warning: could not tell the running agent about its new role: {e}"
+                    ),
+                }
             }
             Ok(())
         }
@@ -3247,6 +3259,9 @@ impl Tui {
         app.show_message(result.message, result.message_kind);
         if let Some(reset) = result.session_reset {
             handler::finish_session_reset(app, reset);
+        }
+        if let Some(key) = &result.kind_brief_delivered {
+            handler::finish_kind_brief(app, key);
         }
 
         if let Some((project_id, outcome)) = result.prune_outcome {
