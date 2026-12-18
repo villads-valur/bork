@@ -374,6 +374,7 @@ mod tests {
             status,
             activity: Some("Bash".into()),
             updated_at: 0,
+            ..Default::default()
         };
         let statuses = &mut app.project_mut().live.agent_statuses;
         statuses.insert(

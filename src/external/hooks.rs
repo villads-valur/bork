@@ -9,118 +9,68 @@ const OPENCODE_PLUGIN: &str = include_str!("../../plugins/bork-status.ts");
 
 const PI_EXTENSION: &str = include_str!("../../plugins/bork-status-pi.ts");
 
-const CLAUDE_HOOKS: &str = r#"{
-  "UserPromptSubmit": [
-    {
-      "hooks": [
-        {
-          "type": "command",
-          "command": "cat > /dev/null; { [ -n \"$BORK_STATUS_DIR\" ] && [ -n \"$BORK_SESSION\" ] && printf '{\"status\":\"Busy\",\"updated_at\":%s}' \"$(date +%s)000\" > \"$BORK_STATUS_DIR/$BORK_SESSION.json\"; } || true"
-        }
-      ]
-    }
-  ],
-  "PreToolUse": [
-    {
-      "matcher": "*",
-      "hooks": [
-        {
-          "type": "command",
-          "command": "TOOL=$(cat | grep -o '\"tool_name\":\"[^\"]*\"' | head -1 | cut -d'\"' -f4); case \"$TOOL\" in ExitPlanMode) S=WaitingApproval;; AskUserQuestion) S=WaitingInput;; *) S=Busy;; esac; { [ -n \"$BORK_STATUS_DIR\" ] && [ -n \"$BORK_SESSION\" ] && printf '{\"status\":\"%s\",\"activity\":\"%s\",\"updated_at\":%s}' \"$S\" \"$TOOL\" \"$(date +%s)000\" > \"$BORK_STATUS_DIR/$BORK_SESSION.json\"; } || true"
-        }
-      ]
-    }
-  ],
-  "PostToolUse": [
-    {
-      "matcher": "AskUserQuestion|ExitPlanMode",
-      "hooks": [
-        {
-          "type": "command",
-          "command": "cat > /dev/null; { [ -n \"$BORK_STATUS_DIR\" ] && [ -n \"$BORK_SESSION\" ] && printf '{\"status\":\"Busy\",\"updated_at\":%s}' \"$(date +%s)000\" > \"$BORK_STATUS_DIR/$BORK_SESSION.json\"; } || true"
-        }
-      ]
-    }
-  ],
-  "Stop": [
-    {
-      "hooks": [
-        {
-          "type": "command",
-          "command": "cat > /dev/null; { [ -n \"$BORK_STATUS_DIR\" ] && [ -n \"$BORK_SESSION\" ] && printf '{\"status\":\"Idle\",\"updated_at\":%s}' \"$(date +%s)000\" > \"$BORK_STATUS_DIR/$BORK_SESSION.json\"; } || true"
-        }
-      ]
-    }
-  ],
-  "Notification": [
-    {
-      "hooks": [
-        {
-          "type": "command",
-          "command": "KIND=$(cat | grep -o '\"notification_type\":\"[^\"]*\"' | head -1 | cut -d'\"' -f4); case \"$KIND\" in idle_prompt) S=Idle;; elicitation_dialog|elicitation_url_dialog|agent_needs_input) S=WaitingInput;; *) S=;; esac; { [ -n \"$S\" ] && [ -n \"$BORK_STATUS_DIR\" ] && [ -n \"$BORK_SESSION\" ] && printf '{\"status\":\"%s\",\"activity\":\"%s\",\"updated_at\":%s}' \"$S\" \"$KIND\" \"$(date +%s)000\" > \"$BORK_STATUS_DIR/$BORK_SESSION.json\"; } || true"
-        }
-      ]
-    }
-  ],
-  "PermissionRequest": [
-    {
-      "hooks": [
-        {
-          "type": "command",
-          "command": "cat > /dev/null; { [ -n \"$BORK_STATUS_DIR\" ] && [ -n \"$BORK_SESSION\" ] && printf '{\"status\":\"WaitingPermission\",\"updated_at\":%s}' \"$(date +%s)000\" > \"$BORK_STATUS_DIR/$BORK_SESSION.json\"; } || true"
-        }
-      ]
-    }
-  ]
-}"#;
+/// The command every Claude Code and Codex hook runs. `bork agent-hook`
+/// (`agent_hook.rs`) reads the payload and writes the status file, so the
+/// status logic ships with the binary instead of living in settings files.
+/// Outside a bork session it only drains stdin. It names `BORK_STATUS_DIR`,
+/// which is how `is_bork_hook` recognises it. `BORK_BIN` points it at
+/// another build.
+fn hook_command(agent: &str) -> String {
+    format!(
+        "if [ -n \"$BORK_STATUS_DIR\" ] && [ -n \"$BORK_SESSION\" ]; then \
+         \"${{BORK_BIN:-bork}}\" agent-hook {agent} >/dev/null 2>&1; \
+         else cat >/dev/null; fi; true"
+    )
+}
 
-// Codex hooks have fewer lifecycle events than Claude (no PermissionRequest or
-// Notification), so WaitingPermission/WaitingInput statuses are unavailable.
-const CODEX_HOOKS: &str = r#"{
-  "hooks": {
-    "SessionStart": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "cat > /dev/null; { [ -n \"$BORK_STATUS_DIR\" ] && [ -n \"$BORK_SESSION\" ] && printf '{\"status\":\"Idle\",\"updated_at\":%s}' \"$(date +%s)000\" > \"$BORK_STATUS_DIR/$BORK_SESSION.json\"; } || true"
-          }
-        ]
-      }
-    ],
-    "UserPromptSubmit": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "cat > /dev/null; { [ -n \"$BORK_STATUS_DIR\" ] && [ -n \"$BORK_SESSION\" ] && printf '{\"status\":\"Busy\",\"updated_at\":%s}' \"$(date +%s)000\" > \"$BORK_STATUS_DIR/$BORK_SESSION.json\"; } || true"
-          }
-        ]
-      }
-    ],
-    "PreToolUse": [
-      {
-        "matcher": "Bash",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "cat > /dev/null; { [ -n \"$BORK_STATUS_DIR\" ] && [ -n \"$BORK_SESSION\" ] && printf '{\"status\":\"Busy\",\"activity\":\"Bash\",\"updated_at\":%s}' \"$(date +%s)000\" > \"$BORK_STATUS_DIR/$BORK_SESSION.json\"; } || true"
-          }
-        ]
-      }
-    ],
-    "Stop": [
-      {
-        "hooks": [
-          {
-            "type": "command",
-            "command": "cat > /dev/null; { [ -n \"$BORK_STATUS_DIR\" ] && [ -n \"$BORK_SESSION\" ] && printf '{\"status\":\"Idle\",\"updated_at\":%s}' \"$(date +%s)000\" > \"$BORK_STATUS_DIR/$BORK_SESSION.json\"; } || true"
-          }
-        ]
-      }
-    ]
-  }
-}"#;
+/// One hook entry per event, each with an optional tool matcher.
+fn hook_entries(
+    agent: &str,
+    events: &[(&str, Option<&str>)],
+) -> serde_json::Map<String, serde_json::Value> {
+    events
+        .iter()
+        .map(|(event, matcher)| {
+            let mut entry = serde_json::json!({
+                "hooks": [{"type": "command", "command": hook_command(agent)}]
+            });
+            if let Some(matcher) = matcher {
+                entry["matcher"] = serde_json::json!(matcher);
+            }
+            (event.to_string(), serde_json::json!([entry]))
+        })
+        .collect()
+}
+
+fn claude_hooks() -> serde_json::Map<String, serde_json::Value> {
+    hook_entries(
+        "claude",
+        &[
+            ("UserPromptSubmit", None),
+            ("PreToolUse", Some("*")),
+            ("PostToolUse", Some("*")),
+            ("Stop", None),
+            ("Notification", None),
+            ("PermissionRequest", None),
+        ],
+    )
+}
+
+/// Codex has no Notification event, so only a permission prompt shows as
+/// waiting; a question in its reply shows as an unread reply instead.
+fn codex_hooks() -> serde_json::Map<String, serde_json::Value> {
+    hook_entries(
+        "codex",
+        &[
+            ("SessionStart", None),
+            ("UserPromptSubmit", None),
+            ("PreToolUse", Some("Bash")),
+            ("PermissionRequest", None),
+            ("PostToolUse", None),
+            ("Stop", None),
+        ],
+    )
+}
 
 /// Install bork hooks for every registered agent that ships them.
 /// Also deploys agent skills if run from within a bork project, and the
@@ -403,29 +353,11 @@ fn remove_hooks_from_file(path: &Path) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// Parse the hooks map from a hook constant, optionally nested under a key.
-fn parse_hook_entries(
-    json_str: &str,
-    nested_key: Option<&str>,
-) -> serde_json::Map<String, serde_json::Value> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) else {
-        return serde_json::Map::new();
-    };
-    let target = match nested_key {
-        Some(key) => value.get(key).cloned().unwrap_or(serde_json::json!({})),
-        None => value,
-    };
-    target
-        .as_object()
-        .cloned()
-        .unwrap_or_else(serde_json::Map::new)
-}
-
 // --- Claude hooks ---
 
 pub(crate) fn install_claude_hooks() -> anyhow::Result<()> {
     let path = claude_settings_path()?;
-    let expected = parse_hook_entries(CLAUDE_HOOKS, None);
+    let expected = claude_hooks();
 
     if path.exists() && json_hooks_already_installed(&path, &expected) {
         println!("  Claude Code hooks already installed (skipped)");
@@ -453,7 +385,7 @@ pub(crate) fn install_codex_hooks() -> anyhow::Result<()> {
     ensure_codex_hooks_feature_enabled()?;
 
     let path = codex_hooks_path()?;
-    let expected = parse_hook_entries(CODEX_HOOKS, Some("hooks"));
+    let expected = codex_hooks();
 
     if path.exists() && json_hooks_already_installed(&path, &expected) {
         println!("  Codex hooks already installed (skipped)");
@@ -551,14 +483,14 @@ mod tests {
     // --- json_hooks_already_installed ---
 
     fn claude_hook_entries() -> serde_json::Map<String, serde_json::Value> {
-        parse_hook_entries(CLAUDE_HOOKS, None)
+        claude_hooks()
     }
 
     #[test]
     fn hooks_installed_detects_full_match() {
         let tmp = std::env::temp_dir().join("bork-test-hooks-installed.json");
         let settings = json!({
-            "hooks": serde_json::from_str::<serde_json::Value>(CLAUDE_HOOKS).unwrap()
+            "hooks": claude_hooks()
         });
         std::fs::write(&tmp, serde_json::to_string(&settings).unwrap()).unwrap();
         assert!(json_hooks_already_installed(&tmp, &claude_hook_entries()));
@@ -641,103 +573,65 @@ mod tests {
         assert!(count > 0, "expected at least one hook command");
     }
 
-    /// Runs every Claude hook for `event_name` whose matcher covers `tool`
-    /// (a regex in Claude; plain alternation here), feeding `stdin`, and
-    /// returns the status file it leaves behind.
-    fn run_claude_hook(event_name: &str, tool: &str, stdin: &str) -> Option<serde_json::Value> {
+    // What each event does to the status is tested in `agent_hook.rs`.
+
+    #[test]
+    fn every_hook_is_recognised_as_borks_so_install_replaces_it() {
+        for events in [claude_hooks(), codex_hooks()] {
+            for (event, entries) in events {
+                for entry in entries.as_array().unwrap() {
+                    assert!(is_bork_hook(entry), "{event}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn both_agents_report_permission_prompts_and_finished_turns() {
+        for events in [claude_hooks(), codex_hooks()] {
+            for event in [
+                "PermissionRequest",
+                "PostToolUse",
+                "Stop",
+                "UserPromptSubmit",
+            ] {
+                assert!(events.contains_key(event), "{event}");
+            }
+        }
+    }
+
+    #[test]
+    fn installing_over_the_old_shell_hooks_replaces_them() {
         let dir = tempfile::tempdir().unwrap();
-        let events = parse_hook_entries(CLAUDE_HOOKS, None);
-        for entry in events[event_name].as_array().unwrap() {
-            let matcher = entry.get("matcher").and_then(|v| v.as_str()).unwrap_or("*");
-            if matcher != "*" && !matcher.split('|').any(|name| name == tool) {
-                continue;
-            }
-            for hook in entry["hooks"].as_array().unwrap() {
-                let mut child = std::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(hook["command"].as_str().unwrap())
-                    .env("BORK_STATUS_DIR", dir.path())
-                    .env("BORK_SESSION", "bork-bork-1")
-                    .stdin(std::process::Stdio::piped())
-                    .spawn()
-                    .unwrap();
-                use std::io::Write;
-                child
-                    .stdin
-                    .take()
-                    .unwrap()
-                    .write_all(stdin.as_bytes())
-                    .unwrap();
-                assert!(child.wait().unwrap().success());
-            }
-        }
-        let written = fs::read_to_string(dir.path().join("bork-bork-1.json")).ok()?;
-        Some(serde_json::from_str(&written).unwrap())
-    }
+        let path = dir.path().join("settings.json");
+        let old = json!({"hooks": {"Stop": [
+            {"hooks": [{"type": "command", "command": "printf x > \"$BORK_STATUS_DIR/$BORK_SESSION.json\""}]},
+            {"hooks": [{"type": "command", "command": "echo mine"}]},
+        ]}});
+        fs::write(&path, old.to_string()).unwrap();
 
-    fn tool_input(tool: &str) -> String {
-        format!(r#"{{"hook_event_name":"PreToolUse","tool_name":"{tool}","tool_input":{{}}}}"#)
-    }
+        merge_hooks_into_file(&path, &claude_hooks()).unwrap();
 
-    #[test]
-    fn claude_waits_on_you_while_a_plan_or_question_is_open() {
-        for (tool, expected) in [
-            ("ExitPlanMode", "WaitingApproval"),
-            ("AskUserQuestion", "WaitingInput"),
-            ("Bash", "Busy"),
-        ] {
-            let status = run_claude_hook("PreToolUse", tool, &tool_input(tool)).unwrap();
-            assert_eq!(status["status"], expected, "{tool}");
-            assert_eq!(status["activity"], tool, "{tool}");
-        }
-    }
-
-    #[test]
-    fn claude_notifications_only_report_idle_or_a_real_question() {
-        for (kind, expected) in [
-            // Claude finished about a minute ago. Also clears a plan or
-            // question you dismissed with Esc, which fires no other hook.
-            ("idle_prompt", Some("Idle")),
-            ("elicitation_dialog", Some("WaitingInput")),
-            ("agent_needs_input", Some("WaitingInput")),
-            // PermissionRequest already wrote the blocked status; leave it.
-            ("permission_prompt", None),
-            ("auth_success", None),
-        ] {
-            let stdin = format!(
-                r#"{{"hook_event_name":"Notification","message":"m","notification_type":"{kind}"}}"#
-            );
-            let status = run_claude_hook("Notification", "", &stdin);
-            assert_eq!(
-                status.as_ref().and_then(|s| s["status"].as_str()),
-                expected,
-                "{kind}"
-            );
-            // bork treats a waiting status without an activity as left by
-            // the old hooks, so the prompt has to be named.
-            if expected.is_some() {
-                assert_eq!(status.unwrap()["activity"], kind, "{kind}");
-            }
-        }
-    }
-
-    #[test]
-    fn claude_is_busy_again_once_you_answer_a_plan_or_question() {
-        // PostToolUse fires after you approve the plan or answer the
-        // question, so the agent is working again, not waiting on you.
-        for tool in ["ExitPlanMode", "AskUserQuestion"] {
-            let status = run_claude_hook("PostToolUse", tool, &tool_input(tool)).unwrap();
-            assert_eq!(status["status"], "Busy", "{tool}");
-        }
+        let settings: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let commands: Vec<&str> = settings["hooks"]["Stop"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["hooks"][0]["command"].as_str().unwrap())
+            .collect();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0], "echo mine");
+        assert!(commands[1].contains("agent-hook claude"));
     }
 
     #[test]
     fn claude_hooks_exit_zero_when_bork_env_unset() {
-        assert_all_hooks_exit_zero_without_env(&parse_hook_entries(CLAUDE_HOOKS, None));
+        assert_all_hooks_exit_zero_without_env(&claude_hooks());
     }
 
     #[test]
     fn codex_hooks_exit_zero_when_bork_env_unset() {
-        assert_all_hooks_exit_zero_without_env(&parse_hook_entries(CODEX_HOOKS, Some("hooks")));
+        assert_all_hooks_exit_zero_without_env(&codex_hooks());
     }
 }

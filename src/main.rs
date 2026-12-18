@@ -678,6 +678,14 @@ enum Command {
     /// Remove agent status hooks
     Uninstall,
 
+    /// Record an agent's status from a hook payload on stdin (run by the
+    /// installed Claude Code and Codex hooks)
+    #[command(hide = true)]
+    AgentHook {
+        /// The agent whose hook is reporting: claude or codex
+        agent: String,
+    },
+
     /// Create a git worktree and register it with bork
     Worktree {
         /// Issue ID (e.g. bork-14)
@@ -1160,6 +1168,10 @@ fn main() -> anyhow::Result<()> {
         }) => init::run_init(&repo, directory.as_deref(), agent, None),
         Some(Command::Install) => external::hooks::install(),
         Some(Command::Uninstall) => external::hooks::uninstall(),
+        Some(Command::AgentHook { agent }) => {
+            external::agent_hook::run(&agent);
+            Ok(())
+        }
         Some(Command::Worktree {
             issue_id,
             slug,

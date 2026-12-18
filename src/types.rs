@@ -227,8 +227,9 @@ impl fmt::Display for IssueKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AgentStatus {
+    #[default]
     Stopped,
     Idle,
     Busy,
@@ -264,11 +265,21 @@ impl fmt::Display for AgentStatus {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AgentStatusInfo {
     pub status: AgentStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,
+    /// What a waiting agent asks: the question, or the tool call it wants
+    /// approved. One line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// One line of the message that ended the agent's last turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+    /// When that turn ended, in milliseconds like `updated_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replied_at: Option<u64>,
     pub updated_at: u64,
 }
 

@@ -4876,6 +4876,7 @@ mod tests {
                 status,
                 activity: activity.map(str::to_string),
                 updated_at: 0,
+                ..Default::default()
             },
         );
     }
@@ -7294,6 +7295,7 @@ mod tests {
                 status: AgentStatus::Busy,
                 activity: Some("Edit".to_string()),
                 updated_at: 0,
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -7313,6 +7315,7 @@ mod tests {
                 status: AgentStatus::Busy,
                 activity: None,
                 updated_at: 0,
+                ..Default::default()
             },
         );
         assert_eq!(
