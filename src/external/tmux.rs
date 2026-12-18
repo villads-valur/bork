@@ -170,6 +170,34 @@ pub fn list_sessions() -> HashSet<String> {
         .unwrap_or_default()
 }
 
+/// Every session with when it was last looked at, in seconds since the
+/// epoch: `now` while a client is attached, else its last attach (0 when it
+/// never had one).
+pub fn list_sessions_seen(now: u64) -> HashMap<String, u64> {
+    let format = "#{session_name}\t#{session_attached}\t#{session_last_attached}";
+    tmux_stdout(&["list-sessions", "-F", format])
+        .map(|stdout| parse_sessions_seen(&stdout, now))
+        .unwrap_or_default()
+}
+
+fn parse_sessions_seen(stdout: &str, now: u64) -> HashMap<String, u64> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let name = fields.next().filter(|name| !name.is_empty())?;
+            let attached = fields.next().is_some_and(|clients| clients.trim() != "0");
+            let last_attached = fields.next().and_then(|at| at.trim().parse().ok());
+            let seen = if attached {
+                now
+            } else {
+                last_attached.unwrap_or(0)
+            };
+            Some((name.to_string(), seen))
+        })
+        .collect()
+}
+
 pub fn create_session(name: &str, cwd: &Path) -> Result<(), AppError> {
     create_session_with_env(name, cwd, &[])
 }
@@ -661,6 +689,21 @@ impl Drop for KillOnDrop<'_> {
 mod tests {
     use super::*;
     use crate::test_support::wait_until;
+
+    #[test]
+    fn a_session_was_last_seen_now_while_attached_else_at_its_last_attach() {
+        let stdout = "bork-bork-1\t1\t100\nbork-bork-2\t0\t200\nbork-bork-3\t0\t\n\n";
+
+        assert_eq!(
+            parse_sessions_seen(stdout, 900),
+            HashMap::from([
+                ("bork-bork-1".to_string(), 900),
+                ("bork-bork-2".to_string(), 200),
+                // Created detached and never opened.
+                ("bork-bork-3".to_string(), 0),
+            ])
+        );
+    }
 
     #[test]
     fn the_popup_title_names_the_way_back_only_where_ctrl_q_is_bound() {

@@ -4,7 +4,7 @@
 //! tmux-only behaviour, like the `bork-tui` wrapper session and popups, stays
 //! in `tmux` and isn't exposed here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::error::AppError;
@@ -95,6 +95,32 @@ pub fn list_sessions() -> HashSet<String> {
     match backend() {
         Backend::Tmux => tmux::list_sessions(),
         Backend::Rex => rex::list_sessions(),
+    }
+}
+
+/// One poll of the live sessions.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SessionPoll {
+    pub names: HashSet<String>,
+    /// When you last looked at each session, in seconds since the epoch.
+    /// Empty under Rex, which doesn't report it, so nothing there ever
+    /// counts as unread.
+    pub seen: HashMap<String, u64>,
+}
+
+pub fn poll_sessions() -> SessionPoll {
+    match backend() {
+        Backend::Tmux => {
+            let seen = tmux::list_sessions_seen(crate::clock::unix_now());
+            SessionPoll {
+                names: seen.keys().cloned().collect(),
+                seen,
+            }
+        }
+        Backend::Rex => SessionPoll {
+            names: rex::list_sessions(),
+            seen: HashMap::new(),
+        },
     }
 }
 

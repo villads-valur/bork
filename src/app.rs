@@ -133,6 +133,9 @@ impl BoardCursor {
 pub struct LiveState {
     pub active_sessions: HashSet<String>,
     pub agent_statuses: HashMap<String, AgentStatusInfo>,
+    /// When you last looked at each live session, in seconds since the
+    /// epoch (`Project::apply_sessions_seen`). Kept in memory only.
+    pub session_seen: HashMap<String, u64>,
     pub listening_ports: HashMap<String, Vec<u16>>,
     pub worktree_statuses: HashMap<String, WorktreeStatus>,
     pub worktree_branches: HashMap<String, String>,
@@ -1356,9 +1359,10 @@ impl Project {
 
     fn agent_attention(&self, issue: &Issue) -> Option<Attention> {
         match self.resolved_agent_status(issue) {
-            AgentStatus::WaitingPermission
-            | AgentStatus::WaitingApproval
-            | AgentStatus::WaitingInput => Some(Attention::AgentBlocked),
+            AgentStatus::WaitingInput => Some(Attention::AgentQuestion),
+            AgentStatus::WaitingPermission | AgentStatus::WaitingApproval => {
+                Some(Attention::AgentApproval)
+            }
             AgentStatus::Error => Some(Attention::AgentError),
             _ => None,
         }
@@ -2087,6 +2091,70 @@ impl Project {
         }
         self.live.active_sessions = sessions.clone();
         true
+    }
+
+    /// Takes in when each session was last looked at. A time only moves
+    /// forward, so a reply read while attached stays read after you leave.
+    /// Returns whether a reply went from unread to read.
+    pub fn apply_sessions_seen(&mut self, seen: &HashMap<String, u64>) -> bool {
+        let live = &mut self.live;
+        live.session_seen.retain(|name, _| seen.contains_key(name));
+        let mut read_a_reply = false;
+        for (name, &at) in seen {
+            let known = live.session_seen.get(name).copied();
+            if known.is_some_and(|known| known >= at) {
+                continue;
+            }
+            let replied = live
+                .agent_statuses
+                .get(name)
+                .and_then(|info| info.replied_at)
+                .map(|ms| ms / 1000);
+            read_a_reply |= replied
+                .is_some_and(|replied| known.is_none_or(|known| replied > known) && replied <= at);
+            live.session_seen.insert(name.clone(), at);
+        }
+        read_a_reply
+    }
+
+    /// The reply an idle agent left since you last looked at its session,
+    /// or `None` when there is none or you've seen it. Not a reason the card
+    /// needs you: the agent is done, not blocked. Done cards never count.
+    pub fn unread_reply(&self, issue: &Issue) -> Option<&str> {
+        if issue.column == Column::Done || self.resolved_agent_status(issue) != AgentStatus::Idle {
+            return None;
+        }
+        let session = issue.session_name(&self.config.project_name);
+        let info = self.live.agent_statuses.get(&session)?;
+        let replied = info.replied_at? / 1000;
+        let seen = *self.live.session_seen.get(&session)?;
+        if replied <= seen {
+            return None;
+        }
+        info.reply.as_deref()
+    }
+
+    pub fn unread_count(&self) -> usize {
+        self.issues
+            .iter()
+            .filter(|issue| self.unread_reply(issue).is_some())
+            .count()
+    }
+
+    /// What a waiting agent asks: its question, or the tool call it wants
+    /// approved.
+    pub fn agent_prompt(&self, issue: &Issue) -> Option<&str> {
+        let waiting = matches!(
+            self.resolved_agent_status(issue),
+            AgentStatus::WaitingInput
+                | AgentStatus::WaitingPermission
+                | AgentStatus::WaitingApproval
+        );
+        if !waiting {
+            return None;
+        }
+        let session = issue.session_name(&self.config.project_name);
+        self.live.agent_statuses.get(&session)?.prompt.as_deref()
     }
 
     pub fn can_browse_github(&self) -> bool {
@@ -3633,6 +3701,15 @@ impl App {
             .sum()
     }
 
+    /// Unread agent replies across the visible swimlanes.
+    pub fn visible_unread_count(&self) -> usize {
+        self.visible_swimlanes()
+            .iter()
+            .filter_map(|id| self.find_project(id))
+            .map(|project| project.unread_count())
+            .sum()
+    }
+
     pub fn attention_filter_active(&self) -> bool {
         self.visible_swimlanes().iter().any(|id| {
             self.find_project(id)
@@ -3950,7 +4027,7 @@ mod tests {
         app.project_mut().live.user_prs = vec![own_pr_in_queue(MergeQueueState::Failed)];
         set_agent_status(&mut app, "bork-bork-1", AgentStatus::WaitingPermission);
 
-        assert_eq!(attention_of(&app), Some(Attention::AgentBlocked));
+        assert_eq!(attention_of(&app), Some(Attention::AgentApproval));
     }
 
     #[test]
@@ -4910,15 +4987,15 @@ mod tests {
             None,
         );
 
-        assert_eq!(attention_of(&app), Some(Attention::AgentBlocked));
+        assert_eq!(attention_of(&app), Some(Attention::AgentApproval));
     }
 
     #[test]
     fn an_agent_blocked_on_you_needs_you_and_passes_the_filter() {
-        for status in [
-            AgentStatus::WaitingPermission,
-            AgentStatus::WaitingApproval,
-            AgentStatus::WaitingInput,
+        for (status, expected) in [
+            (AgentStatus::WaitingPermission, Attention::AgentApproval),
+            (AgentStatus::WaitingApproval, Attention::AgentApproval),
+            (AgentStatus::WaitingInput, Attention::AgentQuestion),
         ] {
             let mut app = test_app(vec![
                 test_issue("bork-1", Column::InProgress),
@@ -4930,11 +5007,7 @@ mod tests {
 
             let visible = app.project().issues_in_column(Column::InProgress);
 
-            assert_eq!(
-                attention_of(&app),
-                Some(Attention::AgentBlocked),
-                "{status}"
-            );
+            assert_eq!(attention_of(&app), Some(expected), "{status}");
             assert_eq!(app.project().attention_count(), 1, "{status}");
             assert_eq!(visible.len(), 1, "{status}");
             assert_eq!(visible[0].1.id, "bork-1", "{status}");
@@ -4975,7 +5048,126 @@ mod tests {
         app.project_mut().live.user_prs = vec![test_pr(7, "feature")];
         set_agent_status(&mut app, "bork-bork-1", AgentStatus::WaitingPermission);
 
-        assert_eq!(attention_of(&app), Some(Attention::AgentBlocked));
+        assert_eq!(attention_of(&app), Some(Attention::AgentApproval));
+    }
+
+    /// An agent on bork-1 that finished its turn at `replied_at` seconds.
+    fn app_with_reply(column: Column, replied_at: u64) -> App {
+        let mut app = test_app(vec![test_issue("bork-1", column)]);
+        let live = &mut app.project_mut().live;
+        live.active_sessions.insert("bork-bork-1".to_string());
+        live.agent_statuses.insert(
+            "bork-bork-1".to_string(),
+            AgentStatusInfo {
+                status: AgentStatus::Idle,
+                reply: Some("Should I open a PR?".to_string()),
+                replied_at: Some(replied_at * 1000),
+                updated_at: replied_at * 1000,
+                ..Default::default()
+            },
+        );
+        app
+    }
+
+    fn seen_at(app: &mut App, at: u64) -> bool {
+        app.project_mut()
+            .apply_sessions_seen(&HashMap::from([("bork-bork-1".to_string(), at)]))
+    }
+
+    fn unread_reply(app: &App) -> Option<&str> {
+        app.project().unread_reply(&app.project().issues[0])
+    }
+
+    #[test]
+    fn a_reply_is_unread_until_you_look_at_the_session() {
+        let mut app = app_with_reply(Column::InProgress, 100);
+
+        seen_at(&mut app, 90);
+        assert_eq!(unread_reply(&app), Some("Should I open a PR?"));
+        assert_eq!(app.project().unread_count(), 1);
+        // Unread is not a reason the card needs you.
+        assert_eq!(app.project().attention_count(), 0);
+
+        assert!(seen_at(&mut app, 100), "reading it should redraw");
+        assert_eq!(unread_reply(&app), None);
+        assert_eq!(app.project().unread_count(), 0);
+    }
+
+    #[test]
+    fn a_reply_read_while_attached_stays_read_after_you_leave() {
+        let mut app = app_with_reply(Column::InProgress, 100);
+        // Attached when the turn ended: the poll reports "now".
+        seen_at(&mut app, 120);
+        // Detached: tmux reports when you attached, before the reply.
+        assert!(!seen_at(&mut app, 80));
+
+        assert_eq!(unread_reply(&app), None);
+    }
+
+    #[test]
+    fn a_reply_is_never_unread_when_the_last_look_is_unknown() {
+        // Rex doesn't report when a session was last looked at.
+        let mut app = app_with_reply(Column::InProgress, 100);
+        app.project_mut().apply_sessions_seen(&HashMap::new());
+
+        assert_eq!(unread_reply(&app), None);
+    }
+
+    #[test]
+    fn done_cards_and_working_agents_have_no_unread_reply() {
+        let mut done = app_with_reply(Column::Done, 100);
+        seen_at(&mut done, 0);
+        assert_eq!(unread_reply(&done), None);
+
+        let mut busy = app_with_reply(Column::InProgress, 100);
+        seen_at(&mut busy, 0);
+        busy.project_mut()
+            .live
+            .agent_statuses
+            .get_mut("bork-bork-1")
+            .unwrap()
+            .status = AgentStatus::Busy;
+        assert_eq!(unread_reply(&busy), None);
+    }
+
+    #[test]
+    fn a_closed_session_forgets_when_it_was_seen() {
+        let mut app = app_with_reply(Column::InProgress, 100);
+        seen_at(&mut app, 120);
+        app.project_mut().apply_sessions_seen(&HashMap::new());
+
+        assert!(app.project().live.session_seen.is_empty());
+    }
+
+    #[test]
+    fn a_waiting_agent_shows_what_it_asks() {
+        let mut app = test_app(vec![test_issue("bork-1", Column::InProgress)]);
+        set_agent_status_info(
+            &mut app,
+            "bork-bork-1",
+            AgentStatus::WaitingPermission,
+            Some("Bash"),
+        );
+        let info = app
+            .project_mut()
+            .live
+            .agent_statuses
+            .get_mut("bork-bork-1")
+            .unwrap();
+        info.prompt = Some("Bash: rm -rf build".to_string());
+        assert_eq!(
+            app.project().agent_prompt(&app.project().issues[0]),
+            Some("Bash: rm -rf build")
+        );
+
+        // A prompt left in the file once the agent moved on is not shown.
+        app.project_mut()
+            .live
+            .agent_statuses
+            .get_mut("bork-bork-1")
+            .unwrap()
+            .status = AgentStatus::Busy;
+        assert_eq!(app.project().agent_prompt(&app.project().issues[0]), None);
     }
 
     // ================================================================

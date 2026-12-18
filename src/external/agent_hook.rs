@@ -166,8 +166,7 @@ fn permission_subject(input: &Value) -> Option<String> {
 fn reply_line(message: &str) -> Option<String> {
     let lines = || message.lines().map(str::trim).filter(|l| !l.is_empty());
     let line = lines()
-        .filter(|line| line.ends_with('?'))
-        .next_back()
+        .rfind(|line| line.ends_with('?'))
         .or_else(|| lines().next())?;
     one_line(line, MAX_TEXT_CHARS)
 }

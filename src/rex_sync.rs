@@ -266,7 +266,8 @@ fn needs_you_message(project: &Project, issue: &Issue) -> Option<&'static str> {
         Some(Attention::NeedsUpdate) => "PR is behind its base",
         Some(Attention::Blocked) => "PR merge is blocked",
         Some(Attention::Queue(_)) => "PR left the merge queue",
-        Some(Attention::AgentBlocked) => "Agent is waiting for you",
+        Some(Attention::AgentQuestion) => "Agent has a question for you",
+        Some(Attention::AgentApproval) => "Agent is waiting for your approval",
         Some(Attention::AgentError) => "Agent reported an error",
     })
 }
@@ -392,7 +393,7 @@ mod tests {
                 "proj/proj-1".to_string(),
                 (
                     "proj-1 Waits".to_string(),
-                    "Agent is waiting for you".to_string()
+                    "Agent is waiting for your approval".to_string()
                 )
             )])
         );
