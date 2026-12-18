@@ -103,7 +103,7 @@ pub fn attention_badge(attention: Attention) -> (&'static str, Color) {
 
 pub fn agent_status_color(status: &AgentStatus) -> Color {
     match status {
-        AgentStatus::Stopped => Color::Gray,
+        AgentStatus::Stopped | AgentStatus::Exited | AgentStatus::Unknown => Color::Gray,
         AgentStatus::Idle => Color::Blue,
         AgentStatus::Busy => Color::Green,
         AgentStatus::WaitingInput

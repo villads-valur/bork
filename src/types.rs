@@ -237,6 +237,13 @@ pub enum AgentStatus {
     WaitingPermission,
     WaitingApproval,
     Error,
+    /// The session is alive but its agent exited, leaving the pane at its
+    /// shell. Derived by the board, never written by a hook.
+    Exited,
+    /// The session is alive and bork can't tell what its agent is doing: it
+    /// never reported, or it has been Busy without a word for a long time.
+    /// Derived by the board, never written by a hook.
+    Unknown,
 }
 
 impl AgentStatus {
@@ -247,6 +254,8 @@ impl AgentStatus {
             Self::Busy => "●",
             Self::WaitingInput | Self::WaitingPermission | Self::WaitingApproval => "◈",
             Self::Error => "✗",
+            Self::Exited => "◌",
+            Self::Unknown => "?",
         }
     }
 }
@@ -261,6 +270,8 @@ impl fmt::Display for AgentStatus {
             Self::WaitingPermission => write!(f, "needs permission"),
             Self::WaitingApproval => write!(f, "needs approval"),
             Self::Error => write!(f, "error"),
+            Self::Exited => write!(f, "agent exited"),
+            Self::Unknown => write!(f, "unknown"),
         }
     }
 }

@@ -16,6 +16,11 @@ const MESSAGE_TTL: Duration = Duration::from_secs(3);
 /// session that refuses to die is re-reported by the poller every ~2s; without
 /// this cap the cleanup loop would spawn a kill thread indefinitely.
 const MAX_CLEANUP_ATTEMPTS: u32 = 5;
+/// How long a Busy agent may go without a hook before its card says the
+/// status is unknown. Tool calls report as they start and end, so only a
+/// single very long run, or a turn that ended without a stop event, gets
+/// here.
+const BUSY_UNKNOWN_AFTER_SECS: u64 = 30 * 60;
 
 use crate::attention::Attention;
 use crate::config::{AppConfig, AppState, DEFAULT_REVIEW_PROMPT};
@@ -136,6 +141,15 @@ pub struct LiveState {
     /// When you last looked at each live session, in seconds since the
     /// epoch (`Project::apply_sessions_seen`). Kept in memory only.
     pub session_seen: HashMap<String, u64>,
+    /// When each live session was created, in seconds since the epoch. A
+    /// status file older than its session was left by an earlier one. Empty
+    /// under Rex and until the first session poll.
+    pub session_created: HashMap<String, u64>,
+    /// Live sessions whose agent exited, leaving the pane at its shell.
+    pub exited_sessions: HashSet<String>,
+    /// When the sessions were last polled, in seconds since the epoch: the
+    /// clock a Busy status is aged against. 0 until the first poll.
+    pub polled_at: u64,
     pub listening_ports: HashMap<String, Vec<u16>>,
     pub worktree_statuses: HashMap<String, WorktreeStatus>,
     pub worktree_branches: HashMap<String, String>,
@@ -1131,10 +1145,23 @@ impl Project {
         let session_name = issue.session_name(&self.config.project_name);
         let live = &self.live;
 
-        if let Some(info) = live.agent_statuses.get(&session_name) {
-            if !live.active_sessions.contains(&session_name) {
-                return AgentStatus::Stopped;
-            }
+        if !live.active_sessions.contains(&session_name) {
+            return AgentStatus::Stopped;
+        }
+        // The pane is back at its shell, so whatever the agent last
+        // reported is over.
+        if live.exited_sessions.contains(&session_name) {
+            return AgentStatus::Exited;
+        }
+        // A status written before the session existed was left by an
+        // earlier session with the same name.
+        let created = live.session_created.get(&session_name).copied();
+        let reported = live
+            .agent_statuses
+            .get(&session_name)
+            .filter(|info| created.is_none_or(|created| info.updated_at / 1000 >= created));
+
+        if let Some(info) = reported {
             // Claude hooks older than bork 0ad6424 wrote these after you'd
             // already answered (and on every idle reminder), without an
             // activity. Agents keep the hooks they started with, so such
@@ -1146,14 +1173,34 @@ impl Project {
             if legacy_waiting {
                 return AgentStatus::Idle;
             }
+            // Busy with no hook since: the agent may be on a long run, or
+            // its turn ended without a stop event. Don't guess which.
+            let silent_for = live.polled_at.saturating_sub(info.updated_at / 1000);
+            if info.status == AgentStatus::Busy && silent_for >= BUSY_UNKNOWN_AFTER_SECS {
+                return AgentStatus::Unknown;
+            }
             return info.status;
         }
 
-        if live.active_sessions.contains(&session_name) {
-            return AgentStatus::Idle;
+        // A live session that hasn't reported. Where the session's age is
+        // known and the agent has status hooks, that is unknown, not idle.
+        let reports = crate::external::agent::provider(issue.agent_kind).reports_status();
+        if created.is_some() && reports {
+            return AgentStatus::Unknown;
         }
+        AgentStatus::Idle
+    }
 
-        AgentStatus::Stopped
+    /// Whether the card's agent last said it was busy and has been silent
+    /// too long to take its word for it.
+    pub fn agent_busy_is_stale(&self, issue: &Issue) -> bool {
+        let session_name = issue.session_name(&self.config.project_name);
+        self.resolved_agent_status(issue) == AgentStatus::Unknown
+            && self
+                .live
+                .agent_statuses
+                .get(&session_name)
+                .is_some_and(|info| info.status == AgentStatus::Busy)
     }
 
     pub fn resolved_activity<'a>(&'a self, issue: &'a Issue) -> Option<&'a str> {
@@ -2091,6 +2138,28 @@ impl Project {
         }
         self.live.active_sessions = sessions.clone();
         true
+    }
+
+    /// Takes in what a session poll says about the agents: when each session
+    /// was created, which agents have exited and when the poll ran. Returns
+    /// whether any card's agent status changed with it.
+    pub fn apply_session_facts(&mut self, poll: &crate::external::mux::SessionPoll) -> bool {
+        let statuses = |project: &Project| -> Vec<AgentStatus> {
+            project
+                .issues
+                .iter()
+                .map(|issue| project.resolved_agent_status(issue))
+                .collect()
+        };
+        let before = statuses(self);
+        if self.live.session_created != poll.created {
+            self.live.session_created.clone_from(&poll.created);
+        }
+        if self.live.exited_sessions != poll.exited {
+            self.live.exited_sessions.clone_from(&poll.exited);
+        }
+        self.live.polled_at = poll.at;
+        before != statuses(self)
     }
 
     /// Takes in when each session was last looked at. A time only moves
@@ -7528,6 +7597,108 @@ mod tests {
             app.project().resolved_agent_status(&issue),
             AgentStatus::Idle
         );
+    }
+
+    const SESSION: &str = "bork-bork-1";
+
+    /// bork-1 with a live session created at 1000s whose agent last
+    /// reported `status` at `updated_at` seconds.
+    fn app_with_session(status: Option<(AgentStatus, u64)>) -> App {
+        let mut app = test_app(vec![test_issue("bork-1", Column::InProgress)]);
+        let live = &mut app.project_mut().live;
+        live.active_sessions.insert(SESSION.to_string());
+        if let Some((status, updated_at)) = status {
+            live.agent_statuses.insert(
+                SESSION.to_string(),
+                AgentStatusInfo {
+                    status,
+                    activity: Some("Bash".to_string()),
+                    updated_at: updated_at * 1000,
+                    ..Default::default()
+                },
+            );
+        }
+        app
+    }
+
+    fn poll_at(at: u64, exited: bool) -> crate::external::mux::SessionPoll {
+        crate::external::mux::SessionPoll {
+            names: HashSet::from([SESSION.to_string()]),
+            created: HashMap::from([(SESSION.to_string(), 1000)]),
+            exited: exited.then(|| SESSION.to_string()).into_iter().collect(),
+            at,
+            ..Default::default()
+        }
+    }
+
+    fn status_of(app: &App) -> AgentStatus {
+        app.project()
+            .resolved_agent_status(&app.project().issues[0])
+    }
+
+    #[test]
+    fn a_status_left_by_an_earlier_session_is_not_shown() {
+        let mut app = app_with_session(Some((AgentStatus::WaitingPermission, 900)));
+        assert!(app.project_mut().apply_session_facts(&poll_at(1100, false)));
+
+        assert_eq!(status_of(&app), AgentStatus::Unknown);
+        assert_eq!(app.project().attention_count(), 0);
+    }
+
+    #[test]
+    fn a_status_reported_by_this_session_is_shown() {
+        let mut app = app_with_session(Some((AgentStatus::WaitingPermission, 1000)));
+        assert!(!app.project_mut().apply_session_facts(&poll_at(1100, false)));
+
+        assert_eq!(status_of(&app), AgentStatus::WaitingPermission);
+    }
+
+    #[test]
+    fn an_exited_agent_overrides_its_last_status_and_does_not_need_you() {
+        let mut app = app_with_session(Some((AgentStatus::WaitingPermission, 1050)));
+        assert_eq!(app.project().attention_count(), 1);
+
+        assert!(app.project_mut().apply_session_facts(&poll_at(1100, true)));
+
+        assert_eq!(status_of(&app), AgentStatus::Exited);
+        assert_eq!(app.project().attention_count(), 0);
+    }
+
+    #[test]
+    fn a_live_session_that_never_reported_is_unknown() {
+        let mut app = app_with_session(None);
+        app.project_mut().apply_session_facts(&poll_at(1100, false));
+        assert_eq!(status_of(&app), AgentStatus::Unknown);
+
+        // Cursor has no status hooks, so silence says nothing.
+        app.project_mut().issues[0].agent_kind = AgentKind::Cursor;
+        assert_eq!(status_of(&app), AgentStatus::Idle);
+    }
+
+    #[test]
+    fn a_busy_agent_silent_for_half_an_hour_is_unknown_not_idle() {
+        let mut app = app_with_session(Some((AgentStatus::Busy, 2000)));
+        let issue = app.project().issues[0].clone();
+
+        app.project_mut()
+            .apply_session_facts(&poll_at(2000 + 29 * 60, false));
+        assert_eq!(status_of(&app), AgentStatus::Busy);
+        assert!(!app.project().agent_busy_is_stale(&issue));
+
+        assert!(app
+            .project_mut()
+            .apply_session_facts(&poll_at(2000 + 30 * 60, false)));
+        assert_eq!(status_of(&app), AgentStatus::Unknown);
+        assert!(app.project().agent_busy_is_stale(&issue));
+    }
+
+    #[test]
+    fn an_idle_agent_never_goes_unknown_with_age() {
+        let mut app = app_with_session(Some((AgentStatus::Idle, 2000)));
+        app.project_mut()
+            .apply_session_facts(&poll_at(2000 + 86_400, false));
+
+        assert_eq!(status_of(&app), AgentStatus::Idle);
     }
 
     #[test]

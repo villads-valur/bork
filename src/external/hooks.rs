@@ -46,6 +46,7 @@ fn claude_hooks() -> serde_json::Map<String, serde_json::Value> {
     hook_entries(
         "claude",
         &[
+            ("SessionStart", None),
             ("UserPromptSubmit", None),
             ("PreToolUse", Some("*")),
             ("PostToolUse", Some("*")),
@@ -68,6 +69,7 @@ fn codex_hooks() -> serde_json::Map<String, serde_json::Value> {
             ("PermissionRequest", None),
             ("PostToolUse", None),
             ("Stop", None),
+            ("Interrupt", None),
         ],
     )
 }

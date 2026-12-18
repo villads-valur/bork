@@ -3374,6 +3374,7 @@ impl Tui {
             for project in &mut self.app.projects {
                 sessions_changed |= project.apply_session_poll(&poll.names);
                 self.needs_redraw |= project.apply_sessions_seen(&poll.seen);
+                self.needs_redraw |= project.apply_session_facts(&poll);
             }
         }
         self.needs_redraw |= sessions_changed;

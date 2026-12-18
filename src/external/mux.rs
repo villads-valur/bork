@@ -106,20 +106,44 @@ pub struct SessionPoll {
     /// Empty under Rex, which doesn't report it, so nothing there ever
     /// counts as unread.
     pub seen: HashMap<String, u64>,
+    /// When each session was created. Empty under Rex.
+    pub created: HashMap<String, u64>,
+    /// Sessions whose agent has exited, leaving the pane at its shell.
+    /// Empty under Rex.
+    pub exited: HashSet<String>,
+    /// When the poll ran, in seconds since the epoch.
+    pub at: u64,
 }
 
+/// How long a new session may sit at its shell before its agent counts as
+/// exited: the launch command is typed in after the session exists.
+const LAUNCH_GRACE_SECS: u64 = 15;
+
 pub fn poll_sessions() -> SessionPoll {
+    let at = crate::clock::unix_now();
     match backend() {
         Backend::Tmux => {
-            let seen = tmux::list_sessions_seen(crate::clock::unix_now());
+            let times = tmux::list_session_times(at);
+            let exited = tmux::sessions_at_a_shell()
+                .into_iter()
+                .filter(|name| {
+                    times
+                        .get(name)
+                        .is_some_and(|times| times.created + LAUNCH_GRACE_SECS <= at)
+                })
+                .collect();
             SessionPoll {
-                names: seen.keys().cloned().collect(),
-                seen,
+                names: times.keys().cloned().collect(),
+                seen: times.iter().map(|(n, t)| (n.clone(), t.seen)).collect(),
+                created: times.iter().map(|(n, t)| (n.clone(), t.created)).collect(),
+                exited,
+                at,
             }
         }
         Backend::Rex => SessionPoll {
             names: rex::list_sessions(),
-            seen: HashMap::new(),
+            at,
+            ..Default::default()
         },
     }
 }

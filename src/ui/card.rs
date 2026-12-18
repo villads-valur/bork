@@ -216,6 +216,8 @@ fn format_status_line(ctx: &CardContext, max_width: usize) -> Line<'static> {
                     {
                         activity.to_string()
                     }
+                    // It said busy long ago and nothing since.
+                    _ if ctx.project.agent_busy_is_stale(ctx.issue) => "busy?".to_string(),
                     _ => ctx.agent_status.to_string(),
                 };
                 (

@@ -77,7 +77,14 @@ fn status_for(
 
     match text("hook_event_name")? {
         "UserPromptSubmit" => Some(status(AgentStatus::Busy, None)),
-        "SessionStart" if agent == "codex" => Some(status(AgentStatus::Idle, None)),
+        // A started or resumed agent waits for a prompt, and saying so
+        // replaces a status file left by an earlier session. A compaction
+        // restarts the session in the middle of a turn.
+        "SessionStart" if text("source") != Some("compact") => {
+            Some(status(AgentStatus::Idle, None))
+        }
+        // Codex fires no Stop when you interrupt a turn.
+        "Interrupt" if agent == "codex" => Some(status(AgentStatus::Idle, None)),
         "PreToolUse" => Some(match tool {
             "ExitPlanMode" | "AskUserQuestion" => waiting_on(tool, payload, now_ms),
             _ => status(AgentStatus::Busy, Some(tool)),
@@ -371,13 +378,24 @@ mod tests {
     }
 
     #[test]
-    fn only_codex_reports_idle_when_its_session_starts() {
-        let start = json!({"hook_event_name": "SessionStart", "source": "startup"});
-        let codex = status_for("codex", &start, None, NOW).unwrap();
-        assert_eq!(codex.status, AgentStatus::Idle);
-        // Claude resumes a session mid-conversation; its start says nothing
-        // about whether a reply is waiting.
-        assert_eq!(status_for("claude", &start, None, NOW), None);
+    fn a_started_or_resumed_session_is_idle_but_a_compaction_changes_nothing() {
+        for agent in ["claude", "codex"] {
+            for source in ["startup", "resume", "clear"] {
+                let start = json!({"hook_event_name": "SessionStart", "source": source});
+                let status = status_for(agent, &start, None, NOW).unwrap();
+                assert_eq!(status.status, AgentStatus::Idle, "{agent} {source}");
+            }
+            let compact = json!({"hook_event_name": "SessionStart", "source": "compact"});
+            assert_eq!(status_for(agent, &compact, None, NOW), None, "{agent}");
+        }
+    }
+
+    #[test]
+    fn an_interrupted_codex_turn_is_idle() {
+        let interrupt = json!({"hook_event_name": "Interrupt", "turn_id": "t"});
+        let status = status_for("codex", &interrupt, None, NOW).unwrap();
+        assert_eq!(status.status, AgentStatus::Idle);
+        assert_eq!(status.replied_at, None);
     }
 
     #[test]

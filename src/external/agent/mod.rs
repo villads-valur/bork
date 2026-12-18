@@ -86,6 +86,12 @@ pub trait AgentProvider {
     fn uninstall_hooks(&self) -> anyhow::Result<()> {
         Ok(())
     }
+
+    /// Whether this harness reports its status to bork. Without it a live
+    /// session shows as Idle; with it, one that hasn't reported is unknown.
+    fn reports_status(&self) -> bool {
+        true
+    }
 }
 
 /// Everything a provider needs to assemble its launch/resume command, computed
