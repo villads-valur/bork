@@ -30,6 +30,12 @@ pub struct CardFacts<'a> {
     /// For a rolled-up orchestrator card: how many issues it hides and how
     /// many of those need you.
     pub roll_up: Option<(usize, usize)>,
+    /// What a waiting agent asks: its question, or the command to approve.
+    pub agent_prompt: Option<&'a str>,
+    /// An idle agent's last reply, until its session is seen.
+    pub unread_reply: Option<&'a str>,
+    /// The agent said busy long ago and nothing since.
+    pub busy_stale: bool,
 }
 
 /// The card's PRs.
@@ -72,6 +78,9 @@ impl<'a> CardFacts<'a> {
             comments: project.unresolved_comments(issue),
             pruned: pruned_indicator_text(issue),
             roll_up: project.roll_up_summary(issue),
+            agent_prompt: project.agent_prompt(issue),
+            unread_reply: project.unread_reply(issue),
+            busy_stale: project.agent_busy_is_stale(issue),
         }
     }
 }
@@ -422,7 +431,8 @@ mod tests {
                 Some(Need::Broken),
             ),
             (Some(Attention::ReadyToMerge), 0, Some(Need::Ready)),
-            (Some(Attention::AgentBlocked), 0, Some(Need::Waiting)),
+            (Some(Attention::AgentQuestion), 0, Some(Need::Waiting)),
+            (Some(Attention::AgentApproval), 0, Some(Need::Waiting)),
             (
                 Some(Attention::Queue(MergeQueueState::Cancelled)),
                 0,

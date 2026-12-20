@@ -49,6 +49,10 @@ pub struct LaunchReport {
     /// The one-time worktree setup ran, so the issue's `setup_ran` flag must
     /// be saved even if session-id detection failed.
     pub setup_ran: bool,
+    /// The kind the launch ran as, when the issue owed its agent a kind
+    /// brief: the launch started it in that role or resumed it with the
+    /// brief, so unless the kind changed again nothing is owed any more.
+    pub briefed_kind: Option<IssueKind>,
 }
 
 impl LaunchReport {
@@ -58,6 +62,7 @@ impl LaunchReport {
             session: None,
             forget_lost_session: None,
             setup_ran: false,
+            briefed_kind: None,
         }
     }
 }
@@ -88,6 +93,18 @@ pub struct ActionResult {
     pub force_archive_offers: Vec<(ProjectId, String, ForceRequired)>,
     pub lost_sessions: Option<LostSessions>,
     pub session_reset: Option<SessionReset>,
+    /// This issue's live session was told about its new kind.
+    pub kind_brief_delivered: Option<LaunchKey>,
+}
+
+/// An issue whose kind crossed the orchestrator boundary, for the thread
+/// that tells its live session (`send_kind_brief`).
+pub struct KindBrief {
+    key: LaunchKey,
+    issue: Issue,
+    config: crate::config::AppConfig,
+    /// The worktree the change unlinked, for the status bar.
+    unlinked_worktree: Option<String>,
 }
 
 pub struct LostSessions {
@@ -104,23 +121,47 @@ pub struct IssueEdit {
 }
 
 const SESSION_RESETTING: &str = "Session is being reset, try again in a moment";
+const QUIT_PROMPT: &str = "Quit bork? Agent sessions keep running (y/n)";
 
 /// At quit: a reset whose kill already started would otherwise lose its edit.
+/// Returns one line per edit that was dropped anyway, because the kill
+/// failed or didn't finish in time.
 pub fn finish_pending_session_resets(
     app: &mut App,
     action_rx: &mpsc::Receiver<ActionResult>,
     timeout: Duration,
-) {
+) -> Vec<String> {
     let deadline = Instant::now() + timeout;
+    let mut dropped = Vec::new();
     while !app.session_resets.is_empty() {
         let wait = deadline.saturating_duration_since(Instant::now());
         let Ok(result) = action_rx.recv_timeout(wait) else {
-            return;
+            break;
         };
-        if let Some(reset) = result.session_reset {
-            finish_session_reset(app, reset);
+        let Some(reset) = result.session_reset else {
+            continue;
+        };
+        if reset.edit.is_none() {
+            dropped.push(dropped_edit(&reset.key.issue_id, &result.message));
         }
+        finish_session_reset(app, reset);
     }
+    let mut unfinished: Vec<&str> = app
+        .session_resets
+        .iter()
+        .map(|key| key.issue_id.as_str())
+        .collect();
+    unfinished.sort_unstable();
+    dropped.extend(
+        unfinished
+            .into_iter()
+            .map(|issue_id| dropped_edit(issue_id, "Its session was still being reset at quit")),
+    );
+    dropped
+}
+
+fn dropped_edit(issue_id: &str, reason: &str) -> String {
+    format!("The edit of {issue_id} was dropped. {reason}")
 }
 
 pub struct SessionReset {
@@ -152,7 +193,7 @@ pub fn handle_action(
     ctx: &ActionContext,
     ch: &ActionChannels<'_>,
 ) -> PostAction {
-    match app.overlay {
+    match app.overlay() {
         Overlay::Confirm(_) => {
             handle_confirm(app, action, ch.action_tx);
             PostAction::None
@@ -583,6 +624,10 @@ pub fn finish_launch(app: &mut App, report: LaunchReport, started: bool) -> Opti
         issue.setup_ran = true;
         changed = true;
     }
+    if issue.kind_brief_pending && report.briefed_kind == Some(issue.kind) {
+        issue.kind_brief_pending = false;
+        changed = true;
+    }
     if let Some(launched) = report.session {
         if issue.accepts_launch_result(launched.kind, launched.agent) {
             issue.sessions.insert(launched.agent, launched.session_id);
@@ -642,7 +687,7 @@ fn handle_normal(
             PostAction::None
         }
         Action::Quit => {
-            app.should_quit = true;
+            app.start_confirm(QUIT_PROMPT.to_string(), ConfirmAction::Quit);
             PostAction::None
         }
         Action::CloseWindow => {
@@ -727,16 +772,6 @@ fn handle_normal(
         Action::KillSession => {
             let project = app.context_project(ctx);
             let targets = project.target_issues();
-            if let [issue] = targets.as_slice() {
-                if issue.kind == IssueKind::Cloud {
-                    let message = format!(
-                        "Cloud agents are stopped from the CLI: use `bork issue cancel {}`",
-                        issue.id
-                    );
-                    app.set_warning(message);
-                    return PostAction::None;
-                }
-            }
             let alive: Vec<&Issue> = targets
                 .iter()
                 .copied()
@@ -948,23 +983,6 @@ fn handle_normal(
                 return PostAction::None;
             };
             let issue = app.context_project(ctx).issues[idx].clone();
-
-            // Cloud agents have no tmux session; their Cursor web page is
-            // the equivalent of attaching.
-            if issue.kind == IssueKind::Cloud {
-                match issue.cloud.and_then(|agent| agent.url) {
-                    Some(url) => spawn_open_links(
-                        app,
-                        ch,
-                        "cloud agent",
-                        "Opening cloud agent...",
-                        vec![(issue.id, url)],
-                        String::new(),
-                    ),
-                    None => app.set_warning("cloud agent is still being created"),
-                }
-                return PostAction::None;
-            }
 
             if !issue.kind.is_agentic() {
                 open_edit_dialog(app, ch.action_tx, &issue, idx, ctx);
@@ -1285,12 +1303,8 @@ fn handle_search(app: &mut App, action: Action, ctx: &ActionContext) {
 }
 
 fn handle_help(app: &mut App, action: Action) {
-    match action {
-        Action::CloseHelp => app.close_overlay(),
-        Action::Quit => {
-            app.should_quit = true;
-        }
-        _ => {}
+    if action == Action::CloseHelp {
+        app.close_overlay();
     }
 }
 
@@ -1313,9 +1327,6 @@ fn handle_debug_inspector(app: &mut App, action: Action) {
         }
         Action::DebugInspectorScrollBottom => {
             inspector.scroll = inspector.last_line();
-        }
-        Action::Quit => {
-            app.should_quit = true;
         }
         _ => {}
     }
@@ -1341,8 +1352,7 @@ fn handle_dialog(
     if on_linear {
         match action {
             Action::DialogChar(' ') => {
-                app.picker_tab = ImportSource::Linear;
-                app.open_attach_picker(ctx);
+                app.open_attach_picker(ImportSource::Linear, ctx);
                 return PostAction::None;
             }
             Action::DialogBackspace | Action::DialogDelete => {
@@ -1377,8 +1387,7 @@ fn handle_dialog(
                     app.set_warning(warning);
                     return PostAction::None;
                 }
-                app.picker_tab = ImportSource::LinearProject;
-                app.open_attach_picker(ctx);
+                app.open_attach_picker(ImportSource::LinearProject, ctx);
                 return PostAction::None;
             }
             Action::DialogBackspace | Action::DialogDelete => {
@@ -1396,8 +1405,7 @@ fn handle_dialog(
     if on_github {
         match action {
             Action::DialogChar(' ') => {
-                app.picker_tab = ImportSource::GitHub;
-                app.open_attach_picker(ctx);
+                app.open_attach_picker(ImportSource::GitHub, ctx);
                 return PostAction::None;
             }
             Action::DialogBackspace | Action::DialogDelete => {
@@ -1486,14 +1494,14 @@ struct SessionChange {
     /// Sessions to forget that are still stored, so the message doesn't
     /// claim a reset a background change already made.
     forgotten: Vec<AgentKind>,
-    /// A live session would otherwise be re-attached with the old kind's
-    /// prompt and cwd, or the old agent's process.
+    /// A live session would otherwise be re-attached with the old agent's
+    /// process or a forgotten conversation. A kind change keeps it.
     kills_session: bool,
 }
 
 impl SessionChange {
     fn of(issue: &Issue, dialog: &DialogState) -> Self {
-        let crossed_orchestrator_boundary = issue.kind_change_resets_session(dialog.kind);
+        let crossed_orchestrator_boundary = issue.crosses_orchestrator_boundary(dialog.kind);
         let agent_changed = picker_moved(dialog) && dialog.agent_kind != issue.agent_kind;
         let forgotten: Vec<AgentKind> = dialog
             .forgotten_sessions
@@ -1507,9 +1515,7 @@ impl SessionChange {
             .iter()
             .any(|agent| issue.forgetting_kills_session(*agent));
         SessionChange {
-            kills_session: crossed_orchestrator_boundary
-                || agent_changed
-                || current_session_forgotten,
+            kills_session: agent_changed || current_session_forgotten,
             crossed_orchestrator_boundary,
             agent_changed,
             forgotten,
@@ -1541,7 +1547,9 @@ fn submit_edit(app: &mut App, action_tx: &mpsc::Sender<ActionResult>, edit: Issu
     };
     let issue = &project.issues[idx];
     if !SessionChange::of(issue, &edit.dialog).kills_session {
-        apply_edit(app, edit);
+        if let Some(brief) = apply_edit(app, edit) {
+            send_kind_brief(app, action_tx, brief);
+        }
         return;
     }
 
@@ -1586,6 +1594,9 @@ fn submit_edit(app: &mut App, action_tx: &mpsc::Sender<ActionResult>, edit: Issu
     });
 }
 
+/// Apply the edit a session kill was waiting for. The session is gone, so a
+/// kind change in the same edit has no live agent to tell: its brief goes
+/// out with the next launch.
 pub fn finish_session_reset(app: &mut App, reset: SessionReset) {
     app.session_resets.remove(&reset.key);
     let Some(edit) = reset.edit else {
@@ -1595,10 +1606,71 @@ pub fn finish_session_reset(app: &mut App, reset: SessionReset) {
     if let Some(project) = app.find_project_mut(&reset.key.project_id) {
         project.live.active_sessions.remove(&reset.session_name);
     }
-    apply_edit(app, *edit);
+    let _ = apply_edit(app, *edit);
 }
 
-fn apply_edit(app: &mut App, edit: IssueEdit) {
+/// Tell the issue's live session about its new kind, off the UI thread.
+/// Without a live session the issue keeps `kind_brief_pending` and the next
+/// launch resumes with the brief.
+fn send_kind_brief(app: &mut App, action_tx: &mpsc::Sender<ActionResult>, brief: KindBrief) {
+    app.begin_busy();
+    let tx = action_tx.clone();
+    thread::spawn(move || {
+        let KindBrief {
+            key,
+            issue,
+            config,
+            unlinked_worktree,
+        } = brief;
+        let unlinked = unlinked_worktree
+            .map(|wt| format!("; worktree {wt} unlinked, remove it manually"))
+            .unwrap_or_default();
+        let result = match agent::deliver_kind_brief(&issue, &config) {
+            Ok(true) => ActionResult {
+                message: format!(
+                    "Updated {} (agent kept and told about its new role{unlinked})",
+                    issue.id
+                ),
+                kind_brief_delivered: Some(key),
+                ..Default::default()
+            },
+            Ok(false) => ActionResult {
+                message: format!(
+                    "Updated {} (agent is told about its new role on the next launch{unlinked})",
+                    issue.id
+                ),
+                ..Default::default()
+            },
+            Err(e) => ActionResult {
+                message: format!(
+                    "Could not tell the agent of {} about its new role: {e}",
+                    issue.id
+                ),
+                message_kind: MessageKind::Warning,
+                ..Default::default()
+            },
+        };
+        let _ = tx.send(result);
+    });
+}
+
+/// The live session heard about the kind change, so no brief is owed.
+pub fn finish_kind_brief(app: &mut App, key: &LaunchKey) {
+    let Some(project) = app.find_project_mut(&key.project_id) else {
+        return;
+    };
+    let Ok(issue) = crate::ops::find_issue_mut(&mut project.issues, &key.issue_id) else {
+        return;
+    };
+    if issue.kind_brief_pending {
+        issue.kind_brief_pending = false;
+        project.mark_dirty();
+    }
+}
+
+/// Apply a saved edit. Returns the brief to send when the edit changed the
+/// kind across the orchestrator boundary.
+fn apply_edit(app: &mut App, edit: IssueEdit) -> Option<KindBrief> {
     let IssueEdit {
         project_id,
         dialog,
@@ -1607,14 +1679,19 @@ fn apply_edit(app: &mut App, edit: IssueEdit) {
     } = &edit;
     let Some(project) = app.find_project_mut(project_id) else {
         app.set_warning("Project no longer available");
-        return;
+        return None;
     };
     let Some(idx) = edited_issue_index(project, &edit) else {
         app.set_warning("Issue no longer exists");
-        return;
+        return None;
     };
+    // A worktree the git poller hasn't reported on (a Done card's) counts as
+    // in use, so it stays linked.
+    let worktree_clean = project
+        .worktree_status_for(&project.issues[idx])
+        .is_some_and(|status| status.is_clean());
     let issue = &mut project.issues[idx];
-    let detached_worktree = issue.worktree.clone();
+    let worktree_before = issue.worktree.clone();
     let change = SessionChange::of(issue, dialog);
 
     issue.title = title.clone();
@@ -1623,7 +1700,7 @@ fn apply_edit(app: &mut App, edit: IssueEdit) {
         let _ = issue.set_agent_kind(dialog.agent_kind);
     }
     issue.agent_mode = dialog.agent_mode;
-    let _ = issue.set_kind(dialog.kind);
+    let _ = issue.set_kind(dialog.kind, worktree_clean);
 
     apply_linear_fields(issue, dialog);
     apply_linear_project_fields(issue, dialog);
@@ -1633,16 +1710,20 @@ fn apply_edit(app: &mut App, edit: IssueEdit) {
     }
 
     let updated_id = issue.id.clone();
+    let unlinked_worktree = worktree_before.filter(|_| issue.worktree.is_none());
+    let brief = change.crossed_orchestrator_boundary.then(|| KindBrief {
+        key: LaunchKey::new(project_id, &issue.id),
+        issue: issue.clone(),
+        config: project.config.clone(),
+        unlinked_worktree: unlinked_worktree.clone(),
+    });
     project.mark_dirty();
 
-    if change.crossed_orchestrator_boundary {
-        match detached_worktree.filter(|_| dialog.kind == IssueKind::Orchestrator) {
-            Some(wt) => app.set_message(format!(
-                "Updated {} (session reset; worktree {} detached, remove it manually)",
-                updated_id, wt
-            )),
-            None => app.set_message(format!("Updated {} (session reset)", updated_id)),
-        }
+    if let Some(wt) = unlinked_worktree {
+        app.set_message(format!(
+            "Updated {} (worktree {} unlinked, remove it manually)",
+            updated_id, wt
+        ));
     } else if change.agent_changed && change.forgotten.contains(&dialog.agent_kind) {
         app.set_message(format!(
             "Updated {} (switched to {}, starts a new session)",
@@ -1661,6 +1742,7 @@ fn apply_edit(app: &mut App, edit: IssueEdit) {
     } else {
         app.set_message(format!("Updated {}", updated_id));
     }
+    brief
 }
 
 /// Open the edit dialog for `issue` right away, and look up which of its
@@ -1720,6 +1802,15 @@ pub fn apply_lost_sessions(app: &mut App, lost: LostSessions) {
     }
 }
 
+/// Merge a board another command saved since the last poll, so the id the
+/// new card gets is free on disk too. A card whose id still clashes at the
+/// save is renumbered, but by then a queued key may have launched or moved
+/// it under the old id.
+fn read_board_before_creating(app: &mut App, ctx: &ActionContext) {
+    app.context_project_mut(ctx)
+        .merge_external_state_if_changed();
+}
+
 fn submit_dialog(app: &mut App, ctx: &ActionContext, action_tx: &mpsc::Sender<ActionResult>) {
     let Some(dialog) = app.take_dialog() else {
         return;
@@ -1752,6 +1843,7 @@ fn submit_dialog(app: &mut App, ctx: &ActionContext, action_tx: &mpsc::Sender<Ac
         return;
     }
 
+    read_board_before_creating(app, ctx);
     let Some(p) = app.find_project(&proj_id) else {
         app.set_warning("Project no longer available");
         return;
@@ -1814,11 +1906,7 @@ fn apply_linear_project_fields(issue: &mut Issue, dialog: &crate::app::DialogSta
 }
 
 fn apply_pr_fields(issue: &mut Issue, dialog: &crate::app::DialogState) {
-    issue.github_stack = if dialog.kind == IssueKind::Orchestrator {
-        None
-    } else {
-        dialog.github_stack
-    };
+    issue.github_stack = dialog.github_stack;
     if issue
         .stack_review_import
         .as_ref()
@@ -1826,8 +1914,7 @@ fn apply_pr_fields(issue: &mut Issue, dialog: &crate::app::DialogState) {
     {
         issue.stack_review_import = None;
     }
-    // Orchestrators have no PR field; drop any links left from a kind change.
-    if dialog.kind == IssueKind::Orchestrator || dialog.github_pr_cleared {
+    if dialog.github_pr_cleared {
         issue.github_pr_links.clear();
     } else if !dialog.github_prs.is_empty() {
         issue.github_pr_links = dialog.github_prs.clone();
@@ -2002,6 +2089,7 @@ fn import_linear_issue(app: &mut App, ctx: &ActionContext) {
             url: linear_issue.url.clone(),
             imported: true,
         }],
+        linear_title: Some(linear_issue.title.clone()),
         ..project.new_issue(id, linear_issue.title.clone(), Column::Todo)
     };
 
@@ -2048,6 +2136,7 @@ fn import_linear_project(app: &mut App, ctx: &ActionContext) {
     let Some(linear_project) = selected_linear_project(app) else {
         return;
     };
+    read_board_before_creating(app, ctx);
 
     let proj_id = ctx.project_id.clone();
     let Some(project) = app.find_project(&proj_id) else {
@@ -2069,6 +2158,7 @@ fn import_linear_project(app: &mut App, ctx: &ActionContext) {
     let issue = Issue {
         kind: IssueKind::Orchestrator,
         linear_projects: vec![linear_project.to_link(true)],
+        linear_title: Some(linear_project.name.clone()),
         ..project.new_issue(
             project.next_issue_id(),
             linear_project.name.clone(),
@@ -2105,6 +2195,7 @@ fn import_github_pr(app: &mut App, ctx: &ActionContext) {
         },
         None => return,
     };
+    read_board_before_creating(app, ctx);
 
     let proj_id = ctx.project_id.clone();
     let Some(project) = app.find_project(&proj_id) else {
@@ -2294,6 +2385,9 @@ fn attach_selected_stack(app: &mut App, ctx: &ActionContext) {
         app.focus_github_picker_pr(selected_number);
         return;
     }
+    let title = pr.title().to_string();
+    read_board_before_creating(app, ctx);
+    let project = app.context_project(ctx);
     if project
         .issues
         .iter()
@@ -2304,11 +2398,7 @@ fn attach_selected_stack(app: &mut App, ctx: &ActionContext) {
     }
     let issue = Issue {
         github_stack: Some(number),
-        ..project.new_issue(
-            project.next_issue_id(),
-            pr.title().to_string(),
-            Column::CodeReview,
-        )
+        ..project.new_issue(project.next_issue_id(), title, Column::CodeReview)
     };
     let project = app.context_project_mut(ctx);
     project.add_issue(issue);
@@ -2431,7 +2521,10 @@ fn spawn_prune(
     let project_root = project.config.project_root.clone();
 
     app.begin_busy();
-    app.set_message(format!("Pruning {} worktree(s)...", to_remove.len()));
+    app.set_message(format!(
+        "Pruning {}...",
+        count_of(to_remove.len(), "worktree")
+    ));
 
     let tx = action_tx.clone();
     thread::spawn(move || {
@@ -2467,7 +2560,7 @@ pub fn queue_force_prune(
 /// Normal mode like `show_queued_force_archive`. Returns whether a prompt
 /// opened.
 pub fn show_queued_force_prune(app: &mut App) -> bool {
-    if !matches!(app.overlay, Overlay::None) || app.queued_force_prunes.is_empty() {
+    if !matches!(app.overlay(), Overlay::None) || app.queued_force_prunes.is_empty() {
         return false;
     }
     let (project_id, targets) = app.queued_force_prunes.remove(0);
@@ -2503,10 +2596,10 @@ pub fn show_queued_force_prune(app: &mut App) -> bool {
 }
 
 fn format_prune_result(outcome: &crate::prune::PruneOutcome) -> (String, MessageKind) {
-    let removed = outcome.removed_count();
+    let removed = count_of(outcome.removed_count(), "worktree");
     let failed = outcome.failed_count();
     if failed == 0 {
-        return (format!("Pruned {} worktree(s)", removed), MessageKind::Info);
+        return (format!("Pruned {removed}"), MessageKind::Info);
     }
     let failure_summary: Vec<String> = outcome
         .results
@@ -2521,9 +2614,7 @@ fn format_prune_result(outcome: &crate::prune::PruneOutcome) -> (String, Message
         .collect();
     (
         format!(
-            "Pruned {} worktree(s), {} failed ({}), see .bork/errors.log",
-            removed,
-            failed,
+            "Pruned {removed}, {failed} failed ({}), see .bork/errors.log",
             failure_summary.join("; ")
         ),
         MessageKind::Warning,
@@ -2619,6 +2710,10 @@ fn handle_sidebar(app: &mut App, action: Action) -> PostAction {
                 return PostAction::None;
             }
             let name = app.project_display_name(&project_id);
+            if app.board_unsaved(&project_id) {
+                app.set_warning(format!("Can't remove '{name}' until its board is saved"));
+                return PostAction::None;
+            }
             app.start_confirm(
                 format!("Remove '{name}' from the project list? Files stay on disk (y/n)"),
                 ConfirmAction::RemoveProject { project_id },
@@ -2627,10 +2722,6 @@ fn handle_sidebar(app: &mut App, action: Action) -> PostAction {
         }
         Action::ShowHelp => {
             app.open_help();
-            PostAction::None
-        }
-        Action::Quit => {
-            app.should_quit = true;
             PostAction::None
         }
         _ => PostAction::None,
@@ -2757,6 +2848,7 @@ fn handle_confirm(app: &mut App, action: Action, action_tx: &mpsc::Sender<Action
                         unregister_sidebar_project(app, project_id)
                     }
                     ConfirmAction::CloseWindow => app.close_window_requested = true,
+                    ConfirmAction::Quit => app.should_quit = true,
                     ConfirmAction::ForcePrune {
                         project_id,
                         targets,
@@ -2780,7 +2872,7 @@ fn handle_confirm(app: &mut App, action: Action, action_tx: &mpsc::Sender<Action
                 }
             }
         }
-        Action::ConfirmNo | Action::Quit => {
+        Action::ConfirmNo => {
             app.close_overlay();
         }
         _ => {}
@@ -2864,7 +2956,7 @@ pub fn queue_force_archive(app: &mut App, offers: Vec<(ProjectId, String, ForceR
 /// is in a dialog, search or another prompt, so a `y` meant for something
 /// else never forces an archive. Returns whether a prompt opened.
 pub fn show_queued_force_archive(app: &mut App) -> bool {
-    if !matches!(app.overlay, Overlay::None) {
+    if !matches!(app.overlay(), Overlay::None) {
         return false;
     }
     let Some((project_id, _, _)) = app.queued_force_archives.first() else {
@@ -3153,6 +3245,7 @@ fn launch_result(key: LaunchKey, issue: Issue, outcome: agent::LaunchOutcome) ->
             }),
             forget_lost_session,
             setup_ran: outcome.setup_ran,
+            briefed_kind: issue.kind_brief_pending.then_some(issue.kind),
         }),
         ..Default::default()
     }
@@ -3187,10 +3280,14 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::mpsc;
 
+    use crate::types::WorktreeStatus;
+
     use super::*;
     use crate::app::{App, DialogField, InputMode};
     use crate::input::Action;
-    use crate::test_support::{test_config, test_config_named, test_issue, test_issue_titled};
+    use crate::test_support::{
+        test_config, test_config_named, test_issue, test_issue_titled, test_linear_issue,
+    };
     use crate::types::Column;
 
     fn test_app() -> App {
@@ -3283,7 +3380,7 @@ mod tests {
         });
         app.project_mut().issues.push(issue.clone());
         app.open_edit_dialog(&issue, 0, &ctx);
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::GitHub, &ctx);
         assert_eq!(
             app.filtered_github_prs()
                 .iter()
@@ -3333,8 +3430,7 @@ mod tests {
         app.open_edit_dialog(&issue, 0, &ctx);
         assert_eq!(app.dialog().unwrap().github_prs, issue.github_pr_links);
         assert!(app.dialog().unwrap().github_available);
-        app.picker_tab = ImportSource::GitHub;
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::GitHub, &ctx);
         assert_eq!(app.input_mode(), InputMode::LinearPicker);
         let entries = app.filtered_github_prs();
         assert_eq!(
@@ -3349,7 +3445,7 @@ mod tests {
             issue.github_pr_links
         );
         app.open_edit_dialog(&issue, 0, &ctx);
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::GitHub, &ctx);
         act(&mut app, Action::LinearPickerSelect);
         app.close_overlay();
         act(&mut app, Action::DialogSubmit);
@@ -3443,7 +3539,7 @@ mod tests {
         });
         app.project_mut().issues.push(issue.clone());
         app.open_edit_dialog(&issue, 0, &ctx);
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::GitHub, &ctx);
         act(&mut app, Action::AttachStack);
         assert_eq!(app.dialog().unwrap().github_stack, Some(42));
         assert_eq!(app.project().issues[0].github_stack, None);
@@ -3451,7 +3547,7 @@ mod tests {
         app.close_overlay();
         assert_eq!(app.project().issues[0], issue);
         app.open_edit_dialog(&issue, 0, &ctx);
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::GitHub, &ctx);
         act(&mut app, Action::AttachStack);
         app.close_overlay();
         act(&mut app, Action::DialogSubmit);
@@ -3759,6 +3855,24 @@ mod tests {
     }
 
     #[test]
+    fn opening_the_stack_details_keeps_a_failed_save_in_the_status_bar() {
+        let mut app = stack_test_app(3);
+        app.project_mut().issues.push(Issue {
+            github_stack: Some(42),
+            ..test_issue("bork-1", Column::Todo)
+        });
+        app.project_mut().mark_save_failed(
+            "Couldn't save the bork board: read-only, retrying".into(),
+            Instant::now() + Duration::from_secs(5),
+        );
+
+        act(&mut app, Action::ExpandStack);
+
+        assert!(app.stack_details().is_some());
+        assert!(screen(&app).contains("Couldn't save the bork board: read-only, retrying"));
+    }
+
+    #[test]
     fn stack_details_scrolls_large_stacks_and_handles_removed_issue() {
         let mut app = stack_test_app(120);
         let issue = Issue {
@@ -3852,7 +3966,6 @@ mod tests {
                         IssueKind::Orchestrator => "orch",
                         IssueKind::NonAgentic => "todo",
                         IssueKind::Agentic => "",
-                        IssueKind::Cloud => "cloud",
                     };
                     if !kind_label.is_empty() {
                         assert!(rows[0].contains(&format!("bork-1 · {kind_label}")));
@@ -4280,7 +4393,23 @@ mod tests {
             }),
             forget_lost_session: None,
             setup_ran: true,
+            briefed_kind: None,
         }
+    }
+
+    #[test]
+    fn a_finished_launch_settles_the_owed_kind_brief() {
+        let mut app = test_app();
+        let mut issue = test_issue("bork-1", Column::InProgress);
+        let _ = issue.set_kind(IssueKind::Orchestrator, true);
+        app.project_mut().issues.push(issue);
+        let key = begin_open_launch(&mut app, "bork-1");
+        let mut report = LaunchReport::failed(key);
+        report.briefed_kind = Some(IssueKind::Orchestrator);
+
+        finish_launch(&mut app, report, true);
+
+        assert!(!app.project().issues[0].kind_brief_pending);
     }
 
     #[test]
@@ -4298,7 +4427,7 @@ mod tests {
         assert_eq!(issue.current_session_id(), Some("ses_new"));
         assert!(issue.setup_ran);
         assert_eq!(issue.column, Column::InProgress);
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
         assert!(app.launches.is_empty());
     }
 
@@ -4504,22 +4633,6 @@ mod tests {
     // Linear picker: import and navigation
     // ================================================================
 
-    fn test_linear_issue(
-        id: &str,
-        identifier: &str,
-        title: &str,
-    ) -> crate::external::linear::LinearIssue {
-        crate::external::linear::LinearIssue {
-            id: id.to_string(),
-            identifier: identifier.to_string(),
-            title: title.to_string(),
-            url: format!("https://linear.app/test/issue/{}", identifier),
-            priority: 2,
-            state_name: "In Progress".to_string(),
-            team_key: "TEST".to_string(),
-        }
-    }
-
     #[test]
     fn linear_picker_import_creates_issue_in_todo() {
         let mut app = test_app();
@@ -4541,6 +4654,30 @@ mod tests {
         assert_eq!(app.project().issues[0].linear_links.len(), 1);
         assert_eq!(app.project().issues[0].linear_links[0].id, "uuid-1");
         assert_eq!(app.project().issues[0].linear_links[0].identifier, "TEST-1");
+    }
+
+    #[test]
+    fn a_fresh_linear_import_follows_a_rename_made_before_its_first_poll() {
+        let mut app = test_app();
+        app.tools.linear = true;
+        app.project_mut().live.linear_issues =
+            vec![test_linear_issue("uuid-1", "TEST-1", "First issue")];
+        let ctx = app.action_context();
+        app.open_import_picker(&ctx);
+        handle_action(&mut app, Action::LinearPickerSelect, &ctx, &test_channels());
+        // Quit and start again: the list the card was imported from is gone.
+        app.project_mut().live.linear_issues.clear();
+
+        let renamed = crate::external::linear::LinearPollResult {
+            issues: vec![test_linear_issue("uuid-1", "TEST-1", "Renamed issue")],
+            projects: Vec::new(),
+            error: None,
+        };
+        assert!(app
+            .project_mut()
+            .apply_linear_poll(&renamed, &std::collections::HashSet::new()));
+
+        assert_eq!(app.project().issues[0].title, "Renamed issue");
     }
 
     #[test]
@@ -4725,7 +4862,7 @@ mod tests {
         app.tools.linear = true;
         app.project_mut().live.linear_error = Some("linear api failed: no API key".into());
         let mut issue = test_issue_titled("bork-1", "Orchestrate", Column::Todo);
-        let _ = issue.set_kind(IssueKind::Orchestrator);
+        let _ = issue.set_kind(IssueKind::Orchestrator, true);
         app.project_mut().issues.push(issue);
 
         let ctx = app.action_context();
@@ -4754,7 +4891,7 @@ mod tests {
             status_name: "Started".into(),
         }];
         let mut issue = test_issue_titled("bork-1", "Orchestrate", Column::Todo);
-        let _ = issue.set_kind(IssueKind::Orchestrator);
+        let _ = issue.set_kind(IssueKind::Orchestrator, true);
         app.project_mut().issues.push(issue);
 
         let ctx = app.action_context();
@@ -4778,6 +4915,25 @@ mod tests {
             .map(|p| p.name.as_str())
             .collect();
         assert_eq!(names, vec!["Roadmap"]);
+    }
+
+    #[test]
+    fn the_attach_picker_opens_on_the_tab_asked_for_not_the_remembered_one() {
+        let mut app = test_app();
+        app.tools.linear = true;
+        app.project_mut().live.linear_issues = vec![test_linear_issue("uuid-1", "TEST-1", "First")];
+        app.project_mut().github_available = true;
+        let ctx = app.action_context();
+
+        app.open_dialog(&ctx);
+        app.open_attach_picker(ImportSource::GitHub, &ctx);
+        assert_eq!(app.picker_tab, ImportSource::GitHub);
+        app.close_overlay();
+
+        // GitHub is the remembered tab now, and Linear is still what opens.
+        app.open_attach_picker(ImportSource::Linear, &ctx);
+        assert_eq!(app.input_mode(), InputMode::LinearPicker);
+        assert_eq!(app.picker_tab, ImportSource::Linear);
     }
 
     #[test]
@@ -4841,6 +4997,95 @@ mod tests {
         let dialog = app.dialog_mut().unwrap();
         dialog.focused = DialogField::Agent;
         ctx
+    }
+
+    /// Save the open edit dialog as `kind` and return the result of the
+    /// thread that tells the agent.
+    fn save_dialog_with_kind(app: &mut App, ctx: &ActionContext, kind: IssueKind) -> ActionResult {
+        app.dialog_mut().unwrap().kind = kind;
+        let (action_tx, action_rx) = mpsc::channel();
+        let ch = ActionChannels {
+            action_tx: &action_tx,
+            ..test_channels()
+        };
+        handle_action(app, Action::DialogSubmit, ctx, &ch);
+        action_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the brief thread reports back")
+    }
+
+    fn app_editing_issue_with_worktree() -> (App, ActionContext) {
+        let mut app = test_app();
+        let mut issue = issue_with_two_sessions();
+        issue.worktree = Some("bork-1-wip".to_string());
+        app.project_mut().issues.push(issue);
+        let ctx = app.action_context();
+        let issue = app.project().issues[0].clone();
+        app.open_edit_dialog(&issue, 0, &ctx);
+        (app, ctx)
+    }
+
+    #[test]
+    fn converting_to_an_orchestrator_keeps_the_session_and_owes_a_brief() {
+        let (mut app, ctx) = app_editing_issue_with_worktree();
+
+        let result = save_dialog_with_kind(&mut app, &ctx, IssueKind::Orchestrator);
+
+        let issue = &app.project().issues[0];
+        assert_eq!(issue.kind, IssueKind::Orchestrator);
+        assert_eq!(issue.current_session_id(), Some("ses_old"));
+        assert!(app.session_resets.is_empty(), "no session kill was started");
+        // No session is live in the test tmux server, so the brief waits
+        // for the next launch.
+        assert!(result.kind_brief_delivered.is_none());
+        assert!(issue.kind_brief_pending);
+        // The git poller never reported on the worktree, so it stays.
+        assert_eq!(issue.worktree.as_deref(), Some("bork-1-wip"));
+    }
+
+    #[test]
+    fn converting_to_an_orchestrator_unlinks_a_clean_worktree() {
+        let (mut app, ctx) = app_editing_issue_with_worktree();
+        app.project_mut()
+            .live
+            .worktree_statuses
+            .insert("bork-1-wip".to_string(), WorktreeStatus::default());
+
+        save_dialog_with_kind(&mut app, &ctx, IssueKind::Orchestrator);
+
+        assert!(app.project().issues[0].worktree.is_none());
+    }
+
+    #[test]
+    fn converting_to_an_orchestrator_keeps_a_worktree_with_uncommitted_changes() {
+        let (mut app, ctx) = app_editing_issue_with_worktree();
+        app.project_mut().live.worktree_statuses.insert(
+            "bork-1-wip".to_string(),
+            WorktreeStatus {
+                staged: 0,
+                unstaged: 2,
+            },
+        );
+
+        save_dialog_with_kind(&mut app, &ctx, IssueKind::Orchestrator);
+
+        assert_eq!(
+            app.project().issues[0].worktree.as_deref(),
+            Some("bork-1-wip")
+        );
+    }
+
+    #[test]
+    fn a_delivered_brief_is_no_longer_owed() {
+        let mut app = test_app();
+        let mut issue = issue_with_two_sessions();
+        let _ = issue.set_kind(IssueKind::Orchestrator, true);
+        app.project_mut().issues.push(issue);
+        let key = LaunchKey::new(&app.project().id(), "bork-1");
+
+        finish_kind_brief(&mut app, &key);
+
+        assert!(!app.project().issues[0].kind_brief_pending);
     }
 
     fn issue_with_two_sessions() -> Issue {
@@ -4959,10 +5204,59 @@ mod tests {
         };
         handle_action(&mut app, Action::DialogSubmit, &ctx, &ch);
 
-        finish_pending_session_resets(&mut app, &action_rx, Duration::from_secs(5));
+        let dropped = finish_pending_session_resets(&mut app, &action_rx, Duration::from_secs(5));
 
+        assert_eq!(dropped, Vec::<String>::new());
         assert!(app.session_resets.is_empty());
         assert_eq!(app.project().issues[0].current_session_id(), None);
+    }
+
+    #[test]
+    fn quitting_reports_an_edit_dropped_by_a_failed_session_kill() {
+        let mut app = test_app();
+        app.project_mut().issues.push(issue_with_two_sessions());
+        let key = launch_key(&app, "bork-1");
+        app.session_resets.insert(key.clone());
+        let (action_tx, action_rx) = mpsc::channel();
+        action_tx
+            .send(ActionResult {
+                message: "Failed to reset session: tmux is gone".into(),
+                message_kind: MessageKind::Error,
+                session_reset: Some(SessionReset {
+                    key,
+                    session_name: "bork-bork-1".into(),
+                    edit: None,
+                }),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let dropped = finish_pending_session_resets(&mut app, &action_rx, Duration::from_secs(5));
+
+        assert_eq!(
+            dropped,
+            ["The edit of bork-1 was dropped. Failed to reset session: tmux is gone"]
+        );
+        assert_eq!(
+            app.project().issues[0].current_session_id(),
+            Some("ses_old")
+        );
+    }
+
+    #[test]
+    fn quitting_reports_an_edit_whose_session_reset_did_not_finish_in_time() {
+        let mut app = test_app();
+        app.project_mut().issues.push(issue_with_two_sessions());
+        let key = launch_key(&app, "bork-1");
+        app.session_resets.insert(key);
+        let (_action_tx, action_rx) = mpsc::channel();
+
+        let dropped = finish_pending_session_resets(&mut app, &action_rx, Duration::ZERO);
+
+        assert_eq!(
+            dropped,
+            ["The edit of bork-1 was dropped. Its session was still being reset at quit"]
+        );
     }
 
     #[test]
@@ -5004,7 +5298,7 @@ mod tests {
             app.project().issues[0].current_session_id(),
             Some("ses_old")
         );
-        assert!(!app.project().state_dirty);
+        assert!(!app.project().is_dirty());
         assert!(app.begin_launch(key, "Title".to_string(), false));
     }
 
@@ -5386,7 +5680,7 @@ mod tests {
         assert_eq!(app.project().issues[0].column, Column::Todo);
         act(&mut app, Action::MoveIssueRight);
         assert_eq!(app.project().issues[0].column, Column::InProgress);
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     #[test]
@@ -5396,7 +5690,7 @@ mod tests {
         assert_eq!(app.project().issues[2].column, Column::InProgress);
         act(&mut app, Action::MoveIssueLeft);
         assert_eq!(app.project().issues[2].column, Column::Todo);
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     #[test]
@@ -5405,7 +5699,7 @@ mod tests {
         act(&mut app, Action::MoveToDone);
         assert_eq!(app.project().issues[0].column, Column::Done);
         assert!(app.project().issues[0].done_at.is_some());
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     #[test]
@@ -5414,7 +5708,7 @@ mod tests {
         app.project_mut().cursor.column = Column::InProgress;
         act(&mut app, Action::MoveToTodo);
         assert_eq!(app.project().issues[2].column, Column::Todo);
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     #[test]
@@ -5424,10 +5718,10 @@ mod tests {
         assert_eq!(app.project().issues[0].column, Column::InProgress);
         assert!(app.message().unwrap().0.contains("u to undo"));
 
-        app.project_mut().state_dirty = false;
+        app.project_mut().mark_saved();
         act(&mut app, Action::Undo);
         assert_eq!(app.project().issues[0].column, Column::Todo);
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
         assert!(app.undo.is_none());
     }
 
@@ -5516,6 +5810,31 @@ mod tests {
     }
 
     #[test]
+    fn a_new_issue_skips_an_id_the_cli_took_since_the_last_poll() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let mut app = app_with_issues();
+        app.project_mut().config.project_root = root.to_path_buf();
+        let project = app.project_mut();
+        crate::config::save_state(&project.to_state(), root).unwrap();
+        project.update_base_snapshot();
+
+        let mut state = crate::config::load_state(root);
+        state.issues.push(test_issue("bork-4", Column::Todo));
+        crate::config::save_state(&state, root).unwrap();
+        // Same-second writes can share an mtime, so mark the file as unseen.
+        app.project_mut().last_state_mtime = Some(std::time::SystemTime::UNIX_EPOCH);
+
+        act(&mut app, Action::CreateIssue);
+        act(&mut app, Action::DialogChar('x'));
+        act(&mut app, Action::DialogSubmit);
+
+        assert_eq!(app.message().unwrap().0, "Created bork-5");
+        let ids: Vec<_> = app.project().issues.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["bork-1", "bork-2", "bork-3", "bork-4", "bork-5"]);
+    }
+
+    #[test]
     fn edit_issue_opens_dialog() {
         let mut app = app_with_issues();
         act(&mut app, Action::EditIssue);
@@ -5547,7 +5866,7 @@ mod tests {
         assert_eq!(app.project().issues.len(), 2);
         assert_eq!(app.project().issues[0].id, "bork-2");
         assert_eq!(app.project().deleted_issues[0].issue.id, "bork-1");
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     /// bork-1 is an orchestrator with a Claude session, a PR and links to
@@ -5757,7 +6076,7 @@ mod tests {
         assert_eq!(issue.column, Column::Done);
         assert!(issue.done_at.is_some());
         assert!(issue.worktree.is_none());
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     #[test]
@@ -6264,10 +6583,31 @@ mod tests {
     // ================================================================
 
     #[test]
-    fn quit_sets_should_quit() {
+    fn quit_asks_before_quitting() {
         let mut app = test_app();
         act(&mut app, Action::Quit);
+        assert_eq!(
+            app.confirm().map(|confirm| confirm.message.as_str()),
+            Some("Quit bork? Agent sessions keep running (y/n)")
+        );
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn quit_quits_once_confirmed() {
+        let mut app = test_app();
+        act(&mut app, Action::Quit);
+        act(&mut app, Action::ConfirmYes);
         assert!(app.should_quit);
+    }
+
+    #[test]
+    fn quit_keeps_the_board_open_when_declined() {
+        let mut app = test_app();
+        act(&mut app, Action::Quit);
+        act(&mut app, Action::ConfirmNo);
+        assert!(!app.should_quit);
+        assert_eq!(app.input_mode(), InputMode::Normal);
     }
 
     #[test]
@@ -6748,7 +7088,7 @@ mod tests {
         app.project_mut().live.linear_issues = vec![test_linear_issue("uuid-1", "TEST-1", "First")];
         let ctx = app.action_context();
         app.open_dialog(&ctx);
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::Linear, &ctx);
         assert_eq!(app.input_mode(), InputMode::LinearPicker);
         assert!(app.dialog().is_some());
 
@@ -6756,7 +7096,7 @@ mod tests {
         app.close_overlay();
         assert_eq!(app.input_mode(), InputMode::Dialog);
 
-        app.open_attach_picker(&ctx);
+        app.open_attach_picker(ImportSource::Linear, &ctx);
         app.close_overlays();
         assert_eq!(app.input_mode(), InputMode::Normal);
         assert!(app.dialog().is_none());
@@ -6902,6 +7242,27 @@ mod tests {
 
         assert_eq!(app.input_mode(), InputMode::Sidebar);
         assert!(app.confirm().is_none());
+    }
+
+    #[test]
+    fn sidebar_remove_blocks_a_project_whose_board_is_not_saved() {
+        let mut app = test_multi_app();
+        app.projects[1].mark_save_failed(
+            "Couldn't save the beta board: read-only, retrying".into(),
+            Instant::now() + Duration::from_secs(5),
+        );
+        open_sidebar(&mut app, 1);
+
+        handle_sidebar(&mut app, Action::SidebarRemove);
+
+        assert!(app.confirm().is_none());
+        assert_eq!(
+            app.message(),
+            Some((
+                "Can't remove 'beta' until its board is saved",
+                MessageKind::Warning
+            ))
+        );
     }
 
     #[test]
@@ -7422,7 +7783,39 @@ mod tests {
         assert!(app.prune_dialog().is_none());
         assert!(app
             .message()
-            .is_some_and(|(m, _)| m.contains("Pruning 1 worktree(s)")));
+            .is_some_and(|(m, _)| m.contains("Pruning 1 worktree...")));
+    }
+
+    #[test]
+    fn the_prune_result_counts_worktrees_in_singular_and_plural() {
+        use crate::prune::{PruneOutcome, PruneResult, RemoveOutcome};
+        let result = |worktree: &str, outcome| PruneResult {
+            worktree: worktree.to_string(),
+            outcome,
+        };
+
+        let one = PruneOutcome {
+            results: vec![result("wt-1", RemoveOutcome::Removed)],
+        };
+        assert_eq!(
+            format_prune_result(&one),
+            ("Pruned 1 worktree".to_string(), MessageKind::Info)
+        );
+
+        let mixed = PruneOutcome {
+            results: vec![
+                result("wt-1", RemoveOutcome::Removed),
+                result("wt-2", RemoveOutcome::Removed),
+                result("wt-3", RemoveOutcome::Failed("locked".to_string())),
+            ],
+        };
+        assert_eq!(
+            format_prune_result(&mixed),
+            (
+                "Pruned 2 worktrees, 1 failed (wt-3: locked), see .bork/errors.log".to_string(),
+                MessageKind::Warning
+            )
+        );
     }
 
     #[test]
@@ -7433,77 +7826,6 @@ mod tests {
         act(&mut app, Action::PruneConfirm);
         assert!(app.prune_dialog().is_none());
         assert_eq!(app.input_mode(), InputMode::Normal);
-    }
-
-    // ================================================================
-    // Cursor cloud agents (bork-214)
-    // ================================================================
-
-    fn cloud_issue(id: &str, url: Option<&str>) -> crate::types::Issue {
-        crate::types::Issue {
-            kind: IssueKind::Cloud,
-            cloud: Some(crate::types::CloudAgent {
-                agent_id: format!("bc-{id}"),
-                created: url.is_some(),
-                url: url.map(str::to_string),
-                ..Default::default()
-            }),
-            ..test_issue(id, Column::Todo)
-        }
-    }
-
-    #[test]
-    fn enter_on_cloud_without_url_warns_and_never_launches() {
-        for action in [Action::OpenSession, Action::StartSession] {
-            let mut app = test_app();
-            app.project_mut().issues.push(cloud_issue("bork-1", None));
-            let post = act(&mut app, action);
-            assert!(matches!(post, PostAction::None));
-            assert!(app.launches.is_empty());
-            assert!(app.dialog().is_none());
-            let (msg, kind) = app.message().unwrap();
-            assert_eq!(msg, "cloud agent is still being created");
-            assert_eq!(kind, MessageKind::Warning);
-        }
-    }
-
-    #[test]
-    fn kill_session_on_cloud_points_at_cli_cancel() {
-        let mut app = test_app();
-        app.project_mut().issues.push(cloud_issue("bork-1", None));
-        act(&mut app, Action::KillSession);
-        assert_eq!(app.input_mode(), InputMode::Normal);
-        let (msg, kind) = app.message().unwrap();
-        assert!(msg.contains("bork issue cancel bork-1"), "{msg}");
-        assert_eq!(kind, MessageKind::Warning);
-    }
-
-    #[test]
-    fn bulk_start_skips_marked_cloud_issues() {
-        let mut app = test_app();
-        app.project_mut().issues.push(cloud_issue("bork-1", None));
-        app.project_mut().marked_issues.insert("bork-1".to_string());
-        let post = act(&mut app, Action::StartSession);
-        assert!(matches!(post, PostAction::None));
-        assert!(app.launches.is_empty());
-        let (msg, _) = app.message().unwrap();
-        assert_eq!(msg, "No marked issues could be started");
-    }
-
-    #[test]
-    fn edit_dialog_keeps_cloud_kind_locked() {
-        let issue = cloud_issue("bork-1", None);
-        let mut dialog = crate::dialog_state::DialogState::from_issue(
-            &issue,
-            AgentKind::ALL.to_vec(),
-            false,
-            false,
-        );
-        dialog.focused = DialogField::Kind;
-        for c in [' ', 'h', 'l'] {
-            dialog.push_char(c);
-            assert_eq!(dialog.kind, IssueKind::Cloud);
-        }
     }
 
     /// `issue`'s card in the August theme, `width` columns wide and as tall as
@@ -7585,6 +7907,48 @@ mod tests {
 
         assert_eq!(rows.len(), 4, "{rows:?}");
         assert!(rows[2].contains("● Running cargo test"), "{}", rows[2]);
+    }
+
+    #[test]
+    fn august_card_shows_what_a_waiting_agent_asks_after_its_badge() {
+        let app = test_app();
+        let issue = test_issue("bork-1", Column::InProgress);
+        let waiting = |ctx: &mut crate::ui::card::CardContext| {
+            ctx.agent_status = crate::types::AgentStatus::WaitingInput;
+            ctx.facts.attention = Some(crate::attention::Attention::AgentQuestion);
+            ctx.facts.agent_prompt = Some("Which colour do you prefer, red or blue?");
+        };
+
+        let rows = buffer_rows(&august_card(&app, &issue, 60, waiting));
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(
+            rows[2].contains("? question · Which colour do you prefer, red or blue?"),
+            "{}",
+            rows[2]
+        );
+
+        // A narrow card cuts the question, never the badge.
+        let rows = buffer_rows(&august_card(&app, &issue, 30, waiting));
+        assert!(rows[2].contains("? question · Which"), "{}", rows[2]);
+    }
+
+    #[test]
+    fn august_card_shows_an_unread_reply_and_a_stale_busy_status() {
+        let app = test_app();
+        let issue = test_issue("bork-1", Column::InProgress);
+
+        let rows = buffer_rows(&august_card(&app, &issue, 50, |ctx| {
+            ctx.agent_status = crate::types::AgentStatus::Idle;
+            ctx.facts.unread_reply = Some("Should I open a PR?");
+        }));
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(rows[2].contains("◉ Should I open a PR?"), "{}", rows[2]);
+
+        let rows = buffer_rows(&august_card(&app, &issue, 50, |ctx| {
+            ctx.agent_status = crate::types::AgentStatus::Unknown;
+            ctx.facts.busy_stale = true;
+        }));
+        assert!(rows[2].contains("? busy?"), "{}", rows[2]);
     }
 
     #[test]

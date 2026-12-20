@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod agent_hook;
 pub mod browser;
 pub mod curl;
 pub mod git;

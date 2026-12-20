@@ -1,12 +1,14 @@
 //! Fixtures shared by the unit tests. Use these instead of writing another
-//! `AppConfig` literal or issue builder in a test module, and change the
-//! fields a test cares about on the returned value.
+//! `AppConfig` literal, issue builder or `Project::new` call in a test
+//! module, and change the fields a test cares about on the returned value.
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
-use crate::app::App;
+use crate::app::{App, Project};
 use crate::config::{AppConfig, AppState};
-use crate::types::{AgentKind, Column, Issue};
+use crate::external::linear::LinearIssue;
+use crate::types::{AgentKind, ChecksStatus, Column, Issue, PrState, PrStatus, ReviewDecision};
 
 /// Config for a project called `bork` rooted at `/tmp/test-bork`.
 pub fn test_config() -> AppConfig {
@@ -34,13 +36,75 @@ pub fn test_issue_titled(id: &str, title: &str, column: Column) -> Issue {
     Issue::new(id, title, column, AgentKind::OpenCode)
 }
 
+/// A Linear issue of team `TEST`, in progress.
+pub fn test_linear_issue(id: &str, identifier: &str, title: &str) -> LinearIssue {
+    LinearIssue {
+        id: id.to_string(),
+        identifier: identifier.to_string(),
+        title: title.to_string(),
+        url: format!("https://linear.app/test/issue/{identifier}"),
+        priority: 2,
+        state_name: "In Progress".to_string(),
+        team_key: "TEST".to_string(),
+    }
+}
+
+/// An open, approved, green PR titled `PR #{number}` on `branch`.
+pub fn test_pr(number: u32, branch: &str) -> PrStatus {
+    PrStatus {
+        number,
+        title: format!("PR #{}", number),
+        url: format!("https://github.com/test/repo/pull/{}", number),
+        author: "testuser".into(),
+        state: PrState::Open,
+        is_draft: false,
+        checks: Some(ChecksStatus::Success),
+        review: Some(ReviewDecision::Approved),
+        additions: 10,
+        deletions: 5,
+        head_branch: branch.into(),
+        is_cross_repository: false,
+        merge_blocker: None,
+        merge_queue: None,
+        unresolved_threads: 0,
+        unresolved_threads_by_you: 0,
+        updated_at: String::new(),
+    }
+}
+
 /// App with one project (`test_config`) holding `issues`.
 pub fn test_app(issues: Vec<Issue>) -> App {
-    let state = AppState {
+    App::new(test_config(), state_with(issues))
+}
+
+/// A project (`test_config`) holding `issues`, for tests that need no `App`.
+pub fn test_project(issues: Vec<Issue>) -> Project {
+    Project::new(test_config(), state_with(issues))
+}
+
+const WAIT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Polls until `condition` holds, for tests that wait on another process
+/// (a tmux pane, a spawned command). Panics after `WAIT_TIMEOUT`, naming
+/// what it waited for, so a wait that never comes true fails right here
+/// instead of in a later assertion.
+pub fn wait_until(waiting_for: impl Fn() -> String, condition: impl Fn() -> bool) {
+    let deadline = Instant::now() + WAIT_TIMEOUT;
+    while !condition() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out after {WAIT_TIMEOUT:?} waiting for {}",
+            waiting_for()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn state_with(issues: Vec<Issue>) -> AppState {
+    AppState {
         issues,
         ..AppState::default()
-    };
-    App::new(test_config(), state)
+    }
 }
 
 #[cfg(test)]
@@ -75,5 +139,16 @@ mod tests {
 
         let titled = test_issue_titled("bork-2", "Fix login", Column::Todo);
         assert_eq!(titled.title, "Fix login");
+    }
+
+    #[test]
+    fn a_test_project_is_the_bork_project_with_its_issues_saved() {
+        let issues = vec![test_issue("bork-1", Column::Todo)];
+        let project = test_project(issues.clone());
+        assert_eq!(project.config.project_name, "bork");
+        assert_eq!(project.issues, issues);
+        // Nothing to merge or save until a test changes the board.
+        assert_eq!(project.base_issues, issues);
+        assert!(!project.is_dirty());
     }
 }

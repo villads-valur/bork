@@ -46,6 +46,10 @@ impl AgentProvider for Cursor {
         true
     }
 
+    fn reports_status(&self) -> bool {
+        false
+    }
+
     fn build_cmd(&self, ctx: &LaunchContext) -> (String, Option<String>, Option<String>) {
         build_cmd_with_minter(ctx, mint_chat_id)
     }
@@ -168,6 +172,7 @@ mod tests {
             prompt_subst: "\"$(cat '/prompt')\"",
             prompt_cleanup: "; rm -f '/prompt'",
             current_session,
+            brief_on_resume: false,
             build_prompt: &|| {
                 assert!(current_session.is_none(), "resume must not build a prompt");
                 "First message".to_string()

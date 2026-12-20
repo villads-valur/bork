@@ -4,7 +4,7 @@
 //! tmux-only behaviour, like the `bork-tui` wrapper session and popups, stays
 //! in `tmux` and isn't exposed here.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use crate::error::AppError;
@@ -95,6 +95,56 @@ pub fn list_sessions() -> HashSet<String> {
     match backend() {
         Backend::Tmux => tmux::list_sessions(),
         Backend::Rex => rex::list_sessions(),
+    }
+}
+
+/// One poll of the live sessions.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SessionPoll {
+    pub names: HashSet<String>,
+    /// When you last looked at each session, in seconds since the epoch.
+    /// Empty under Rex, which doesn't report it, so nothing there ever
+    /// counts as unread.
+    pub seen: HashMap<String, u64>,
+    /// When each session was created. Empty under Rex.
+    pub created: HashMap<String, u64>,
+    /// Sessions whose agent has exited, leaving the pane at its shell.
+    /// Empty under Rex.
+    pub exited: HashSet<String>,
+    /// When the poll ran, in seconds since the epoch.
+    pub at: u64,
+}
+
+/// How long a new session may sit at its shell before its agent counts as
+/// exited: the launch command is typed in after the session exists.
+const LAUNCH_GRACE_SECS: u64 = 15;
+
+pub fn poll_sessions() -> SessionPoll {
+    let at = crate::clock::unix_now();
+    match backend() {
+        Backend::Tmux => {
+            let times = tmux::list_session_times(at);
+            let exited = tmux::sessions_at_a_shell()
+                .into_iter()
+                .filter(|name| {
+                    times
+                        .get(name)
+                        .is_some_and(|times| times.created + LAUNCH_GRACE_SECS <= at)
+                })
+                .collect();
+            SessionPoll {
+                names: times.keys().cloned().collect(),
+                seen: times.iter().map(|(n, t)| (n.clone(), t.seen)).collect(),
+                created: times.iter().map(|(n, t)| (n.clone(), t.created)).collect(),
+                exited,
+                at,
+            }
+        }
+        Backend::Rex => SessionPoll {
+            names: rex::list_sessions(),
+            at,
+            ..Default::default()
+        },
     }
 }
 

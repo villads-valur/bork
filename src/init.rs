@@ -5,6 +5,7 @@ use std::process::Stdio;
 
 use anyhow::{bail, Context};
 
+use crate::toml_lite;
 use crate::types::AgentKind;
 
 pub const WORKTREE_SKILL: &str = include_str!("../skills/worktree.md");
@@ -77,6 +78,7 @@ pub fn extract_repo_name(repo: &str) -> anyhow::Result<String> {
 /// just the exit code, which matters for the import summary printed after
 /// the progress has scrolled away.
 pub fn clone_repo(url: &str, main_dir: &Path) -> anyhow::Result<()> {
+    // Not through `run`: stderr is shown as it arrives, which needs the child.
     let mut child = crate::external::git_command()
         .args(["clone", "--progress", "--", url])
         .arg(main_dir)
@@ -156,6 +158,9 @@ pub fn run_init(
 
     let repo_name = extract_repo_name(repo)?;
     let dir_name = directory.unwrap_or(&repo_name);
+    crate::project_name::validate(dir_name).map_err(|error| {
+        anyhow::anyhow!("{error} Pass a name after the repo: bork init {repo} <name>")
+    })?;
     let container = cwd.join(dir_name);
 
     if container.exists() {
@@ -164,6 +169,10 @@ pub fn run_init(
             dir_name
         );
     }
+
+    crate::project_name::validate_unregistered(dir_name, &container).map_err(|error| {
+        anyhow::anyhow!("{error} Pass another name after the repo: bork init {repo} <name>")
+    })?;
 
     let clone_url = normalize_repo_url(repo);
     let main_dir = container.join("main");
@@ -178,8 +187,9 @@ pub fn run_init(
 
     // Write config.toml
     let config_content = format!(
-        "project_name = \"{}\"\nagent_kind = \"{}\"\n",
-        dir_name, agent_kind,
+        "project_name = {}\nagent_kind = {}\n",
+        toml_lite::quote(dir_name),
+        toml_lite::quote(&agent_kind.to_string()),
     );
     fs::write(bork_dir.join("config.toml"), config_content)
         .context("Failed to write config.toml")?;
@@ -563,6 +573,32 @@ mod tests {
     }
 
     #[test]
+    fn init_refuses_a_name_that_cant_be_a_branch_and_creates_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let name = r#"my "quoted" proj"#;
+
+        let error = run_init("acme/repo", Some(name), AgentKind::Claude, Some(tmp.path()))
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("for example 'my-quoted-proj'"), "{error}");
+        assert!(error.contains("bork init acme/repo <name>"), "{error}");
+        assert!(!tmp.path().join(name).exists());
+    }
+
+    #[test]
+    fn init_refuses_a_repo_name_that_cant_be_a_project_name() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let error = run_init("vercel/next.js", None, AgentKind::Claude, Some(tmp.path()))
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("for example 'next-js'"), "{error}");
+        assert!(!tmp.path().join("next.js").exists());
+    }
+
+    #[test]
     fn init_defaults_directory_to_repo_name() {
         let tmp =
             std::env::temp_dir().join(format!("bork-test-default-dir-{}", std::process::id()));
@@ -618,6 +654,33 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn init_refuses_a_name_another_project_has_before_cloning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let registered = tmp.path().join("elsewhere/api");
+        fs::create_dir_all(registered.join(".bork")).unwrap();
+        fs::write(
+            registered.join(".bork/config.toml"),
+            "project_name = \"api\"\n",
+        )
+        .unwrap();
+
+        with_isolated_config(tmp.path(), || {
+            crate::global_config::register_project("api", &registered).unwrap();
+
+            let err = run_init(
+                "owner/repo",
+                Some("api"),
+                AgentKind::Claude,
+                Some(tmp.path()),
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("already registered"), "{err}");
+        });
+        assert!(!tmp.path().join("api").exists());
     }
 
     #[test]

@@ -62,14 +62,12 @@ pub fn host_name() -> String {
 fn local_host_name() -> Option<String> {
     // Absolute path: a trimmed PATH (launchd, cron, agents) often lacks
     // /usr/sbin, and silently falling back would change the file name.
-    let out = std::process::Command::new("/usr/sbin/scutil")
-        .args(["--get", "LocalHostName"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    out.status
-        .success()
-        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+    crate::external::run::stdout(
+        std::process::Command::new("/usr/sbin/scutil")
+            .args(["--get", "LocalHostName"])
+            .stdin(std::process::Stdio::null()),
+    )
+    .ok()
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -575,12 +573,7 @@ fn project_part(
 /// Whether the checkout at `repo` has at least one remote. A repo git can't
 /// read counts as having none, so it gets reported rather than ignored.
 fn has_remote(repo: &Path) -> bool {
-    crate::external::git_command()
-        .arg("-C")
-        .arg(repo)
-        .arg("remote")
-        .output()
-        .is_ok_and(|out| out.status.success() && !out.stdout.trim_ascii().is_empty())
+    crate::external::git_stdout(repo, &["remote"]).is_ok_and(|remotes| !remotes.is_empty())
 }
 
 /// Write the archive unless its content matches the last one written to the
@@ -783,7 +776,15 @@ mod tests {
             &dir.path().join(".bork/config.toml"),
             &format!("project_name = \"{name}\"\n[backup]\nenabled = {enabled}\n"),
         );
-        crate::global_config::register_project(name, dir.path()).unwrap();
+        // Straight into the registry: it may hold two projects with one name
+        // from before registering refused that, and backups keep them apart.
+        let mut registry = crate::global_config::load_global_config();
+        registry.projects.push(crate::global_config::ProjectEntry {
+            name: name.to_string(),
+            path: crate::global_config::normalize_path(dir.path()),
+            label: None,
+        });
+        crate::global_config::save_global_config(&registry).unwrap();
         dir
     }
 

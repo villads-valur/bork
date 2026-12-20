@@ -170,6 +170,84 @@ pub fn list_sessions() -> HashSet<String> {
         .unwrap_or_default()
 }
 
+/// When a session was created and last looked at, in seconds since the epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionTimes {
+    pub created: u64,
+    /// `now` while a client is attached, else its last attach (0 when it
+    /// never had one).
+    pub seen: u64,
+}
+
+/// Every session with its times (one tmux call).
+pub fn list_session_times(now: u64) -> HashMap<String, SessionTimes> {
+    let format =
+        "#{session_name}\t#{session_attached}\t#{session_last_attached}\t#{session_created}";
+    tmux_stdout(&["list-sessions", "-F", format])
+        .map(|stdout| parse_session_times(&stdout, now))
+        .unwrap_or_default()
+}
+
+fn parse_session_times(stdout: &str, now: u64) -> HashMap<String, SessionTimes> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let name = fields.next().filter(|name| !name.is_empty())?;
+            let attached = fields.next().is_some_and(|clients| clients.trim() != "0");
+            let mut time = || fields.next().and_then(|at| at.trim().parse::<u64>().ok());
+            let last_attached = time().unwrap_or(0);
+            let created = time().unwrap_or(0);
+            let seen = if attached { now } else { last_attached };
+            Some((name.to_string(), SessionTimes { created, seen }))
+        })
+        .collect()
+}
+
+/// Sessions whose first pane is back at its shell with nothing running in
+/// it: the agent bork started there has exited. Empty when the process
+/// table can't be read, so a failed `ps` never reports an exit.
+pub fn sessions_at_a_shell() -> HashSet<String> {
+    let format = "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_pid}";
+    let Ok(stdout) = tmux_stdout(&["list-panes", "-a", "-F", format]) else {
+        return HashSet::new();
+    };
+    let parents: HashSet<u32> = crate::external::ports::build_process_table()
+        .values()
+        .map(|process| process.ppid)
+        .collect();
+    childless_first_panes(&stdout, &parents)
+}
+
+fn childless_first_panes(stdout: &str, parents: &HashSet<u32>) -> HashSet<String> {
+    if parents.is_empty() {
+        return HashSet::new();
+    }
+    // The agent runs in the pane the session was created with.
+    let mut first_panes: HashMap<&str, ((u32, u32), u32)> = HashMap::new();
+    for line in stdout.lines() {
+        let mut fields = line.split('\t');
+        let (Some(session), Some(window), Some(pane), Some(pid)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let (Ok(window), Ok(pane), Ok(pid)) = (window.parse(), pane.parse(), pid.parse()) else {
+            continue;
+        };
+        let position = (window, pane);
+        let first = first_panes.entry(session).or_insert((position, pid));
+        if position < first.0 {
+            *first = (position, pid);
+        }
+    }
+    first_panes
+        .into_iter()
+        .filter(|(_, (_, pid))| !parents.contains(pid))
+        .map(|(session, _)| session.to_string())
+        .collect()
+}
+
 pub fn create_session(name: &str, cwd: &Path) -> Result<(), AppError> {
     create_session_with_env(name, cwd, &[])
 }
@@ -298,11 +376,18 @@ fn is_missing_target(error: &RunError) -> bool {
 /// through its window layer and says "can't find window" (tmux 3.7c). Missing
 /// the latter makes a dead session look like a hard error, which is enough to
 /// wedge a card that can then never be deleted.
+///
+/// No server means no session either. tmux says "no server running" when
+/// the socket is left over from a server that quit, and "error connecting
+/// to <socket> (No such file or directory)" when none was ever started.
+/// Other connection errors (no permission) stay failures.
 fn is_missing_session_error(stderr: &str) -> bool {
     stderr.contains("can't find session")
         || stderr.contains("can't find window")
         || stderr.contains("session not found")
         || stderr.contains("no server running")
+        || (stderr.contains("error connecting to")
+            && stderr.contains("(No such file or directory)"))
 }
 
 pub fn send_keys(session: &str, keys: &str) -> Result<(), AppError> {
@@ -436,7 +521,7 @@ pub fn open_popup(session: &str, title: &str) -> Result<(), AppError> {
     }
 
     let attach_cmd = format!("tmux attach -t {}", shell_escape(&target));
-    let popup_title = format!(" {} ", title);
+    let popup_title = popup_border_title(title, runs_in_wrapper_session());
 
     tmux_run(
         &[
@@ -452,6 +537,16 @@ pub fn open_popup(session: &str, title: &str) -> Result<(), AppError> {
         ],
         session,
     )
+}
+
+/// The popup's border title. Ctrl+q is only bound in the wrapper session's
+/// server, so the way back is only named there.
+fn popup_border_title(title: &str, in_wrapper: bool) -> String {
+    if in_wrapper {
+        format!(" {title} · Ctrl+q: back to board ")
+    } else {
+        format!(" {title} ")
+    }
 }
 
 fn shell_escape(s: &str) -> String {
@@ -541,8 +636,12 @@ mod test_server {
     // tools (an installed `tuicr`) that a test typing the name would start.
     // No prompt: dash prints it in front of the output of a command typed
     // before the shell was ready, so the first line would read `$ output`.
+    // `exit-empty off`: the server would otherwise quit when a test kills
+    // the last session, and a `new-session` from another test that reaches
+    // it at that moment fails.
     const CONFIG: &str = "set -g default-shell /bin/sh\n\
-        set -g default-command 'PATH=/usr/bin:/bin PS1= exec /bin/sh'\n";
+        set -g default-command 'PATH=/usr/bin:/bin PS1= exec /bin/sh'\n\
+        set -g exit-empty off\n";
 
     // `read` returns when the test process dies and its end of stdin closes.
     const WATCHDOG: &str = "trap '' INT TERM HUP\n\
@@ -573,6 +672,17 @@ mod test_server {
             .process_group(0)
             .spawn()
             .unwrap();
+
+        // Started here, once, so two tests never race to start it. Fails
+        // without tmux, and those tests skip themselves.
+        let _ = Command::new("tmux")
+            .arg("-S")
+            .arg(dir.join(SOCKET))
+            .arg("-f")
+            .arg(dir.join(CONFIG_FILE))
+            .arg("start-server")
+            .stderr(Stdio::null())
+            .status();
 
         TestServer {
             dir,
@@ -613,16 +723,67 @@ pub(super) fn capture_pane(target: &str) -> String {
     tmux_stdout(&["capture-pane", "-p", "-t", &exact_target(target)]).unwrap_or_default()
 }
 
+/// Kills a test's session when dropped, so a failed assertion doesn't leave
+/// it on the test server.
+#[cfg(test)]
+pub(super) struct KillOnDrop<'a>(pub &'a str);
+
+#[cfg(test)]
+impl Drop for KillOnDrop<'_> {
+    fn drop(&mut self) {
+        let _ = kill_session(self.0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::wait_until;
 
-    struct KillOnDrop<'a>(&'a str);
+    #[test]
+    fn a_session_was_last_seen_now_while_attached_else_at_its_last_attach() {
+        let stdout = "bork-bork-1\t1\t100\t50\nbork-bork-2\t0\t200\t60\nbork-bork-3\t0\t\t70\n\n";
+        let times = |created, seen| SessionTimes { created, seen };
 
-    impl Drop for KillOnDrop<'_> {
-        fn drop(&mut self) {
-            let _ = kill_session(self.0);
-        }
+        assert_eq!(
+            parse_session_times(stdout, 900),
+            HashMap::from([
+                ("bork-bork-1".to_string(), times(50, 900)),
+                ("bork-bork-2".to_string(), times(60, 200)),
+                // Created detached and never opened.
+                ("bork-bork-3".to_string(), times(70, 0)),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_session_is_at_a_shell_when_nothing_runs_in_its_first_pane() {
+        // bork-1: agent running. bork-2: back at the shell, while a second
+        // window still runs something. bork-3: agent pane is window 1.
+        let panes = "bork-1\t0\t0\t100\nbork-2\t1\t0\t201\nbork-2\t0\t0\t200\nbork-3\t1\t0\t300\n";
+        let parents = HashSet::from([100, 201]);
+
+        assert_eq!(
+            childless_first_panes(panes, &parents),
+            HashSet::from(["bork-2".to_string(), "bork-3".to_string()])
+        );
+        // No process table: nothing is reported as exited.
+        assert_eq!(
+            childless_first_panes(panes, &HashSet::new()),
+            HashSet::new()
+        );
+    }
+
+    #[test]
+    fn the_popup_title_names_the_way_back_only_where_ctrl_q_is_bound() {
+        assert_eq!(
+            popup_border_title("bork-1: Fix it", true),
+            " bork-1: Fix it · Ctrl+q: back to board "
+        );
+        assert_eq!(
+            popup_border_title("bork-1: Fix it", false),
+            " bork-1: Fix it "
+        );
     }
 
     fn wait_for_history(
@@ -631,15 +792,20 @@ mod tests {
         what: &str,
         found: impl Fn(&str) -> bool,
     ) -> String {
-        let mut history = String::new();
-        for _ in 0..50 {
-            history = capture_pane_history(session, lines);
-            if found(&history) {
-                return history;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
-        }
-        panic!("timed out waiting for {what} in session '{session}', pane shows:\n{history}");
+        let history = std::cell::RefCell::new(String::new());
+        wait_until(
+            || {
+                format!(
+                    "{what} in session '{session}', pane shows:\n{}",
+                    history.borrow()
+                )
+            },
+            || {
+                history.replace(capture_pane_history(session, lines));
+                found(&history.borrow())
+            },
+        );
+        history.into_inner()
     }
 
     /// Like issue 51's session next to a missing one for issue 5.
@@ -912,6 +1078,15 @@ mod tests {
             error.contains("tmux list-windows failed for 'bork-no-such-session': "),
             "{error}"
         );
+    }
+
+    #[test]
+    fn a_server_that_was_never_started_has_no_sessions() {
+        // What `has-session`, `kill-session` and `list-panes` all print when
+        // the socket doesn't exist (tmux 3.5a on Linux and 3.8 on macOS).
+        assert!(is_missing_session_error(
+            "error connecting to /private/tmp/tmux-501/default (No such file or directory)"
+        ));
     }
 
     #[test]

@@ -54,11 +54,7 @@ pub fn install_board_binding() -> anyhow::Result<()> {
         return Ok(());
     }
     let path = config_path();
-    let existing = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(e.into()),
-    };
+    let existing = crate::config::read_or_empty(&path)?;
     let board_file =
         crate::global_config::global_config_dir().join(crate::external::rex::BOARD_SESSION_FILE);
     let bork_exe = match bork_on_path(std::env::var_os("PATH")) {

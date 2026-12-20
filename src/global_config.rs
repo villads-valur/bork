@@ -98,10 +98,55 @@ pub(crate) fn normalize_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+/// Agent sessions are named `{project_name}-{issue id}`, so two projects
+/// with one name would attach to and kill each other's sessions. The name
+/// is read from config.toml, since the registry's copy can lag behind it.
+pub fn other_project_named<'a>(
+    entries: &'a [ProjectEntry],
+    name: &str,
+    path: &Path,
+) -> Option<&'a ProjectEntry> {
+    let canonical = normalize_path(path);
+    entries.iter().find(|entry| {
+        normalize_path(&entry.path) != canonical
+            && entry.path.join(".bork").join("config.toml").exists()
+            && crate::config::load_config_from(&entry.path).project_name == name
+    })
+}
+
+pub fn ensure_name_free(name: &str, path: &Path) -> anyhow::Result<()> {
+    name_free_among(&list_projects(), name, path)
+}
+
+fn name_free_among(entries: &[ProjectEntry], name: &str, path: &Path) -> anyhow::Result<()> {
+    let Some(taken) = name_taken_among(entries, name, path) else {
+        return Ok(());
+    };
+    anyhow::bail!(
+        "{taken} Give this one another name: set project_name in {}",
+        path.join(".bork").join("config.toml").display()
+    )
+}
+
+/// Why `name` can't be used for the project at `path`, when another
+/// registered project has it. The caller adds how to pick another name.
+pub fn name_taken(name: &str, path: &Path) -> Option<String> {
+    name_taken_among(&list_projects(), name, path)
+}
+
+fn name_taken_among(entries: &[ProjectEntry], name: &str, path: &Path) -> Option<String> {
+    let other = other_project_named(entries, name, path)?;
+    Some(format!(
+        "a project named '{name}' is already registered at {}. Agent sessions are named after the project, so two projects with one name would share tmux sessions.",
+        other.path.display()
+    ))
+}
+
 pub fn register_project(name: &str, path: &Path) -> anyhow::Result<()> {
     let _lock = lock_config_file();
     let canonical = normalize_path(path);
     let mut config = load_global_config();
+    name_free_among(&config.projects, name, path)?;
 
     if let Some(entry) = config
         .projects
@@ -121,17 +166,27 @@ pub fn register_project(name: &str, path: &Path) -> anyhow::Result<()> {
     save_global_config(&config)
 }
 
+/// Whether the registry already has a project at `path` or one called
+/// `name` (a registered project that was moved keeps its name).
+pub fn knows_project(name: &str, path: &Path) -> bool {
+    let config = load_global_config();
+    has_path(&config, &normalize_path(path)) || config.projects.iter().any(|e| e.name == name)
+}
+
+fn has_path(config: &GlobalConfig, canonical: &Path) -> bool {
+    config
+        .projects
+        .iter()
+        .any(|e| normalize_path(&e.path) == canonical)
+}
+
 pub fn register_if_absent(name: &str, path: &Path) -> anyhow::Result<()> {
     let _lock = lock_config_file();
     let canonical = normalize_path(path);
     let config = load_global_config();
 
-    let already_registered = config
-        .projects
-        .iter()
-        .any(|e| normalize_path(&e.path) == canonical);
-
-    if !already_registered {
+    if !has_path(&config, &canonical) {
+        name_free_among(&config.projects, name, path)?;
         let mut config = config;
         config.projects.push(ProjectEntry {
             name: name.to_string(),
@@ -227,12 +282,9 @@ pub fn list_projects() -> Vec<ProjectEntry> {
 /// callers where "no projects" must not be mistaken for a read failure.
 pub fn try_list_projects() -> anyhow::Result<Vec<ProjectEntry>> {
     let path = global_config_path();
-    let contents = match fs::read_to_string(&path) {
-        Ok(contents) => contents,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(err) => {
-            return Err(anyhow::Error::new(err).context(format!("reading {}", path.display())))
-        }
+    // Only a missing file is "no projects": an empty one is corrupt.
+    let Some(contents) = crate::config::read_if_exists(&path)? else {
+        return Ok(Vec::new());
     };
     let config: GlobalConfig = serde_json::from_str(&contents)
         .map_err(|err| anyhow::anyhow!("parsing {}: {err}", path.display()))?;
@@ -415,6 +467,61 @@ pub(crate) mod tests {
             assert_eq!(projects[0].name, "proj-v2");
 
             let _ = fs::remove_dir_all(&dir);
+        });
+    }
+
+    fn project_dir_named(dir_label: &str, project_name: &str) -> PathBuf {
+        let dir = make_temp_dir(dir_label);
+        fs::write(
+            dir.join(".bork/config.toml"),
+            format!("project_name = \"{project_name}\"\n"),
+        )
+        .unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_name_another_project_has_cannot_be_registered() {
+        with_temp_config("taken-name", || {
+            let first = project_dir_named("taken1", "api");
+            let second = project_dir_named("taken2", "api");
+            register_project("api", &first).unwrap();
+
+            let err = register_project("api", &second).unwrap_err().to_string();
+            assert!(err.contains("already registered"), "{err}");
+            assert!(err.contains(&first.display().to_string()), "{err}");
+            assert!(register_if_absent("api", &second).is_err());
+            assert_eq!(list_projects().len(), 1);
+
+            // Its own name is not a clash, and neither is a free one.
+            register_project("api", &first).unwrap();
+            register_if_absent("api", &first).unwrap();
+            fs::write(second.join(".bork/config.toml"), "project_name = \"web\"\n").unwrap();
+            register_project("web", &second).unwrap();
+            assert_eq!(list_projects().len(), 2);
+
+            let _ = fs::remove_dir_all(&first);
+            let _ = fs::remove_dir_all(&second);
+        });
+    }
+
+    #[test]
+    fn a_name_is_free_once_its_project_was_renamed_in_its_config() {
+        with_temp_config("renamed", || {
+            let first = project_dir_named("renamed1", "api");
+            let second = project_dir_named("renamed2", "api");
+            register_project("api", &first).unwrap();
+            // The registry still says "api" for the first project.
+            fs::write(
+                first.join(".bork/config.toml"),
+                "project_name = \"old-api\"\n",
+            )
+            .unwrap();
+
+            register_project("api", &second).unwrap();
+
+            let _ = fs::remove_dir_all(&first);
+            let _ = fs::remove_dir_all(&second);
         });
     }
 

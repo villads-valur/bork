@@ -47,6 +47,10 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
         comments,
         pruned,
         roll_up,
+        // Drawn by `status_spans`, which `card_height` shares.
+        agent_prompt: _,
+        unread_reply: _,
+        busy_stale: _,
     } = &ctx.facts;
 
     let orchestrator = ctx.issue.kind == IssueKind::Orchestrator;
@@ -192,6 +196,21 @@ fn status_spans(
             Style::default().fg(styles::agent_status_color(&ctx.agent_status)),
         ));
         spans.push(Span::styled(format!(" {label}"), styles::dim_style()));
+    } else if ctx.facts.busy_stale {
+        spans.push(Span::styled(
+            ctx.agent_status.symbol(),
+            Style::default().fg(styles::agent_status_color(&ctx.agent_status)),
+        ));
+        spans.push(Span::styled(" busy?", styles::dim_style()));
+    } else if let Some(reply) = ctx.facts.unread_reply {
+        spans.push(Span::styled(
+            styles::UNREAD_SYMBOL,
+            Style::default().fg(styles::UNREAD),
+        ));
+        spans.push(Span::styled(
+            format!(" {reply}"),
+            Style::default().fg(styles::TEXT),
+        ));
     }
     if review_request {
         push_separated(
@@ -201,18 +220,20 @@ fn status_spans(
     }
     if let Some(attention) = attention.filter(|attention| !shown_with_the_prs(*attention)) {
         let (badge, color) = styles::attention_badge(attention);
-        // A blocked agent says what it waits for: a permission, an approval
-        // or an answer.
-        let text = match attention {
-            Attention::AgentBlocked => format!("\u{2691} {}", ctx.agent_status),
-            _ => badge.to_string(),
-        };
         push_separated(
             &mut spans,
             Span::styled(
-                text,
+                badge,
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ),
+        );
+    }
+    // What a waiting agent asks goes last, so a narrow card cuts the
+    // question and never the badge.
+    if let Some(prompt) = ctx.facts.agent_prompt {
+        push_separated(
+            &mut spans,
+            Span::styled(prompt.to_string(), Style::default().fg(styles::TEXT)),
         );
     }
     (!spans.is_empty()).then_some(spans)
