@@ -7916,7 +7916,7 @@ mod tests {
         let waiting = |ctx: &mut crate::ui::card::CardContext| {
             ctx.agent_status = crate::types::AgentStatus::WaitingInput;
             ctx.facts.attention = Some(crate::attention::Attention::AgentQuestion);
-            ctx.facts.agent_prompt = Some("Which colour do you prefer, red or blue?");
+            ctx.facts.agent.prompt = Some("Which colour do you prefer, red or blue?");
         };
 
         let rows = buffer_rows(&august_card(&app, &issue, 60, waiting));
@@ -7939,14 +7939,14 @@ mod tests {
 
         let rows = buffer_rows(&august_card(&app, &issue, 50, |ctx| {
             ctx.agent_status = crate::types::AgentStatus::Idle;
-            ctx.facts.unread_reply = Some("Should I open a PR?");
+            ctx.facts.agent.unread_reply = Some("Should I open a PR?");
         }));
         assert_eq!(rows.len(), 4, "{rows:?}");
         assert!(rows[2].contains("◉ Should I open a PR?"), "{}", rows[2]);
 
         let rows = buffer_rows(&august_card(&app, &issue, 50, |ctx| {
             ctx.agent_status = crate::types::AgentStatus::Unknown;
-            ctx.facts.busy_stale = true;
+            ctx.facts.agent.busy_is_stale = true;
         }));
         assert!(rows[2].contains("? busy?"), "{}", rows[2]);
     }

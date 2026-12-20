@@ -48,9 +48,7 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
         pruned,
         roll_up,
         // Drawn by `status_spans`, which `card_height` shares.
-        agent_prompt: _,
-        unread_reply: _,
-        busy_stale: _,
+        agent: _,
     } = &ctx.facts;
 
     let orchestrator = ctx.issue.kind == IssueKind::Orchestrator;
@@ -196,13 +194,13 @@ fn status_spans(
             Style::default().fg(styles::agent_status_color(&ctx.agent_status)),
         ));
         spans.push(Span::styled(format!(" {label}"), styles::dim_style()));
-    } else if ctx.facts.busy_stale {
+    } else if ctx.facts.agent.busy_is_stale {
         spans.push(Span::styled(
             ctx.agent_status.symbol(),
             Style::default().fg(styles::agent_status_color(&ctx.agent_status)),
         ));
         spans.push(Span::styled(" busy?", styles::dim_style()));
-    } else if let Some(reply) = ctx.facts.unread_reply {
+    } else if let Some(reply) = ctx.facts.agent.unread_reply {
         spans.push(Span::styled(
             styles::UNREAD_SYMBOL,
             Style::default().fg(styles::UNREAD),
@@ -230,7 +228,7 @@ fn status_spans(
     }
     // What a waiting agent asks goes last, so a narrow card cuts the
     // question and never the badge.
-    if let Some(prompt) = ctx.facts.agent_prompt {
+    if let Some(prompt) = ctx.facts.agent.prompt {
         push_separated(
             &mut spans,
             Span::styled(prompt.to_string(), Style::default().fg(styles::TEXT)),

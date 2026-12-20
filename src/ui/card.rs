@@ -8,7 +8,7 @@ use crate::app::CardSize;
 use crate::attention::Attention;
 use crate::text::count_of;
 use crate::types::{AgentStatus, Issue, IssueKind, PrState, PrStatus, WorktreeStatus};
-use crate::ui::card_facts::{CardFacts, CardPr, CardPrs};
+use crate::ui::card_facts::{AgentReport, CardFacts, CardPr, CardPrs};
 use crate::ui::styles;
 
 pub const CARD_HEIGHT: u16 = 7;
@@ -70,14 +70,12 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
         review_request,
         attention,
         need: _,
+        agent,
         prs,
         missing_pr_status,
         comments,
         pruned,
         roll_up,
-        agent_prompt: _,
-        unread_reply: _,
-        busy_stale: _,
     } = &ctx.facts;
     let max_width = inner.width as usize;
     let title_text = styles::truncate(&ctx.issue.title, max_width);
@@ -91,7 +89,7 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
     };
     let mut lines = vec![
         title_line,
-        format_status_line(ctx, *review_request, *attention, max_width),
+        format_status_line(ctx, *review_request, *attention, *agent, max_width),
     ];
     if inner.height > 2 {
         lines.extend(
@@ -192,6 +190,7 @@ fn format_status_line(
     ctx: &CardContext,
     review_request: bool,
     attention: Option<Attention>,
+    agent: AgentReport,
     max_width: usize,
 ) -> Line<'static> {
     if ctx.issue.kind == IssueKind::NonAgentic {
@@ -221,39 +220,36 @@ fn format_status_line(
     // A waiting agent shows what it asks and an unread reply shows its
     // text, so you can triage from the board. Otherwise the activity names
     // the tool a busy agent is running, and the status says the rest.
-    let (symbol, symbol_color, label, label_style) =
-        match (ctx.facts.agent_prompt, ctx.facts.unread_reply) {
-            (Some(prompt), _) => (
+    let (symbol, symbol_color, label, label_style) = match (agent.prompt, agent.unread_reply) {
+        (Some(prompt), _) => (
+            ctx.agent_status.symbol(),
+            status_color,
+            prompt.to_string(),
+            Style::default().fg(styles::TEXT),
+        ),
+        (None, Some(reply)) => (
+            styles::UNREAD_SYMBOL,
+            styles::UNREAD,
+            reply.to_string(),
+            Style::default().fg(styles::TEXT),
+        ),
+        (None, None) => {
+            let label = match ctx.activity {
+                Some(activity) if !activity.is_empty() && ctx.agent_status == AgentStatus::Busy => {
+                    activity.to_string()
+                }
+                // It said busy long ago and nothing since.
+                _ if agent.busy_is_stale => "busy?".to_string(),
+                _ => ctx.agent_status.to_string(),
+            };
+            (
                 ctx.agent_status.symbol(),
                 status_color,
-                prompt.to_string(),
-                Style::default().fg(styles::TEXT),
-            ),
-            (None, Some(reply)) => (
-                styles::UNREAD_SYMBOL,
-                styles::UNREAD,
-                reply.to_string(),
-                Style::default().fg(styles::TEXT),
-            ),
-            (None, None) => {
-                let label = match ctx.activity {
-                    Some(activity)
-                        if !activity.is_empty() && ctx.agent_status == AgentStatus::Busy =>
-                    {
-                        activity.to_string()
-                    }
-                    // It said busy long ago and nothing since.
-                    _ if ctx.facts.busy_stale => "busy?".to_string(),
-                    _ => ctx.agent_status.to_string(),
-                };
-                (
-                    ctx.agent_status.symbol(),
-                    status_color,
-                    label,
-                    styles::dim_style(),
-                )
-            }
-        };
+                label,
+                styles::dim_style(),
+            )
+        }
+    };
 
     let mut spans = vec![
         Span::styled(session_indicator, session_style),
@@ -671,7 +667,14 @@ mod tests {
             search_query: "",
             facts: CardFacts::gather(project, issue, None),
         };
-        let line = format_status_line(&ctx, ctx.facts.review_request, ctx.facts.attention, width);
+        let facts = &ctx.facts;
+        let line = format_status_line(
+            &ctx,
+            facts.review_request,
+            facts.attention,
+            facts.agent,
+            width,
+        );
         assert!(line.width() <= width, "{line:?} overflows {width}");
         line.spans.iter().map(|s| s.content.as_ref()).collect()
     }

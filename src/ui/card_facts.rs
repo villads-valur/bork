@@ -20,6 +20,7 @@ pub struct CardFacts<'a> {
     pub attention: Option<Attention>,
     /// What the card needs from you, when it counts toward the needs-you total.
     pub need: Option<Need>,
+    pub agent: AgentReport<'a>,
     pub prs: CardPrs<'a>,
     /// Why a PR's status isn't known, or `None` while GitHub is still loading.
     pub missing_pr_status: Option<&'static str>,
@@ -30,12 +31,17 @@ pub struct CardFacts<'a> {
     /// For a rolled-up orchestrator card: how many issues it hides and how
     /// many of those need you.
     pub roll_up: Option<(usize, usize)>,
-    /// What a waiting agent asks: its question, or the command to approve.
-    pub agent_prompt: Option<&'a str>,
-    /// An idle agent's last reply, until its session is seen.
+}
+
+/// What the agent last told the board, shown in place of its plain status.
+#[derive(Clone, Copy)]
+pub struct AgentReport<'a> {
+    /// What a waiting agent asks.
+    pub prompt: Option<&'a str>,
+    /// The last line of a finished turn you haven't looked at.
     pub unread_reply: Option<&'a str>,
-    /// The agent said busy long ago and nothing since.
-    pub busy_stale: bool,
+    /// It said busy long ago and nothing since.
+    pub busy_is_stale: bool,
 }
 
 /// The card's PRs.
@@ -73,14 +79,16 @@ impl<'a> CardFacts<'a> {
                 == Some(PrImportSource::ReviewRequested),
             attention,
             need: Need::of(attention, project.comments_awaiting_you(issue)),
+            agent: AgentReport {
+                prompt: project.agent_prompt(issue),
+                unread_reply: project.unread_reply(issue),
+                busy_is_stale: project.agent_busy_is_stale(issue),
+            },
             prs: card_prs(project, issue, pr),
             missing_pr_status: (!live.github_loading()).then(|| live.missing_github_status()),
             comments: project.unresolved_comments(issue),
             pruned: pruned_indicator_text(issue),
             roll_up: project.roll_up_summary(issue),
-            agent_prompt: project.agent_prompt(issue),
-            unread_reply: project.unread_reply(issue),
-            busy_stale: project.agent_busy_is_stale(issue),
         }
     }
 }
