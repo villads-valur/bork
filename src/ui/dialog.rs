@@ -103,7 +103,7 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
         );
     }
 
-    if dialog.github_available && dialog.kind != IssueKind::Orchestrator {
+    if dialog.shows_github_pr() {
         let numbers: Vec<String> = dialog
             .github_prs
             .iter()
