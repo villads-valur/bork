@@ -16,6 +16,7 @@ pub struct CardFacts<'a> {
     /// The card was imported because someone asked you to review its PR.
     pub review_request: bool,
     pub attention: Option<Attention>,
+    pub agent: AgentReport<'a>,
     pub prs: CardPrs<'a>,
     /// Why a PR's status isn't known, or `None` while GitHub is still loading.
     pub missing_pr_status: Option<&'static str>,
@@ -26,6 +27,17 @@ pub struct CardFacts<'a> {
     /// For a rolled-up orchestrator card: how many issues it hides and how
     /// many of those need you.
     pub roll_up: Option<(usize, usize)>,
+}
+
+/// What the agent last told the board, shown in place of its plain status.
+#[derive(Clone, Copy)]
+pub struct AgentReport<'a> {
+    /// What a waiting agent asks.
+    pub prompt: Option<&'a str>,
+    /// The last line of a finished turn you haven't looked at.
+    pub unread_reply: Option<&'a str>,
+    /// It said busy long ago and nothing since.
+    pub busy_is_stale: bool,
 }
 
 /// The card's PRs.
@@ -61,6 +73,11 @@ impl<'a> CardFacts<'a> {
             review_request: issue.primary_pr_import_source()
                 == Some(PrImportSource::ReviewRequested),
             attention: project.attention_for(issue),
+            agent: AgentReport {
+                prompt: project.agent_prompt(issue),
+                unread_reply: project.unread_reply(issue),
+                busy_is_stale: project.agent_busy_is_stale(issue),
+            },
             prs: card_prs(project, issue, pr),
             missing_pr_status: (!live.github_loading()).then(|| live.missing_github_status()),
             comments: project.unresolved_comments(issue),

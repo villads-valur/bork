@@ -146,6 +146,19 @@ impl From<Focus> for Overlay {
 }
 
 impl App {
+    /// What is open over the board. Only `app` can set it, so an overlay
+    /// opens through the `open_*` methods.
+    pub fn overlay(&self) -> &Overlay {
+        &self.overlay
+    }
+
+    /// Put a test's app in a state no `open_*` method builds from a plain
+    /// fixture, like a prune list without worktrees on disk.
+    #[cfg(test)]
+    pub fn set_overlay(&mut self, overlay: Overlay) {
+        self.overlay = overlay;
+    }
+
     pub fn input_mode(&self) -> InputMode {
         self.overlay.input_mode()
     }

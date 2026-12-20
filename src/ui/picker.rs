@@ -175,8 +175,7 @@ pub fn footer_line(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AppState;
-    use crate::test_support::test_config;
+    use crate::test_support::test_app;
 
     use crate::ui::test_screen as screen;
 
@@ -247,7 +246,7 @@ mod tests {
     }
 
     fn picker_screen(picker: Picker) -> Vec<String> {
-        let app = App::new(test_config(), AppState::default());
+        let app = test_app(vec![]);
         screen(80, 30, |frame| render(frame, &app, picker))
     }
 

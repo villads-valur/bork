@@ -296,7 +296,7 @@ fn local_origin_main_sha(repo: &Path) -> Option<String> {
 
 /// Run one step of the update with its output shown to the user.
 fn run_step(command: &mut Command, what: &str) -> anyhow::Result<()> {
-    run::status(command).map_err(|error| anyhow::anyhow!(error.describe(&format!("{what} failed"))))
+    run::status(command).map_err(|error| error.into_anyhow(&format!("{what} failed")))
 }
 
 pub fn run_update() -> anyhow::Result<()> {

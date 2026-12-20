@@ -57,10 +57,6 @@ pub struct AppConfig {
     /// Days a deleted issue stays restorable (`bork issue restore`) before
     /// it is purged. `0` purges on the next sweep.
     pub keep_deleted_days: u64,
-    /// Experimental Cursor cloud agents. Off by default; set it in one
-    /// project's `.bork/config.toml` to try it.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub cloud_agents: bool,
     /// Per-agent launch overrides. Keyed by `AgentKind`. Use
     /// [`AppConfig::launch_args_for`] to resolve mode-specific args.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
@@ -155,7 +151,6 @@ impl AppConfig {
             prune_threshold: DEFAULT_PRUNE_THRESHOLD,
             auto_prune_check_interval: DEFAULT_AUTO_PRUNE_CHECK_INTERVAL,
             keep_deleted_days: DEFAULT_KEEP_DELETED_DAYS,
-            cloud_agents: false,
             agent_launch: HashMap::new(),
         }
     }
@@ -518,7 +513,6 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     ),
     ConfigKey::new("keep_deleted_days", Field::U64(slot!(keep_deleted_days))),
     ConfigKey::new("debug", Field::Bool(slot!(debug))),
-    ConfigKey::new("cloud_agents", Field::Bool(slot!(cloud_agents))),
     ConfigKey::new("multiplexer", Field::Multiplexer).global_only(),
 ];
 
@@ -929,19 +923,50 @@ fn symlink_target(path: &Path) -> PathBuf {
     }
 }
 
-/// A file's text, or an empty string when it doesn't exist. Any other read
-/// error is returned, so a file we can't read is never rewritten as if empty.
-fn read_or_empty(path: &Path) -> anyhow::Result<String> {
+/// A file's text, or `None` when it doesn't exist. Any other read error is
+/// returned, so a file we can't read is never mistaken for a missing one.
+pub fn read_if_exists(path: &Path) -> anyhow::Result<Option<String>> {
     match fs::read_to_string(path) {
-        Ok(contents) => Ok(contents),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Ok(contents) => Ok(Some(contents)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
     }
+}
+
+/// A file's text, or an empty string when it doesn't exist. For files where
+/// missing and empty mean the same, like a config file. Any other read error
+/// is returned, so a file we can't read is never rewritten as if empty.
+pub fn read_or_empty(path: &Path) -> anyhow::Result<String> {
+    Ok(read_if_exists(path)?.unwrap_or_default())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_missing_file_reads_as_absent_or_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("missing.toml");
+        assert_eq!(read_if_exists(&missing).unwrap(), None);
+        assert_eq!(read_or_empty(&missing).unwrap(), "");
+
+        let empty = dir.path().join("empty.toml");
+        fs::write(&empty, "").unwrap();
+        assert_eq!(read_if_exists(&empty).unwrap().as_deref(), Some(""));
+
+        let written = dir.path().join("config.toml");
+        fs::write(&written, "debug = true\n").unwrap();
+        assert_eq!(read_or_empty(&written).unwrap(), "debug = true\n");
+
+        // A path that exists but can't be read as a file is an error that
+        // names it, not an empty file.
+        let error = read_or_empty(dir.path()).unwrap_err();
+        assert!(
+            format!("{error:#}").starts_with(&format!("reading {}", dir.path().display())),
+            "{error:#}"
+        );
+    }
 
     #[test]
     fn multiplexer_setting_reads_the_top_level_key() {
@@ -1008,7 +1033,6 @@ mod tests {
             ("auto_prune_check_interval", "3600", "3600"),
             ("keep_deleted_days", "0", "0"),
             ("debug", "true", "true"),
-            ("cloud_agents", "true", "true"),
         ];
         let sampled: Vec<&str> = samples.iter().map(|(name, _, _)| *name).collect();
         let settable: Vec<&str> = CONFIG_KEYS
@@ -1983,11 +2007,9 @@ args = ["--dangerously-skip-permissions"]
         );
     }
 
-    // --- Cursor cloud agents (bork-214) ---
-
-    /// A `state.json` as written before cloud agents existed: one plain
-    /// agentic issue with a session, a link and a PR, and one orchestrator.
-    const PRE_CLOUD_STATE: &str = r#"{
+    /// A `state.json` as an older bork wrote it: one plain agentic issue
+    /// with a session, a link and a PR, and one orchestrator.
+    const OLDER_STATE: &str = r#"{
   "issues": [
     {
       "id": "bork-1",
@@ -2040,90 +2062,58 @@ args = ["--dangerously-skip-permissions"]
 }"#;
 
     #[test]
-    fn pre_cloud_state_loads_and_saves_byte_for_byte() {
+    fn older_state_loads_and_saves_byte_for_byte() {
         let dir = temp_project();
-        fs::write(dir.path().join(".bork/state.json"), PRE_CLOUD_STATE).unwrap();
+        fs::write(dir.path().join(".bork/state.json"), OLDER_STATE).unwrap();
 
-        let state = try_load_state(dir.path()).expect("pre-cloud state must load");
+        let state = try_load_state(dir.path()).expect("older state must load");
         assert_eq!(state.issues.len(), 2);
-        assert!(state.issues.iter().all(|issue| issue.cloud.is_none()));
 
         save_state(&state, dir.path()).unwrap();
         let saved = fs::read_to_string(dir.path().join(".bork/state.json")).unwrap();
-        assert_eq!(saved, PRE_CLOUD_STATE);
+        assert_eq!(saved, OLDER_STATE);
     }
 
     #[test]
-    fn cloud_issue_survives_save_load() {
-        use crate::types::{CloudAgent, CloudRunStatus, Column, Issue, IssueKind};
-
+    fn state_with_a_leftover_cloud_field_loads_and_drops_it_on_save() {
         let dir = temp_project();
-        let cloud_issue = Issue {
-            kind: IssueKind::Cloud,
-            prompt: Some("Append one line to README.md".to_string()),
-            cloud: Some(CloudAgent {
-                agent_id: "bc-00000000-0000-4000-8000-000000000000".to_string(),
-                created: true,
-                run_id: Some("run-1".to_string()),
-                url: Some("https://cursor.com/agents?id=bc-0".to_string()),
-                repo_url: "https://github.com/acme/scratch".to_string(),
-                starting_ref: Some("main".to_string()),
-                branch: Some("cursor/readme-line".to_string()),
-                last_run_status: Some(CloudRunStatus::Unknown("PAUSED".to_string())),
-                archived: false,
-                gone: false,
-            }),
-            ..Issue::new(
-                "bork-3",
-                "readme line",
-                Column::InProgress,
-                AgentKind::Cursor,
-            )
-        };
-        let unconfirmed = Issue {
-            kind: IssueKind::Cloud,
-            cloud: Some(CloudAgent {
-                agent_id: "bc-11111111-1111-4111-8111-111111111111".to_string(),
-                repo_url: "git@github.com:acme/scratch.git".to_string(),
-                ..Default::default()
-            }),
-            ..Issue::new("bork-4", "pending", Column::Todo, AgentKind::Cursor)
-        };
-        let state = AppState {
-            issues: vec![cloud_issue.clone(), unconfirmed.clone()],
-            last_prune_at: None,
-            deleted_issues: Vec::new(),
-        };
+        let with_cloud = OLDER_STATE.replacen(
+            r#""worktree": "bork-1-local-work","#,
+            r#""worktree": "bork-1-local-work",
+      "cloud": {
+        "agent_id": "bc-00000000-0000-4000-8000-000000000000",
+        "created": true,
+        "repo_url": "https://github.com/acme/scratch",
+        "last_run_status": "FINISHED"
+      },"#,
+            1,
+        );
+        assert_ne!(with_cloud, OLDER_STATE);
+        fs::write(dir.path().join(".bork/state.json"), with_cloud).unwrap();
+
+        let state = try_load_state(dir.path()).expect("a leftover cloud field must load");
+        assert_eq!(state.issues[0].id, "bork-1");
+        assert_eq!(
+            state.issues[0].worktree.as_deref(),
+            Some("bork-1-local-work")
+        );
 
         save_state(&state, dir.path()).unwrap();
-        let raw = fs::read_to_string(dir.path().join(".bork/state.json")).unwrap();
-        assert!(raw.contains(r#""kind": "Cloud""#), "{raw}");
-        assert!(raw.contains(r#""last_run_status": "PAUSED""#), "{raw}");
-
-        let loaded = try_load_state(dir.path()).expect("cloud state must load");
-        assert_eq!(loaded.issues, vec![cloud_issue, unconfirmed]);
+        let saved = fs::read_to_string(dir.path().join(".bork/state.json")).unwrap();
+        assert_eq!(saved, OLDER_STATE);
     }
 
     #[test]
-    fn cloud_agents_defaults_off() {
-        let cfg = merge_to_app("", "");
-        assert!(!cfg.cloud_agents);
-        assert!(!AppConfig::default().cloud_agents);
-    }
+    fn config_with_a_leftover_cloud_agents_key_loads_without_a_warning() {
+        let leftover = "cloud_agents = true\nbase_branch = \"develop\"\n";
+        let (_, warnings) = toml_lite::parse_with_warnings(leftover);
+        assert_eq!(warnings, Vec::<String>::new());
 
-    #[test]
-    fn cloud_agents_project_overrides_global() {
-        assert!(merge_to_app("", "cloud_agents = true").cloud_agents);
-        assert!(!merge_to_app("cloud_agents = true", "cloud_agents = false").cloud_agents);
-    }
-
-    #[test]
-    fn app_config_serialization_omits_cloud_agents_when_off() {
-        let mut cfg = merge_to_app("", "");
-        let off = serde_json::to_string(&cfg).unwrap();
-        assert!(!off.contains("cloud_agents"), "{off}");
-        cfg.cloud_agents = true;
-        let on = serde_json::to_string(&cfg).unwrap();
-        assert!(on.contains(r#""cloud_agents":true"#), "{on}");
+        let config = merge_to_app(leftover, leftover);
+        assert_eq!(config.base_branch, "develop");
+        assert_eq!(
+            serde_json::to_value(&config).unwrap(),
+            serde_json::to_value(merge_to_app("", "base_branch = \"develop\"")).unwrap()
+        );
     }
 }

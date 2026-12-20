@@ -39,6 +39,13 @@ pub fn render_header(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(ratatui::style::Color::Yellow),
         ));
     }
+    let unread = app.visible_unread_count();
+    if unread > 0 {
+        title_spans.push(Span::styled(
+            format!(" {} {unread} unread ", styles::UNREAD_SYMBOL),
+            Style::default().fg(styles::UNREAD),
+        ));
+    }
     if let Some(base) = app.active_project().live.base_sync.as_ref() {
         if base.behind > 0 {
             title_spans.push(Span::styled(
@@ -148,8 +155,23 @@ fn render_text_input(frame: &mut Frame, area: Rect, text: &str) {
     frame.render_widget(Paragraph::new(line), area);
 }
 
+fn render_message(frame: &mut Frame, area: Rect, message: &str, kind: MessageKind) {
+    let color = match kind {
+        MessageKind::Info => styles::DIM,
+        MessageKind::Warning => ratatui::style::Color::Yellow,
+        MessageKind::Error => ratatui::style::Color::Red,
+    };
+    let line = Line::from(Span::styled(
+        format!(" {message}"),
+        Style::default().fg(color),
+    ));
+    frame.render_widget(Paragraph::new(line), area);
+}
+
 fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
-    match &app.overlay {
+    // Takes the row from everything except an overlay typing into it.
+    let unsaved = app.save_warning();
+    match app.overlay() {
         Overlay::Confirm(confirm) => {
             let line = Line::from(Span::styled(
                 format!(" {}", confirm.message),
@@ -168,7 +190,7 @@ fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
             render_text_input(frame, area, &format!(" Rename: {}", rename.buffer));
             return;
         }
-        Overlay::Sidebar => {
+        Overlay::Sidebar if unsaved.is_none() => {
             render_hints(
                 frame,
                 area,
@@ -191,19 +213,19 @@ fn render_footer_content(frame: &mut Frame, app: &App, area: Rect) {
         | Overlay::ImportPicker(_)
         | Overlay::LinkPicker(_)
         | Overlay::Help { .. }
-        | Overlay::DebugInspector(_) => return,
-        Overlay::None | Overlay::PruneDialog(_) => {}
+        | Overlay::DebugInspector(_)
+            if unsaved.is_none() =>
+        {
+            return
+        }
+        _ => {}
     }
 
-    // Temporary message
-    if let Some((msg, kind)) = app.message() {
-        let color = match kind {
-            MessageKind::Info => styles::DIM,
-            MessageKind::Warning => ratatui::style::Color::Yellow,
-            MessageKind::Error => ratatui::style::Color::Red,
-        };
-        let left = Line::from(Span::styled(format!(" {msg}"), Style::default().fg(color)));
-        frame.render_widget(Paragraph::new(left), area);
+    let unsaved = unsaved
+        .as_deref()
+        .map(|warning| (warning, MessageKind::Error));
+    if let Some((msg, kind)) = unsaved.or(app.message()) {
+        render_message(frame, area, msg, kind);
         render_right_indicators(frame, app, area);
         return;
     }
@@ -331,8 +353,7 @@ fn render_right_indicators(frame: &mut Frame, app: &App, area: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AppState;
-    use crate::test_support::test_config;
+    use crate::test_support::test_app;
 
     fn footer_row(app: &App, width: u16) -> String {
         crate::ui::test_screen(width, 1, |frame| render_footer(frame, app, frame.area())).remove(0)
@@ -340,7 +361,7 @@ mod tests {
 
     #[test]
     fn right_aligned_content_does_not_move_when_the_spinner_starts() {
-        let mut app = App::new(test_config(), AppState::default());
+        let mut app = test_app(vec![]);
         app.update_available = true;
         let idle = footer_row(&app, 120);
         let notice = idle.find("\u{2191} Update Available").unwrap();
@@ -354,8 +375,46 @@ mod tests {
     }
 
     #[test]
+    fn an_unsaved_board_takes_the_footer_except_from_an_overlay_typing_into_it() {
+        const WARNING: &str = "Couldn't save the bork board: read-only, retrying";
+        let mut app = test_app(vec![]);
+        let retry_at = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        app.project_mut().mark_save_failed(WARNING.into(), retry_at);
+        app.set_message("Moved bork-1 to Done");
+        assert!(footer_row(&app, 120).contains(WARNING));
+
+        app.open_sidebar();
+        assert!(footer_row(&app, 120).contains(WARNING));
+
+        app.set_overlay(Overlay::Search);
+        let searching = footer_row(&app, 120);
+        assert!(searching.starts_with(" /"), "{searching}");
+        assert!(!searching.contains(WARNING));
+    }
+
+    #[test]
+    fn the_footer_says_when_more_than_one_board_is_unsaved() {
+        let mut app = test_app(vec![]);
+        app.add_background_project(
+            crate::test_support::test_config_named("beta"),
+            crate::config::AppState::default(),
+        );
+        let retry_at = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        for project in &mut app.projects {
+            project.mark_save_failed("Couldn't save a board, retrying".into(), retry_at);
+        }
+
+        let row = footer_row(&app, 120);
+
+        assert!(
+            row.contains("Couldn't save a board, retrying (2 boards unsaved)"),
+            "{row}"
+        );
+    }
+
+    #[test]
     fn footer_hints_use_the_shared_key_format() {
-        let app = App::new(test_config(), AppState::default());
+        let app = test_app(vec![]);
         let row = footer_row(&app, 120);
         assert!(row.starts_with(" h/l:focus  j/k:nav  Enter:open"), "{row}");
     }

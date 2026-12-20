@@ -220,8 +220,7 @@ fn viewport(selected: usize, heights: &[u16], room: u16) -> Option<(usize, usize
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AppState;
-    use crate::test_support::{test_app, test_config, test_issue, test_issue_titled};
+    use crate::test_support::{test_app, test_issue, test_issue_titled, test_project};
 
     fn column_rows(issue_count: usize, selected_row: usize, height: u16) -> Vec<String> {
         column_rows_at(40, issue_count, selected_row, height)
@@ -236,11 +235,7 @@ mod tests {
         let issues = (1..=issue_count)
             .map(|n| test_issue(&format!("bork-{n}"), Column::Todo))
             .collect();
-        let state = AppState {
-            issues,
-            ..AppState::default()
-        };
-        let mut project = Project::new(test_config(), state);
+        let mut project = test_project(issues);
         project.cursor.rows[Column::Todo.index()] = selected_row;
 
         crate::ui::test_screen(width, height, |frame| {
@@ -255,16 +250,11 @@ mod tests {
 
     #[test]
     fn a_search_draws_only_the_matching_cards_and_counts_them() {
-        use crate::test_support::test_issue_titled;
-        let state = AppState {
-            issues: vec![
-                test_issue_titled("bork-1", "Fix login", Column::Todo),
-                test_issue_titled("bork-2", "Add feature", Column::Todo),
-                test_issue_titled("bork-3", "Fix crash", Column::Todo),
-            ],
-            ..AppState::default()
-        };
-        let mut app = App::new(test_config(), state);
+        let mut app = test_app(vec![
+            test_issue_titled("bork-1", "Fix login", Column::Todo),
+            test_issue_titled("bork-2", "Add feature", Column::Todo),
+            test_issue_titled("bork-3", "Fix crash", Column::Todo),
+        ]);
         app.set_search_query("fix");
 
         let rows = crate::ui::test_screen(160, 30, |frame| {

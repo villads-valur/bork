@@ -34,6 +34,9 @@ pub fn truncate(s: &str, max: usize) -> String {
 pub const ACCENT: Color = Color::Cyan;
 pub const TEXT: Color = Color::Reset;
 pub const DIM: Color = Color::Gray;
+/// An idle agent whose last reply you haven't seen.
+pub const UNREAD: Color = Color::Cyan;
+pub const UNREAD_SYMBOL: &str = "\u{25c9}";
 pub const BORDER: Color = Color::Gray;
 
 pub fn column_header_style(selected: bool) -> Style {
@@ -66,10 +69,6 @@ pub fn orchestrator_badge_style() -> Style {
     Style::default().fg(Color::Magenta)
 }
 
-pub fn cloud_badge_style() -> Style {
-    Style::default().fg(Color::Blue)
-}
-
 pub fn card_title_style(selected: bool) -> Style {
     if selected {
         accent_bold()
@@ -96,14 +95,15 @@ pub fn attention_badge(attention: Attention) -> (&'static str, Color) {
         Attention::Queue(MergeQueueState::Testing) => ("\u{29d6} testing", Color::Blue),
         Attention::Queue(MergeQueueState::Failed) => ("\u{2717} queue failed", Color::Red),
         Attention::Queue(MergeQueueState::Cancelled) => ("\u{29d6} dequeued", Color::Yellow),
-        Attention::AgentBlocked => ("\u{2691} agent blocked", Color::Yellow),
+        Attention::AgentQuestion => ("? question", Color::Yellow),
+        Attention::AgentApproval => ("\u{2691} approve", Color::Yellow),
         Attention::AgentError => ("\u{2691} agent error", Color::Red),
     }
 }
 
 pub fn agent_status_color(status: &AgentStatus) -> Color {
     match status {
-        AgentStatus::Stopped => Color::Gray,
+        AgentStatus::Stopped | AgentStatus::Exited | AgentStatus::Unknown => Color::Gray,
         AgentStatus::Idle => Color::Blue,
         AgentStatus::Busy => Color::Green,
         AgentStatus::WaitingInput

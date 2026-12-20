@@ -202,12 +202,6 @@ pub enum IssueKind {
     /// spawns issues via `bork issue start`, and monitors their agents.
     #[value(aliases = ["orch", "planner"])]
     Orchestrator,
-    /// A Cursor cloud agent. Runs on Cursor's VMs, so it has no tmux session
-    /// and no worktree; its state lives in `Issue.cloud`. Not agentic in the
-    /// `is_agentic` sense, so no local launch path (including bulk start)
-    /// ever picks it up.
-    #[value(skip)]
-    Cloud,
 }
 
 impl IssueKind {
@@ -229,153 +223,13 @@ impl fmt::Display for IssueKind {
             Self::Agentic => write!(f, "Agentic"),
             Self::NonAgentic => write!(f, "Todo"),
             Self::Orchestrator => write!(f, "Orchestrator"),
-            Self::Cloud => write!(f, "Cloud"),
         }
     }
 }
 
-/// Shown when a kind change is refused by [`Issue::kind_change_allowed`].
-pub const CLOUD_KIND_LOCKED: &str =
-    "cloud issues can't change kind, and other issues can't become cloud issues";
-
-/// Status of a Cursor cloud agent run. Stored as Cursor's own string, and
-/// any value bork doesn't know becomes `Unknown` instead of failing to load:
-/// the API is beta and a new status must not break `state.json`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "String", into = "String")]
-pub enum CloudRunStatus {
-    Creating,
-    Running,
-    Finished,
-    Error,
-    Cancelled,
-    Expired,
-    Unknown(String),
-}
-
-impl CloudRunStatus {
-    /// Map a run status onto the card status and its activity text.
-    /// `error` is the run's (already redacted) error message, if any.
-    fn card_status<'a>(&'a self, error: Option<&'a str>) -> (AgentStatus, Option<&'a str>) {
-        match self {
-            Self::Creating => (AgentStatus::Busy, Some("starting VM")),
-            Self::Running => (AgentStatus::Busy, Some("running")),
-            Self::Finished => (AgentStatus::Idle, None),
-            Self::Error => (AgentStatus::Error, error),
-            Self::Cancelled => (AgentStatus::Idle, Some("cancelled")),
-            Self::Expired => (AgentStatus::Stopped, Some("expired")),
-            Self::Unknown(raw) => (AgentStatus::Idle, Some(raw.as_str())),
-        }
-    }
-}
-
-impl From<String> for CloudRunStatus {
-    fn from(raw: String) -> Self {
-        match raw.as_str() {
-            "CREATING" => Self::Creating,
-            "RUNNING" => Self::Running,
-            "FINISHED" => Self::Finished,
-            "ERROR" => Self::Error,
-            "CANCELLED" => Self::Cancelled,
-            "EXPIRED" => Self::Expired,
-            _ => Self::Unknown(raw),
-        }
-    }
-}
-
-impl From<CloudRunStatus> for String {
-    fn from(status: CloudRunStatus) -> Self {
-        match status {
-            CloudRunStatus::Creating => "CREATING".to_string(),
-            CloudRunStatus::Running => "RUNNING".to_string(),
-            CloudRunStatus::Finished => "FINISHED".to_string(),
-            CloudRunStatus::Error => "ERROR".to_string(),
-            CloudRunStatus::Cancelled => "CANCELLED".to_string(),
-            CloudRunStatus::Expired => "EXPIRED".to_string(),
-            CloudRunStatus::Unknown(raw) => raw,
-        }
-    }
-}
-
-/// Durable facts about a Cursor cloud agent, persisted on `Issue.cloud`.
-/// In-flight run state lives in `LiveState.cloud_runs` instead.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct CloudAgent {
-    /// `bc-<uuid>`, minted by bork before the create request.
-    pub agent_id: String,
-    /// False until Cursor confirms the agent exists.
-    #[serde(default)]
-    pub created: bool,
-    /// Latest run bork knows about.
-    #[serde(default)]
-    pub run_id: Option<String>,
-    /// The agent's Cursor web page.
-    #[serde(default)]
-    pub url: Option<String>,
-    pub repo_url: String,
-    #[serde(default)]
-    pub starting_ref: Option<String>,
-    /// Branch Cursor pushed to, shown on the card only.
-    #[serde(default)]
-    pub branch: Option<String>,
-    /// Last terminal run status seen.
-    #[serde(default)]
-    pub last_run_status: Option<CloudRunStatus>,
-    #[serde(default)]
-    pub archived: bool,
-    /// The agent was deleted in Cursor (GET returned 404).
-    #[serde(default)]
-    pub gone: bool,
-}
-
-/// Live, never-persisted state of a cloud agent's latest run, keyed by agent
-/// id in `LiveState.cloud_runs`.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct CloudRunInfo {
-    pub status: Option<CloudRunStatus>,
-    /// Redacted error from the run, or from a failed create attempt.
-    pub error: Option<String>,
-}
-
-/// Card status and activity text for a Cloud issue. Never looks at tmux.
-/// `enabled` is the `cloud_agents` flag; `run` is the issue's entry in
-/// `LiveState.cloud_runs`, if the poller has reported one.
-pub fn cloud_card_status<'a>(
-    enabled: bool,
-    cloud: Option<&'a CloudAgent>,
-    run: Option<&'a CloudRunInfo>,
-) -> (AgentStatus, Option<&'a str>) {
-    if !enabled {
-        return (AgentStatus::Stopped, Some("cloud agents disabled"));
-    }
-    let Some(cloud) = cloud else {
-        return (AgentStatus::Stopped, Some("no cloud agent"));
-    };
-    let run_error = run.and_then(|info| info.error.as_deref());
-    if !cloud.created {
-        if run_error.is_some() {
-            return (AgentStatus::Error, run_error);
-        }
-        return (AgentStatus::Busy, Some("submitting"));
-    }
-    if cloud.gone {
-        return (AgentStatus::Stopped, Some("deleted in Cursor"));
-    }
-    if cloud.archived {
-        return (AgentStatus::Stopped, Some("archived"));
-    }
-    let status = run
-        .and_then(|info| info.status.as_ref())
-        .or(cloud.last_run_status.as_ref());
-    match status {
-        Some(status) => status.card_status(run_error),
-        // Created, but no run status seen yet: the first run is starting.
-        None => (AgentStatus::Busy, None),
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum AgentStatus {
+    #[default]
     Stopped,
     Idle,
     Busy,
@@ -383,6 +237,13 @@ pub enum AgentStatus {
     WaitingPermission,
     WaitingApproval,
     Error,
+    /// The session is alive but its agent exited, leaving the pane at its
+    /// shell. Derived by the board, never written by a hook.
+    Exited,
+    /// The session is alive and bork can't tell what its agent is doing: it
+    /// never reported, or it has been Busy without a word for a long time.
+    /// Derived by the board, never written by a hook.
+    Unknown,
 }
 
 impl AgentStatus {
@@ -393,6 +254,8 @@ impl AgentStatus {
             Self::Busy => "●",
             Self::WaitingInput | Self::WaitingPermission | Self::WaitingApproval => "◈",
             Self::Error => "✗",
+            Self::Exited => "◌",
+            Self::Unknown => "?",
         }
     }
 }
@@ -407,15 +270,27 @@ impl fmt::Display for AgentStatus {
             Self::WaitingPermission => write!(f, "needs permission"),
             Self::WaitingApproval => write!(f, "needs approval"),
             Self::Error => write!(f, "error"),
+            Self::Exited => write!(f, "agent exited"),
+            Self::Unknown => write!(f, "unknown"),
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AgentStatusInfo {
     pub status: AgentStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,
+    /// What a waiting agent asks: the question, or the tool call it wants
+    /// approved. One line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    /// One line of the message that ended the agent's last turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply: Option<String>,
+    /// When that turn ended, in milliseconds like `updated_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replied_at: Option<u64>,
     pub updated_at: u64,
 }
 
@@ -547,6 +422,11 @@ pub struct Issue {
     pub pr_import_baseline: Option<PrImportBaseline>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stack_review_import: Option<StackReviewImport>,
+    /// The title a card imported from Linear last took from its ticket or
+    /// project, so a title the user edited since can be told apart. Missing
+    /// in older states, where the first poll that matches fills it in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linear_title: Option<String>,
 
     /// IDs of other issues in the same project this one is tied to.
     /// Links are symmetric: each side stores the other's id.
@@ -559,15 +439,18 @@ pub struct Issue {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rolled_up: bool,
 
-    /// Cursor cloud agent, only for `IssueKind::Cloud` issues.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cloud: Option<CloudAgent>,
-
     /// Set when the card's authored PR closed while its session was still
     /// running and sync moved it to Done instead of removing it. The Done
     /// TTL leaves such a session alone, and sync never moves the card again.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub parked_after_pr_close: bool,
+
+    /// The kind crossed the orchestrator boundary and the agent's conversation
+    /// was kept, but the agent hasn't been told about its new role yet (see
+    /// `agent::deliver_kind_brief`). Set by `set_kind`; cleared once a live
+    /// session was told, or by the next launch, which resumes with the brief.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kind_brief_pending: bool,
 
     // --- Legacy singular fields (read-only, for migration from old state.json) ---
     #[serde(default, skip_serializing)]
@@ -642,9 +525,10 @@ impl Issue {
             github_stack: None,
             pr_import_baseline: None,
             stack_review_import: None,
+            linear_title: None,
             linked_issues: Vec::new(),
-            cloud: None,
             parked_after_pr_close: false,
+            kind_brief_pending: false,
             rolled_up: false,
             session_id: None,
             linear_id: None,
@@ -761,9 +645,9 @@ impl Issue {
         previous.as_deref() != self.current_session_id()
     }
 
-    /// Whether a landed launch result's detected session id still applies to
-    /// this issue. A kind change while detection was polling means `set_kind`
-    /// invalidated everything the launch produced; an agent change means the
+    /// Whether a landed launch result still applies to this issue. A kind
+    /// change while the launch ran means the agent started with the old
+    /// kind's prompt and still needs the brief; an agent change means the
     /// switch's kill may have landed mid-detection, making the id suspect.
     pub fn accepts_launch_result(
         &self,
@@ -773,9 +657,11 @@ impl Issue {
         self.kind == launched_kind && self.agent_kind == launched_agent
     }
 
-    /// Store what a launch produced. A kind change during the launch detached
-    /// all of it (see `accepts_launch_result`); `setup_ran` ignores agent
-    /// changes since the setup script is agent-independent.
+    /// Store what a launch produced, unless the kind or agent changed while it
+    /// ran (see `accepts_launch_result`); `setup_ran` ignores agent changes
+    /// since the setup script is agent-independent. The launch started the
+    /// agent in its current role or resumed it with the brief, so none is
+    /// owed any more.
     pub fn record_launch(
         &mut self,
         launched_kind: IssueKind,
@@ -786,9 +672,11 @@ impl Issue {
         if setup_ran && self.kind == launched_kind {
             self.setup_ran = true;
         }
-        if let Some(sid) =
-            session_id.filter(|_| self.accepts_launch_result(launched_kind, launched_agent))
-        {
+        if !self.accepts_launch_result(launched_kind, launched_agent) {
+            return;
+        }
+        self.kind_brief_pending = false;
+        if let Some(sid) = session_id {
             self.sessions.insert(launched_agent, sid);
         }
     }
@@ -862,46 +750,33 @@ impl Issue {
     }
 
     /// Change the issue kind, clearing state the new kind invalidates.
-    /// Crossing the orchestrator boundary drops all agent sessions (resuming
-    /// any of them would skip the new kind's prompt); becoming an orchestrator
-    /// also drops the worktree and PR links since orchestrators run at the
-    /// project root and have no PR of their own; leaving it drops Linear
-    /// project links, which only orchestrators carry.
+    /// Crossing the orchestrator boundary keeps the agent sessions, so the
+    /// same conversation goes on in its new role, and marks the issue as
+    /// owing its agent a brief about that role (`kind_brief_pending`).
+    /// Becoming an orchestrator unlinks a worktree nothing is left in
+    /// (`worktree_clean`: no uncommitted changes, and the card has no PR);
+    /// one with work in it stays with its PR links. Leaving the kind drops
+    /// Linear project links and the roll-up, which only orchestrators carry.
     ///
     /// Returns `true` when the orchestrator boundary was crossed. Callers
-    /// should then kill any live tmux session, since re-attaching it would
-    /// silently resume the old agent with the previous kind's prompt.
-    ///
-    /// A change the kind lock forbids (see [`Issue::kind_change_allowed`]) is
-    /// a no-op; callers that can report it should check first.
+    /// should then tell a live session (`agent::deliver_kind_brief`).
     #[must_use]
-    pub fn set_kind(&mut self, kind: IssueKind) -> bool {
-        if !self.kind_change_allowed(kind) {
-            return false;
-        }
-        let resets_session = self.kind_change_resets_session(kind);
+    pub fn set_kind(&mut self, kind: IssueKind, worktree_clean: bool) -> bool {
+        let crossed = self.crosses_orchestrator_boundary(kind);
         self.kind = kind;
-        if !resets_session {
+        if !crossed {
             return false;
         }
-        self.sessions.clear();
+        self.kind_brief_pending = true;
         if kind == IssueKind::Orchestrator {
-            self.worktree = None;
-            self.github_pr_links.clear();
-            self.github_stack = None;
-            self.stack_review_import = None;
+            if worktree_clean && !self.has_pr() {
+                self.worktree = None;
+            }
         } else {
             self.linear_projects.clear();
             self.rolled_up = false;
         }
         true
-    }
-
-    /// Cloud kind is locked both ways: a Cloud card can't become anything
-    /// else (that would orphan a billed remote agent) and nothing can become
-    /// Cloud (a cloud agent is only created through `bork issue start --cloud`).
-    pub fn kind_change_allowed(&self, kind: IssueKind) -> bool {
-        self.kind == kind || (self.kind != IssueKind::Cloud && kind != IssueKind::Cloud)
     }
 
     /// Change the selected agent, keeping every agent's stored session
@@ -919,11 +794,9 @@ impl Issue {
     }
 
     /// Whether changing to `kind` crosses the orchestrator boundary, i.e. the
-    /// issue's live session must be killed before committing the change (a
-    /// re-attached session would resume the old agent with the previous
-    /// kind's prompt and cwd). Single owner of the rule `set_kind` and its
-    /// callers act on.
-    pub fn kind_change_resets_session(&self, kind: IssueKind) -> bool {
+    /// agent's role changes and it has to be told. Single owner of the rule
+    /// `set_kind` and its callers act on.
+    pub fn crosses_orchestrator_boundary(&self, kind: IssueKind) -> bool {
         (self.kind == IssueKind::Orchestrator) != (kind == IssueKind::Orchestrator)
     }
 
@@ -946,16 +819,65 @@ impl Issue {
             .collect()
     }
 
-    pub fn is_any_linear_imported(&self) -> bool {
-        self.linear_links.iter().any(|l| l.imported)
-    }
-
     pub fn is_any_pr_imported(&self) -> bool {
         self.github_pr_links.iter().any(|l| l.imported)
             || self
                 .stack_review_import
                 .as_ref()
                 .is_some_and(|import| self.github_stack == Some(import.stack_number))
+    }
+
+    /// The PR this card was imported from. A PR attached to a card the user
+    /// created is never one, however many PRs the card links.
+    pub fn imported_pr_number(&self) -> Option<u32> {
+        self.github_pr_links
+            .iter()
+            .find(|link| link.imported)
+            .map(|link| link.number)
+    }
+
+    /// The rule for every imported card: it takes its source's `current`
+    /// title only while it still has the title bork `gave` it, so a title
+    /// the user edited stays. Returns whether the title changed.
+    fn follow_source_title(&mut self, gave: Option<&str>, current: &str) -> bool {
+        if self.title == current || gave != Some(self.title.as_str()) {
+            return false;
+        }
+        self.title = current.to_string();
+        true
+    }
+
+    /// Takes the current title of the PR this card was imported from, and
+    /// returns whether the card's title changed. The title bork gave the
+    /// card is the import baseline's, or without one (a picker import, or
+    /// one from before baselines existed) the title the PR had before this
+    /// poll.
+    pub fn follow_imported_pr_title(&mut self, previous: Option<&str>, current: &str) -> bool {
+        let baseline_title = self.pr_import_baseline.as_ref().map(|b| b.title.clone());
+        let gave = baseline_title.as_deref().or(previous);
+        if !self.follow_source_title(gave, current) {
+            return false;
+        }
+        if let Some(baseline) = &mut self.pr_import_baseline {
+            baseline.title = current.to_string();
+        }
+        true
+    }
+
+    /// Takes the current title of the Linear ticket or project this card
+    /// was imported from, and returns whether the card changed and must be
+    /// saved. The title bork gave the card is `linear_title`, or while that
+    /// is missing the title Linear had before this poll. A card that has
+    /// the current title gets it recorded, so a rename made while bork is
+    /// not running is still followed.
+    pub fn follow_imported_linear_title(&mut self, previous: Option<&str>, current: &str) -> bool {
+        let recorded = self.linear_title.clone();
+        let retitled = self.follow_source_title(recorded.as_deref().or(previous), current);
+        if self.title != current || recorded.as_deref() == Some(current) {
+            return retitled;
+        }
+        self.linear_title = Some(current.to_string());
+        true
     }
 
     pub fn primary_pr_import_source(&self) -> Option<PrImportSource> {
@@ -1137,10 +1059,10 @@ mod tests {
     }
 
     #[test]
-    fn parse_value_enum_error_lists_the_names_and_leaves_out_cloud() {
+    fn parse_value_enum_error_lists_the_names() {
         assert_eq!(
-            parse_value_enum::<IssueKind>("cloud"),
-            Err("unknown value 'cloud' (expected agentic, todo, orchestrator)".to_string())
+            parse_value_enum::<IssueKind>("robot"),
+            Err("unknown value 'robot' (expected agentic, todo, orchestrator)".to_string())
         );
         assert_eq!(
             parse_value_enum::<Column>("later"),
@@ -1317,20 +1239,44 @@ mod tests {
     }
 
     #[test]
-    fn set_kind_to_orchestrator_clears_worktree_session_and_prs() {
+    fn becoming_an_orchestrator_keeps_the_session_and_owes_a_brief() {
         let mut issue = issue_with_session_state(IssueKind::Agentic);
-        assert!(issue.set_kind(IssueKind::Orchestrator));
+        assert!(issue.set_kind(IssueKind::Orchestrator, false));
         assert_eq!(issue.kind, IssueKind::Orchestrator);
-        assert!(issue.worktree.is_none());
-        assert!(issue.sessions.is_empty());
-        assert!(issue.github_pr_links.is_empty());
+        assert_eq!(issue.current_session_id(), Some("ses_abc"));
+        assert!(issue.kind_brief_pending);
     }
 
     #[test]
-    fn set_kind_from_orchestrator_clears_session_only() {
+    fn becoming_an_orchestrator_keeps_a_dirty_worktree_and_its_prs() {
+        let mut issue = issue_with_session_state(IssueKind::Agentic);
+        let _ = issue.set_kind(IssueKind::Orchestrator, false);
+        assert_eq!(issue.worktree, Some("bork-1-fix-bug".into()));
+        assert_eq!(issue.github_pr_links.len(), 1);
+    }
+
+    #[test]
+    fn becoming_an_orchestrator_keeps_a_clean_worktree_that_has_a_pr() {
+        let mut issue = issue_with_session_state(IssueKind::Agentic);
+        let _ = issue.set_kind(IssueKind::Orchestrator, true);
+        assert_eq!(issue.worktree, Some("bork-1-fix-bug".into()));
+        assert_eq!(issue.github_pr_links.len(), 1);
+    }
+
+    #[test]
+    fn becoming_an_orchestrator_unlinks_a_clean_worktree_without_a_pr() {
+        let mut issue = issue_with_session_state(IssueKind::Agentic);
+        issue.github_pr_links.clear();
+        let _ = issue.set_kind(IssueKind::Orchestrator, true);
+        assert!(issue.worktree.is_none());
+    }
+
+    #[test]
+    fn leaving_orchestrator_keeps_the_session_and_owes_a_brief() {
         let mut issue = issue_with_session_state(IssueKind::Orchestrator);
-        assert!(issue.set_kind(IssueKind::Agentic));
-        assert!(issue.sessions.is_empty());
+        assert!(issue.set_kind(IssueKind::Agentic, true));
+        assert_eq!(issue.current_session_id(), Some("ses_abc"));
+        assert!(issue.kind_brief_pending);
         assert_eq!(issue.worktree, Some("bork-1-fix-bug".into()));
         assert_eq!(issue.github_pr_links.len(), 1);
     }
@@ -1339,17 +1285,31 @@ mod tests {
     fn set_kind_from_orchestrator_clears_the_roll_up() {
         let mut issue = issue_with_session_state(IssueKind::Orchestrator);
         issue.rolled_up = true;
-        let _ = issue.set_kind(IssueKind::Agentic);
+        let _ = issue.set_kind(IssueKind::Agentic, false);
         assert!(!issue.rolled_up);
     }
 
     #[test]
     fn set_kind_between_agentic_and_todo_keeps_state() {
         let mut issue = issue_with_session_state(IssueKind::Agentic);
-        assert!(!issue.set_kind(IssueKind::NonAgentic));
+        assert!(!issue.set_kind(IssueKind::NonAgentic, true));
         assert_eq!(issue.worktree, Some("bork-1-fix-bug".into()));
         assert_eq!(issue.current_session_id(), Some("ses_abc"));
         assert_eq!(issue.github_pr_links.len(), 1);
+        assert!(!issue.kind_brief_pending);
+    }
+
+    #[test]
+    fn a_launch_settles_the_owed_brief_unless_the_kind_changed_meanwhile() {
+        let mut issue = issue_with_session_state(IssueKind::Agentic);
+        let agent = issue.agent_kind;
+        let _ = issue.set_kind(IssueKind::Orchestrator, false);
+
+        issue.record_launch(IssueKind::Agentic, agent, None, false);
+        assert!(issue.kind_brief_pending);
+
+        issue.record_launch(IssueKind::Orchestrator, agent, None, false);
+        assert!(!issue.kind_brief_pending);
     }
 
     #[test]
@@ -1409,7 +1369,7 @@ mod tests {
     #[test]
     fn set_kind_same_kind_is_noop() {
         let mut issue = issue_with_session_state(IssueKind::Orchestrator);
-        assert!(!issue.set_kind(IssueKind::Orchestrator));
+        assert!(!issue.set_kind(IssueKind::Orchestrator, true));
         assert_eq!(issue.worktree, Some("bork-1-fix-bug".into()));
         assert_eq!(issue.current_session_id(), Some("ses_abc"));
     }
@@ -1877,199 +1837,5 @@ mod tests {
         assert!(json.contains("\"github_pr_links\""));
         assert!(!json.contains("\"linear_id\""));
         assert!(!json.contains("\"pr_number\""));
-    }
-
-    // --- Cursor cloud agents (bork-214) ---
-
-    fn cloud_agent(created: bool) -> CloudAgent {
-        CloudAgent {
-            agent_id: "bc-1".to_string(),
-            created,
-            repo_url: "https://github.com/acme/scratch".to_string(),
-            ..Default::default()
-        }
-    }
-
-    fn run(status: &str, error: Option<&str>) -> CloudRunInfo {
-        CloudRunInfo {
-            status: Some(CloudRunStatus::from(status.to_string())),
-            error: error.map(str::to_string),
-        }
-    }
-
-    #[test]
-    fn cloud_is_not_agentic() {
-        assert!(!IssueKind::Cloud.is_agentic());
-        assert_eq!(IssueKind::Cloud.to_string(), "Cloud");
-    }
-
-    #[test]
-    fn cloud_kind_serializes_as_plain_string() {
-        assert_eq!(
-            serde_json::to_string(&IssueKind::Cloud).unwrap(),
-            r#""Cloud""#
-        );
-        let back: IssueKind = serde_json::from_str(r#""Cloud""#).unwrap();
-        assert_eq!(back, IssueKind::Cloud);
-    }
-
-    #[test]
-    fn issue_without_cloud_omits_the_field() {
-        let issue = Issue::new("bork-1", "T", Column::Todo, AgentKind::OpenCode);
-        let json = serde_json::to_string(&issue).unwrap();
-        assert!(!json.contains("cloud"), "{json}");
-    }
-
-    #[test]
-    fn cloud_agent_missing_optional_fields_default() {
-        let agent: CloudAgent =
-            serde_json::from_str(r#"{"agent_id":"bc-1","repo_url":"https://x"}"#).unwrap();
-        assert_eq!(
-            agent,
-            CloudAgent {
-                repo_url: "https://x".to_string(),
-                ..cloud_agent(false)
-            }
-        );
-    }
-
-    #[test]
-    fn cloud_run_status_round_trips_known_and_unknown_values() {
-        for raw in [
-            "CREATING",
-            "RUNNING",
-            "FINISHED",
-            "ERROR",
-            "CANCELLED",
-            "EXPIRED",
-            "SOMETHING_NEW",
-        ] {
-            let json = format!("\"{raw}\"");
-            let status: CloudRunStatus = serde_json::from_str(&json).unwrap();
-            assert_eq!(serde_json::to_string(&status).unwrap(), json);
-        }
-        let status: CloudRunStatus = serde_json::from_str(r#""SOMETHING_NEW""#).unwrap();
-        assert_eq!(status, CloudRunStatus::Unknown("SOMETHING_NEW".to_string()));
-    }
-
-    #[test]
-    fn cloud_kind_is_locked_both_ways() {
-        use IssueKind::{Agentic, Cloud, NonAgentic, Orchestrator};
-        let cases = [
-            (Cloud, Agentic, false),
-            (Cloud, NonAgentic, false),
-            (Cloud, Orchestrator, false),
-            (Agentic, Cloud, false),
-            (NonAgentic, Cloud, false),
-            (Orchestrator, Cloud, false),
-            (Cloud, Cloud, true),
-            (Agentic, Orchestrator, true),
-            (Agentic, NonAgentic, true),
-        ];
-        for (from, to, allowed) in cases {
-            let mut issue = issue_with_session_state(from);
-            assert_eq!(issue.kind_change_allowed(to), allowed, "{from} -> {to}");
-            if !allowed {
-                let before = issue.clone();
-                assert!(!issue.set_kind(to));
-                assert_eq!(issue, before, "{from} -> {to}");
-            }
-        }
-    }
-
-    #[test]
-    fn cloud_status_with_flag_off_is_disabled() {
-        let agent = cloud_agent(true);
-        let running = run("RUNNING", None);
-        assert_eq!(
-            cloud_card_status(false, Some(&agent), Some(&running)),
-            (AgentStatus::Stopped, Some("cloud agents disabled"))
-        );
-    }
-
-    #[test]
-    fn cloud_status_before_and_after_create() {
-        let pending = cloud_agent(false);
-        assert_eq!(
-            cloud_card_status(true, Some(&pending), None),
-            (AgentStatus::Busy, Some("submitting"))
-        );
-        let failed = CloudRunInfo {
-            status: None,
-            error: Some("401 unauthorized".to_string()),
-        };
-        assert_eq!(
-            cloud_card_status(true, Some(&pending), Some(&failed)),
-            (AgentStatus::Error, Some("401 unauthorized"))
-        );
-        // Created but nothing polled yet (the PR1 state: cloud_runs is empty).
-        let created = cloud_agent(true);
-        assert_eq!(
-            cloud_card_status(true, Some(&created), None),
-            (AgentStatus::Busy, None)
-        );
-        assert_eq!(
-            cloud_card_status(true, None, None),
-            (AgentStatus::Stopped, Some("no cloud agent"))
-        );
-    }
-
-    #[test]
-    fn cloud_status_gone_and_archived_win_over_runs() {
-        let running = run("RUNNING", None);
-        let gone = CloudAgent {
-            gone: true,
-            archived: true,
-            ..cloud_agent(true)
-        };
-        assert_eq!(
-            cloud_card_status(true, Some(&gone), Some(&running)),
-            (AgentStatus::Stopped, Some("deleted in Cursor"))
-        );
-        let archived = CloudAgent {
-            archived: true,
-            ..cloud_agent(true)
-        };
-        assert_eq!(
-            cloud_card_status(true, Some(&archived), Some(&running)),
-            (AgentStatus::Stopped, Some("archived"))
-        );
-    }
-
-    #[test]
-    fn cloud_status_maps_every_run_status() {
-        let agent = cloud_agent(true);
-        let cases = [
-            ("CREATING", AgentStatus::Busy, Some("starting VM")),
-            ("RUNNING", AgentStatus::Busy, Some("running")),
-            ("FINISHED", AgentStatus::Idle, None),
-            ("ERROR", AgentStatus::Error, Some("boom")),
-            ("CANCELLED", AgentStatus::Idle, Some("cancelled")),
-            ("EXPIRED", AgentStatus::Stopped, Some("expired")),
-            ("PAUSED", AgentStatus::Idle, Some("PAUSED")),
-        ];
-        for (raw, status, activity) in cases {
-            let info = run(raw, Some("boom"));
-            let (got_status, got_activity) = cloud_card_status(true, Some(&agent), Some(&info));
-            assert_eq!(got_status, status, "{raw}");
-            assert_eq!(got_activity, activity, "{raw}");
-        }
-    }
-
-    #[test]
-    fn cloud_status_falls_back_to_last_terminal_status() {
-        let agent = CloudAgent {
-            last_run_status: Some(CloudRunStatus::Finished),
-            ..cloud_agent(true)
-        };
-        assert_eq!(
-            cloud_card_status(true, Some(&agent), None),
-            (AgentStatus::Idle, None)
-        );
-        let live = run("RUNNING", None);
-        assert_eq!(
-            cloud_card_status(true, Some(&agent), Some(&live)),
-            (AgentStatus::Busy, Some("running"))
-        );
     }
 }

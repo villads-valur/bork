@@ -12,7 +12,7 @@
 
 use std::fmt;
 use std::io;
-use std::process::Command;
+use std::process::{Command, Output};
 
 /// Why an external command gave no result.
 #[derive(Debug)]
@@ -78,6 +78,12 @@ impl RunError {
             RunError::Failed { stderr, .. } => format!("{failure}: {stderr}"),
         }
     }
+
+    /// [`describe`](Self::describe) as an `anyhow` error, for callers
+    /// without an error type of their own.
+    pub fn into_anyhow(self, failure: &str) -> anyhow::Error {
+        anyhow::anyhow!(self.describe(failure))
+    }
 }
 
 impl fmt::Display for RunError {
@@ -123,11 +129,25 @@ pub fn status(command: &mut Command) -> Result<(), RunError> {
 /// Use whenever the output or the error message is needed. Also the way to
 /// run a command quietly: nothing reaches the terminal.
 pub fn stdout(command: &mut Command) -> Result<String, RunError> {
+    let bytes = stdout_bytes(command)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Like [`stdout`], but returns the bytes as printed. Use when the output
+/// is parsed and invalid UTF-8 must fail rather than be replaced.
+pub fn stdout_bytes(command: &mut Command) -> Result<Vec<u8>, RunError> {
     let output = command
         .output()
         .map_err(|source| spawn_error(command, source))?;
+    check(command, output)
+}
+
+/// The result of a `command` that was spawned by hand and has finished, as
+/// [`stdout_bytes`] would give it. For the few callers that need the child
+/// itself while it runs.
+pub fn check(command: &Command, output: Output) -> Result<Vec<u8>, RunError> {
     if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+        return Ok(output.stdout);
     }
     Err(RunError::Failed {
         program: program(command),
@@ -161,6 +181,12 @@ mod tests {
     #[test]
     fn stdout_returns_the_output_untrimmed() {
         assert_eq!(stdout(&mut sh("printf ' a\\nb\\n'")).unwrap(), " a\nb\n");
+    }
+
+    #[test]
+    fn stdout_bytes_keeps_invalid_utf8_that_stdout_replaces() {
+        assert_eq!(stdout_bytes(&mut sh("printf 'a\\377'")).unwrap(), b"a\xFF");
+        assert_eq!(stdout(&mut sh("printf 'a\\377'")).unwrap(), "a\u{FFFD}");
     }
 
     #[test]
