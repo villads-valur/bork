@@ -490,6 +490,20 @@ bork config set agent_kind claude --global    # write to ~/.config/bork/config.t
 
 A running TUI picks up project config changes within ~2 seconds. Restart bork after changing global defaults or the agent picker list.
 
+### Themes
+
+The board comes in two looks. Pick one in the global config, since it's about your terminal rather than the project:
+
+```toml
+# ~/.config/bork/config.toml
+theme = "august"   # "classic" (default) or "august"
+```
+
+Or run `bork config set theme august --global`, then restart bork. Any other value means classic.
+
+- **classic**: fixed-height boxed cards in boxed columns, with the agent status, PR rows and footer on every card.
+- **august**: each card is as tall as what it has to say. A stopped or idle card is just its heading and title; a busy one adds what its agent is doing. A running session shows as a green `▶` before the heading, which is the card's Linear ticket, followed by the dimmed board id, when it has one. The PR summary (`#12 CI failed +40/-3`, `3 PRs · 1 merged`) sits in the bottom border with the link and comment counts, and a stack or multi-PR card gets a row for each PR with a problem. A card that needs you gets a bar on its left edge: red when something broke, green when it's ready to merge, yellow otherwise. Columns are a title on a rule, with space between cards and columns.
+
 ### Rex Terminal (experimental)
 
 bork can host agent sessions in [Rex](https://www.superlogical.com/rex) instead of tmux. Set it in the global config only, since it depends on the terminal app rather than the project:

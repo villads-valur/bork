@@ -1,5 +1,5 @@
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use ratatui::Frame;
@@ -169,11 +169,7 @@ fn render_column(
 
     if inner.height == 0 || inner.width == 0 || count == 0 {
         if count == 0 {
-            let empty_msg = Line::from(Span::styled(
-                "no issues",
-                styles::dim_style().add_modifier(Modifier::ITALIC),
-            ));
-            frame.render_widget(Paragraph::new(empty_msg), inner);
+            theme.render_empty(frame, inner, is_selected_col);
         }
         return;
     }
@@ -192,6 +188,17 @@ fn render_column(
         );
         y += height;
     }
+    let below_cards = y - theme.card_gap();
+    theme.render_below_cards(
+        frame,
+        Rect::new(
+            inner.x,
+            below_cards,
+            inner.width,
+            inner.bottom() - below_cards,
+        ),
+        hidden.below,
+    );
 }
 
 /// The rows of cards to draw, as `start..end`: back from the selected card
@@ -377,5 +384,25 @@ mod tests {
         app.set_search_query("shipped");
 
         assert!(board_text(&app).contains("Shipped thing"));
+    }
+
+    #[test]
+    fn august_draws_collapsed_done_as_a_title_on_a_rule() {
+        let mut app = app_with_done_issue();
+        app.theme = &crate::ui::theme::August;
+        app.toggle_collapse_done();
+
+        let text = board_text(&app);
+        let done: Vec<String> = text
+            .lines()
+            .map(|row| {
+                let chars: Vec<char> = row.chars().collect();
+                chars[chars.len() - 8..].iter().collect()
+            })
+            .collect();
+
+        assert_eq!(done[0], " Done ──", "{text}");
+        assert!(done.iter().all(|row| !row.contains('│')), "{text}");
+        assert!(!text.contains("Shipped thing"), "{text}");
     }
 }
