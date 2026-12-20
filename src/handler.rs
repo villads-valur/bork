@@ -3920,9 +3920,9 @@ mod tests {
             agent_status: crate::types::AgentStatus::Idle,
             activity: None,
             git_status: None,
-            pr: None,
-            project: app.project(),
             ports: None,
+            search_query: "",
+            facts: crate::ui::card_facts::CardFacts::gather(app.project(), issue, None),
         };
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
@@ -4091,9 +4091,9 @@ mod tests {
                 agent_status: AgentStatus::Idle,
                 activity: None,
                 git_status: None,
-                pr: None,
-                project: app.project(),
                 ports: None,
+                search_query: "",
+                facts: crate::ui::card_facts::CardFacts::gather(app.project(), &issue, None),
             };
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 7)).unwrap();
@@ -4176,9 +4176,9 @@ mod tests {
                     agent_status: AgentStatus::Idle,
                     activity: None,
                     git_status: None,
-                    pr: None,
-                    project,
                     ports: None,
+                    search_query: "",
+                    facts: crate::ui::card_facts::CardFacts::gather(project, &issue, None),
                 };
                 let mut terminal =
                     ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 7)).unwrap();
