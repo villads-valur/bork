@@ -6,6 +6,7 @@ mod clock;
 mod config;
 mod dialog_state;
 mod error;
+mod event_hooks;
 mod external;
 mod github_poll;
 mod global_config;
@@ -537,6 +538,7 @@ fn spawn_pr_poll_worker(
 
         if !agent_config::command_exists("gh") {
             cache.result.gh_missing = true;
+            cache.result.fresh = true;
             outbox.send(cache.result.clone());
         } else if !outbox.closed() {
             cache.result.gh_missing = false;
@@ -575,6 +577,11 @@ fn spawn_pr_poll_worker(
                     }
                 },
             );
+            let failed = cache.result.error.is_some() || cache.cooling_down(clock::unix_now());
+            if !cache.result.fresh && !failed && !outbox.closed() {
+                cache.result.fresh = true;
+                outbox.send(cache.snapshot(&snapshot));
+            }
         }
 
         interval
@@ -713,6 +720,12 @@ enum Command {
     Issue {
         #[command(subcommand)]
         command: IssueCommand,
+    },
+
+    /// Event hooks from the `[hooks]` config section
+    Hooks {
+        #[command(subcommand)]
+        command: HooksCommand,
     },
 
     /// Manage integrations (Linear, GitHub PRs)
@@ -1185,6 +1198,9 @@ fn main() -> anyhow::Result<()> {
         ),
         Some(Command::Project { command }) => run_project_command(command),
         Some(Command::Issue { command }) => run_issue_command(command),
+        Some(Command::Hooks {
+            command: HooksCommand::Fire { event, id, env },
+        }) => event_hooks::fire_by_hand(&config::find_project_root(), event, &id, &env),
         Some(Command::Integration { command }) => run_integration_command(command),
         Some(Command::Config { command }) => run_config_command(command),
         Some(Command::Update { check }) => {
@@ -1627,6 +1643,23 @@ fn require_config_key(name: &str) -> anyhow::Result<&'static config::ConfigKey> 
         let names: Vec<&str> = config::CONFIG_KEYS.iter().map(|key| key.name).collect();
         anyhow::anyhow!("unknown config key '{name}'. Keys: {}", names.join(", "))
     })
+}
+
+#[derive(Subcommand)]
+enum HooksCommand {
+    /// Run an event's hook for a card now, with the variables bork gives it
+    Fire {
+        /// Event to run the hook for
+        #[arg(value_enum, ignore_case = true)]
+        event: event_hooks::HookEvent,
+
+        /// Card to run it for (e.g. bork-3)
+        id: String,
+
+        /// Extra variable for the hook, e.g. --env BORK_RUN_SECS=600 (repeatable)
+        #[arg(long = "env", value_name = "KEY=VALUE")]
+        env: Vec<String>,
+    },
 }
 
 /// Purge deleted issues past `keep_deleted_days`. Best effort: a failure is a
@@ -3028,6 +3061,8 @@ struct Tui {
     watched: WatchedFiles,
     /// Only a board running inside Rex has a Rex sidebar and tab to sync.
     rex_sync: Option<rex_sync::RexSync>,
+    /// Runs the `[hooks]` commands for card changes, one at a time.
+    hook_runner: event_hooks::HookRunner,
     /// A terminal error. It leaves through `shut_down`, like a quit.
     fatal: Option<anyhow::Error>,
 }
@@ -3069,6 +3104,7 @@ impl Tui {
             rex_sync: (external::mux::backend() == external::mux::Backend::Rex
                 && external::rex::current_block().is_some())
             .then(rex_sync::RexSync::default),
+            hook_runner: event_hooks::HookRunner::spawn(),
             fatal: None,
         }
     }
@@ -3610,6 +3646,7 @@ impl Tui {
         self.state_poll_counter += 1;
         if self.state_poll_counter >= STATE_POLL_TICKS {
             self.state_poll_counter = 0;
+            self.queue_due_hooks();
             self.poll_watched_files();
             self.poll_project_files();
         }
@@ -3617,6 +3654,14 @@ impl Tui {
         self.hint_at_prune();
 
         self.needs_redraw |= self.app.clear_expired_message();
+    }
+
+    /// Hands the `[hooks]` runs the focused board's changes call for to the
+    /// hook thread.
+    fn queue_due_hooks(&mut self) {
+        for run in event_hooks::due_runs(&mut self.app, clock::unix_now()) {
+            self.hook_runner.queue(run);
+        }
     }
 
     /// A hint when a project has a lot of worktrees on disk and hasn't been
@@ -3727,6 +3772,7 @@ impl Tui {
             SESSION_RESET_QUIT_WAIT,
         );
         finish_backup_before_quit(&mut self.terminal, &mut self.app);
+        self.hook_runner.stop();
         let saved = flush_before_exit(&mut self.app);
         external::rex::stop_watching_sessions();
         exit_report(self.fatal.take(), dropped_edits, saved)
@@ -4079,6 +4125,19 @@ mod tests {
         assert_eq!(column, Some(Column::CodeReview));
         assert_eq!(mode, Some(AgentMode::Yolo));
         assert_eq!(kind, Some(IssueKind::Orchestrator));
+    }
+
+    #[test]
+    fn hooks_fire_takes_any_event_by_name() {
+        let cli = parse_cli(&["hooks", "fire", "PR_Conflicting", "bork-1"]).unwrap();
+        let Some(Command::Hooks {
+            command: HooksCommand::Fire { event, .. },
+        }) = cli.command
+        else {
+            panic!("expected `hooks fire`");
+        };
+        assert_eq!(event, event_hooks::HookEvent::PrConflicting);
+        assert!(parse_cli(&["hooks", "fire", "pr_closed", "bork-1"]).is_err());
     }
 
     #[test]

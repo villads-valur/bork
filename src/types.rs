@@ -4,10 +4,10 @@ use std::fmt;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-/// Parse the CLI name of a `ValueEnum` (`Column`, `AgentMode`, `IssueKind`)
-/// outside a clap flag, e.g. a config value or a positional argument. Takes
-/// the same names and aliases as the flags, ignoring case and surrounding
-/// whitespace. The error lists the accepted names.
+/// Parse the CLI name of a `ValueEnum` (`Column`, `AgentMode`, `IssueKind`,
+/// `HookEvent`) outside a clap flag, e.g. a config value or a positional
+/// argument. Takes the same names and aliases as the flags, ignoring case and
+/// surrounding whitespace. The error lists the accepted names.
 pub fn parse_value_enum<T: ValueEnum>(value: &str) -> Result<T, String> {
     T::from_str(value.trim(), true).map_err(|_| {
         let names: Vec<String> = T::value_variants()

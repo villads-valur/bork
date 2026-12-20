@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
@@ -10,6 +10,7 @@ use std::time::SystemTime;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
+use crate::event_hooks::HookEvent;
 use crate::global_config::global_config_dir;
 use crate::toml_lite::{self, Table, Value};
 use crate::types::{parse_agent_kind, parse_value_enum, AgentKind, AgentMode, DeletedIssue, Issue};
@@ -61,6 +62,14 @@ pub struct AppConfig {
     /// [`AppConfig::launch_args_for`] to resolve mode-specific args.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub agent_launch: HashMap<AgentKind, AgentLaunchConfig>,
+    /// Shell commands from `[hooks]`, run when a card on the focused board
+    /// changes (see `event_hooks`). Each event is set or overridden on its
+    /// own, so a project can add one hook and keep the global others.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hooks: BTreeMap<HookEvent, String>,
+    /// `hooks.*` keys that name no event, such as a typo, for the error log.
+    #[serde(skip)]
+    pub unknown_hook_keys: Vec<String>,
 }
 
 /// User-controlled invocation args for a single agent, with optional
@@ -152,6 +161,8 @@ impl AppConfig {
             auto_prune_check_interval: DEFAULT_AUTO_PRUNE_CHECK_INTERVAL,
             keep_deleted_days: DEFAULT_KEEP_DELETED_DAYS,
             agent_launch: HashMap::new(),
+            hooks: BTreeMap::new(),
+            unknown_hook_keys: Vec::new(),
         }
     }
 }
@@ -550,6 +561,7 @@ fn config_from_tables(global: &Table, project: &Table, project_root: &Path) -> A
             }
         }
         apply_agent_launch(&mut config.agent_launch, table);
+        apply_hooks(&mut config, table);
     }
     config
 }
@@ -578,6 +590,26 @@ fn read_table(path: &Path) -> Table {
         eprintln!("bork: warning: {}: {warning}", path.display());
     }
     table
+}
+
+/// Lay one file's `hooks.<event>` keys over the hooks from the layer below.
+/// An empty command is kept, so a project can turn off a hook set in the
+/// global file; it is never run. Keys naming no event are kept aside.
+fn apply_hooks(config: &mut AppConfig, table: &Table) {
+    for (key, value) in table {
+        let Some(name) = key.strip_prefix("hooks.") else {
+            continue;
+        };
+        let Ok(event) = parse_value_enum::<HookEvent>(name) else {
+            if !config.unknown_hook_keys.contains(key) {
+                config.unknown_hook_keys.push(key.clone());
+            }
+            continue;
+        };
+        if let Some(command) = value.as_str() {
+            config.hooks.insert(event, command.to_string());
+        }
+    }
 }
 
 /// Lay one file's `agent.<name>.args` and `agent.<name>.mode.<mode>.args`
@@ -975,6 +1007,28 @@ mod tests {
             Some("auto")
         );
         assert_eq!(multiplexer_from("debug = true\n"), None);
+    }
+
+    #[test]
+    fn merge_hooks_per_event_so_a_project_overrides_or_clears_one() {
+        let cfg = merge_to_app(
+            "[hooks]\npr_merged = \"global-merged\"\ncard_moved = \"global-moved\"\nchecks_failed = \"global-failed\"\nnot_an_event = \"x\"\n",
+            "[hooks]\npr_merged = \"project-merged\"\ncard_moved = \"\"\n",
+        );
+        let hooks: Vec<(HookEvent, &str)> = cfg
+            .hooks
+            .iter()
+            .map(|(event, command)| (*event, command.as_str()))
+            .collect();
+        assert_eq!(
+            hooks,
+            vec![
+                (HookEvent::PrMerged, "project-merged"),
+                (HookEvent::ChecksFailed, "global-failed"),
+                (HookEvent::CardMoved, ""),
+            ]
+        );
+        assert_eq!(cfg.unknown_hook_keys, vec!["hooks.not_an_event"]);
     }
 
     fn merge_to_app(global: &str, project: &str) -> AppConfig {
