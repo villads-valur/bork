@@ -46,6 +46,10 @@ impl AgentProvider for Cursor {
         true
     }
 
+    fn reports_status(&self) -> bool {
+        false
+    }
+
     fn build_cmd(&self, ctx: &LaunchContext) -> (String, Option<String>, Option<String>) {
         build_cmd_with_minter(ctx, mint_chat_id)
     }

@@ -84,7 +84,7 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
     } else {
         inner.height.saturating_sub(3) as usize
     };
-    let mut lines = vec![title_line, format_status_line(ctx)];
+    let mut lines = vec![title_line, format_status_line(ctx, max_width)];
     if inner.height > 2 {
         lines.extend(
             format_pr_rows(ctx, max_width, compact)
@@ -164,7 +164,7 @@ fn roll_up_spans(hidden: usize, need_you: usize, room: usize) -> Vec<Span<'stati
     styled(format!("\u{25b8}{hidden}"), format!(" !{need_you}"))
 }
 
-fn format_status_line(ctx: &CardContext) -> Line<'static> {
+fn format_status_line(ctx: &CardContext, max_width: usize) -> Line<'static> {
     if ctx.issue.kind == IssueKind::NonAgentic {
         return Line::from(attention_spans(ctx));
     }
@@ -179,34 +179,72 @@ fn format_status_line(ctx: &CardContext) -> Line<'static> {
 
     let is_review = ctx.issue.primary_pr_import_source() == Some(PrImportSource::ReviewRequested);
 
-    // The activity names the tool a busy agent is running. On a waiting
-    // status it names the prompt, and "needs approval" says it better.
-    let status_label = match ctx.activity {
-        Some(activity) if !activity.is_empty() && ctx.agent_status == AgentStatus::Busy => {
-            activity.to_string()
-        }
-        _ => ctx.agent_status.to_string(),
-    };
+    let mut trailing = Vec::new();
+    if is_review {
+        trailing.push(Span::raw(" "));
+        trailing.push(Span::styled("review", Style::default().fg(Color::Yellow)));
+    }
+    trailing.extend(attention_spans(ctx));
+    let git_spans = format_git_status(ctx.git_status);
+    if !git_spans.is_empty() {
+        trailing.push(Span::raw(" "));
+        trailing.extend(git_spans);
+    }
+
+    // A waiting agent shows what it asks and an unread reply shows its
+    // text, so you can triage from the board. Otherwise the activity names
+    // the tool a busy agent is running, and the status says the rest.
+    let unread_reply = ctx.project.unread_reply(ctx.issue);
+    let (symbol, symbol_color, label, label_style) =
+        match (ctx.project.agent_prompt(ctx.issue), unread_reply) {
+            (Some(prompt), _) => (
+                ctx.agent_status.symbol(),
+                status_color,
+                prompt.to_string(),
+                Style::default().fg(styles::TEXT),
+            ),
+            (None, Some(reply)) => (
+                styles::UNREAD_SYMBOL,
+                styles::UNREAD,
+                reply.to_string(),
+                Style::default().fg(styles::TEXT),
+            ),
+            (None, None) => {
+                let label = match ctx.activity {
+                    Some(activity)
+                        if !activity.is_empty() && ctx.agent_status == AgentStatus::Busy =>
+                    {
+                        activity.to_string()
+                    }
+                    // It said busy long ago and nothing since.
+                    _ if ctx.project.agent_busy_is_stale(ctx.issue) => "busy?".to_string(),
+                    _ => ctx.agent_status.to_string(),
+                };
+                (
+                    ctx.agent_status.symbol(),
+                    status_color,
+                    label,
+                    styles::dim_style(),
+                )
+            }
+        };
 
     let mut spans = vec![
         Span::styled(session_indicator, session_style),
         Span::raw(" "),
-        Span::styled(ctx.agent_status.symbol(), Style::default().fg(status_color)),
-        Span::styled(format!(" {}", status_label), styles::dim_style()),
+        Span::styled(symbol, Style::default().fg(symbol_color)),
+        Span::raw(" "),
     ];
-
-    if is_review {
-        spans.push(Span::raw(" "));
-        spans.push(Span::styled("review", Style::default().fg(Color::Yellow)));
-    }
-
-    spans.extend(attention_spans(ctx));
-
-    let git_spans = format_git_status(ctx.git_status);
-    if !git_spans.is_empty() {
-        spans.push(Span::raw(" "));
-        spans.extend(git_spans);
-    }
+    let used = spans
+        .iter()
+        .chain(&trailing)
+        .map(Span::width)
+        .sum::<usize>();
+    spans.push(Span::styled(
+        styles::truncate(&label, max_width.saturating_sub(used)),
+        label_style,
+    ));
+    spans.extend(trailing);
 
     Line::from(spans)
 }
@@ -595,6 +633,82 @@ mod tests {
     fn roll_up_badge_shortens_on_a_narrow_card() {
         assert_eq!(roll_up_text(5, 2, 21), "▸5 !2");
         assert_eq!(roll_up_text(5, 0, 9), "▸5");
+    }
+
+    /// The status line of bork-1's card, `width` columns wide.
+    fn status_line(app: &crate::app::App, width: usize) -> String {
+        let project = app.project();
+        let issue = &project.issues[0];
+        let ctx = CardContext {
+            issue,
+            selected: false,
+            marked: false,
+            session_alive: true,
+            agent_status: project.resolved_agent_status(issue),
+            activity: project.resolved_activity(issue),
+            git_status: None,
+            pr: None,
+            project,
+            ports: None,
+        };
+        let line = format_status_line(&ctx, width);
+        assert!(line.width() <= width, "{line:?} overflows {width}");
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    fn app_with_status(info: crate::types::AgentStatusInfo) -> crate::app::App {
+        use crate::test_support::{test_app, test_issue};
+        let mut app = test_app(vec![test_issue("bork-1", crate::types::Column::InProgress)]);
+        let live = &mut app.project_mut().live;
+        live.active_sessions.insert("bork-bork-1".to_string());
+        live.agent_statuses.insert("bork-bork-1".to_string(), info);
+        app
+    }
+
+    #[test]
+    fn a_waiting_card_shows_the_question_next_to_its_badge() {
+        let app = app_with_status(crate::types::AgentStatusInfo {
+            status: AgentStatus::WaitingInput,
+            activity: Some("AskUserQuestion".to_string()),
+            prompt: Some("Which colour do you prefer, red or blue?".to_string()),
+            ..Default::default()
+        });
+
+        assert_eq!(
+            status_line(&app, 60),
+            "▶ ◈ Which colour do you prefer, red or blue? ? question"
+        );
+        // A narrow card cuts the question, never the badge.
+        assert_eq!(status_line(&app, 34), "▶ ◈ Which colour do ... ? question");
+    }
+
+    #[test]
+    fn a_permission_prompt_shows_the_command_to_approve() {
+        let app = app_with_status(crate::types::AgentStatusInfo {
+            status: AgentStatus::WaitingPermission,
+            activity: Some("Bash".to_string()),
+            prompt: Some("Bash: rm -rf build".to_string()),
+            ..Default::default()
+        });
+
+        assert_eq!(status_line(&app, 60), "▶ ◈ Bash: rm -rf build ⚑ approve");
+    }
+
+    #[test]
+    fn an_unread_reply_shows_its_text_until_the_session_is_seen() {
+        let mut app = app_with_status(crate::types::AgentStatusInfo {
+            status: AgentStatus::Idle,
+            reply: Some("Should I open a PR?".to_string()),
+            replied_at: Some(100_000),
+            ..Default::default()
+        });
+        let seen = |at| std::collections::HashMap::from([("bork-bork-1".to_string(), at)]);
+
+        app.project_mut().apply_sessions_seen(&seen(50));
+        assert_eq!(status_line(&app, 60), "▶ ◉ Should I open a PR?");
+
+        app.project_mut().apply_sessions_seen(&seen(150));
+        assert_eq!(status_line(&app, 60), "▶ ○ idle");
     }
 
     #[test]
