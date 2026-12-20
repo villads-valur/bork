@@ -4,11 +4,7 @@
 //! no schedule setting: backups run daily (see `backup::is_due`) and on
 //! `bork backup`.
 
-use std::fs;
-use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-
-use anyhow::Context;
 
 use crate::toml_lite::{self, Table};
 
@@ -39,13 +35,10 @@ impl BackupLayer {
     /// Like [`from_file`](Self::from_file), but only a missing file counts
     /// as empty; any other read error is returned.
     pub fn try_from_file(path: &Path) -> anyhow::Result<Self> {
-        match fs::read_to_string(path) {
-            Ok(contents) => Ok(Self::from_table(
-                &toml_lite::parse_with_warnings(&contents).0,
-            )),
-            Err(err) if err.kind() == ErrorKind::NotFound => Ok(Self::default()),
-            Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
-        }
+        let contents = crate::config::read_or_empty(path)?;
+        Ok(Self::from_table(
+            &toml_lite::parse_with_warnings(&contents).0,
+        ))
     }
 }
 

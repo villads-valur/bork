@@ -3,7 +3,6 @@ mod app;
 mod attention;
 mod backup;
 mod clock;
-mod cloud;
 mod config;
 mod dialog_state;
 mod error;
@@ -17,9 +16,9 @@ mod input;
 mod issue_plan;
 mod lock;
 mod ops;
-mod overlay;
 mod paths;
 mod poller;
+mod project_name;
 mod prune;
 mod review_import;
 mod rex_sync;
@@ -125,44 +124,90 @@ fn try_flush_project_state(project: &mut Project) -> anyhow::Result<bool> {
     Ok(saved.is_some())
 }
 
+const BOARD_BUSY: &str = "Another bork command is writing the board, try again";
+
+/// Every key's action runs through here. A card created since the last save
+/// is saved first: the save is where it gets its final id (another command
+/// may have taken the one it has), and several keys are handled between
+/// two saves, so the next one could launch, move or undo it under an id
+/// that then names another card.
+fn run_action(
+    app: &mut App,
+    action: input::action::Action,
+    ctx: &app::ActionContext,
+    ch: &handler::ActionChannels<'_>,
+) -> PostAction {
+    use input::action::Action;
+    // Quitting must work while a stuck command holds the lock, and so must
+    // answering its prompt.
+    let quitting = matches!(action, Action::Quit)
+        || matches!(app.pending_confirm(), Some(app::ConfirmAction::Quit));
+    if !quitting && action != Action::Noop && !save_new_cards(app, ctx) {
+        return PostAction::None;
+    }
+    handler::handle_action(app, action, ctx, ch)
+}
+
+/// False when the action has to wait: another bork command holds the state
+/// lock, and what it writes may take a new card's id. The UI thread never
+/// waits for the lock, so the key is dropped with a warning instead.
+fn save_new_cards(app: &mut App, ctx: &app::ActionContext) -> bool {
+    let project = app.context_project_mut(ctx);
+    // A failing save is already shown and retried by the tick.
+    if !project.has_unsaved_new_issue() || project.save_warning().is_some() {
+        return true;
+    }
+    match try_flush_project_state(project) {
+        Ok(true) => {
+            app.report_renumbered_issue();
+            true
+        }
+        Ok(false) => {
+            app.set_warning(BOARD_BUSY);
+            false
+        }
+        Err(error) => {
+            let warning = format!("{}, retrying", save_failure(project, &error));
+            project.mark_save_failed(warning, Instant::now() + SAVE_RETRY_INTERVAL);
+            true
+        }
+    }
+}
+
 fn merge_and_save(project: &mut Project) -> anyhow::Result<()> {
     project.merge_external_state_if_changed();
     config::save_state(&project.to_state(), &project.config.project_root)?;
-    project.state_dirty = false;
+    project.mark_saved();
     project.update_base_snapshot();
     Ok(())
 }
 
-/// Returns whether the status bar changed.
+/// Returns whether the status bar changed. A failed save is kept on the
+/// project (`SaveState::Failed`), which the status bar shows until a retry
+/// works.
 fn flush_dirty_projects(app: &mut App, now: Instant) -> bool {
-    let mut failure = None;
+    let mut failed = false;
     let mut recovered = false;
     for project in &mut app.projects {
-        if !project.state_dirty || project.save_retry_at.is_some_and(|at| now < at) {
+        if !project.save_due(now) {
             continue;
         }
+        let was_failing = project.save_warning().is_some();
         match try_flush_project_state(project) {
-            Ok(true) => recovered |= project.save_retry_at.take().is_some(),
+            Ok(true) => recovered |= was_failing,
             Ok(false) => {}
             Err(error) => {
-                project.save_retry_at = Some(now + SAVE_RETRY_INTERVAL);
-                failure = Some(save_failure(project, &error));
+                let warning = format!("{}, retrying", save_failure(project, &error));
+                project.mark_save_failed(warning, now + SAVE_RETRY_INTERVAL);
+                failed = true;
             }
         }
-    }
-    if let Some(failure) = failure {
-        let shown_for = SAVE_RETRY_INTERVAL + Duration::from_secs(1);
-        app.show_message_for(
-            format!("{failure}, retrying"),
-            app::MessageKind::Error,
-            shown_for,
-        );
-        return true;
     }
     if recovered {
         app.set_message("Board saved");
     }
-    recovered
+    let renumbered = app.report_renumbered_issue();
+    failed || recovered || renumbered
 }
 
 fn save_failure(project: &Project, error: &anyhow::Error) -> String {
@@ -176,7 +221,7 @@ fn flush_before_exit(app: &mut App) -> anyhow::Result<()> {
     let failures: Vec<String> = app
         .projects
         .iter_mut()
-        .filter(|project| project.state_dirty)
+        .filter(|project| project.is_dirty())
         .filter_map(|project| {
             let error = flush_project_state(project).err()?;
             Some(save_failure(project, &error))
@@ -196,12 +241,12 @@ fn flush_before_exit(app: &mut App) -> anyhow::Result<()> {
 fn spawn_tmux_session_worker(
     suspended: Arc<AtomicBool>,
     wake_rx: mpsc::Receiver<()>,
-) -> mpsc::Receiver<HashSet<String>> {
+) -> mpsc::Receiver<external::mux::SessionPoll> {
     poller::spawn_every(
         external::mux::session_poll_interval(),
         suspended,
         Stop::Wake(wake_rx),
-        |_| Some(external::mux::list_sessions()),
+        |_| Some(external::mux::poll_sessions()),
     )
 }
 
@@ -640,6 +685,14 @@ enum Command {
     /// Remove agent status hooks
     Uninstall,
 
+    /// Record an agent's status from a hook payload on stdin (run by the
+    /// installed Claude Code and Codex hooks)
+    #[command(hide = true)]
+    AgentHook {
+        /// The agent whose hook is reporting: claude or codex
+        agent: String,
+    },
+
     /// Create a git worktree and register it with bork
     Worktree {
         /// Issue ID (e.g. bork-14)
@@ -685,12 +738,6 @@ enum Command {
     Config {
         #[command(subcommand)]
         command: ConfigCommand,
-    },
-
-    /// Cursor cloud agents (experimental, macOS only)
-    Cloud {
-        #[command(subcommand)]
-        command: CloudCommand,
     },
 
     /// Update bork to the latest version (git pull + cargo build)
@@ -792,15 +839,6 @@ enum ProjectCommand {
         /// Path to project container
         path: Option<String>,
     },
-}
-
-#[derive(Subcommand)]
-enum CloudCommand {
-    /// Store a Cursor API key in the macOS keychain and check it with Cursor
-    Login,
-
-    /// Remove the Cursor API key from the keychain
-    Logout,
 }
 
 #[derive(Subcommand)]
@@ -1143,6 +1181,10 @@ fn main() -> anyhow::Result<()> {
         }) => init::run_init(&repo, directory.as_deref(), agent, None),
         Some(Command::Install) => external::hooks::install(),
         Some(Command::Uninstall) => external::hooks::uninstall(),
+        Some(Command::AgentHook { agent }) => {
+            external::agent_hook::run(&agent);
+            Ok(())
+        }
         Some(Command::Worktree {
             issue_id,
             slug,
@@ -1161,10 +1203,6 @@ fn main() -> anyhow::Result<()> {
         }) => event_hooks::fire_by_hand(&config::find_project_root(), event, &id, &env),
         Some(Command::Integration { command }) => run_integration_command(command),
         Some(Command::Config { command }) => run_config_command(command),
-        Some(Command::Cloud { command }) => match command {
-            CloudCommand::Login => cloud::login(),
-            CloudCommand::Logout => cloud::logout(),
-        },
         Some(Command::Update { check }) => {
             if check {
                 update::run_check_command()
@@ -1278,8 +1316,8 @@ fn run_prune_command(
 
     if dry_run {
         println!(
-            "\nDry run: {} worktree(s) would be removed",
-            to_remove.len()
+            "\nDry run: {} would be removed",
+            text::count_of(to_remove.len(), "worktree")
         );
         return Ok(());
     }
@@ -1291,8 +1329,8 @@ fn run_prune_command(
 
     if !yes {
         print!(
-            "\nProceed and remove {} worktree(s)? [y/N] ",
-            to_remove.len()
+            "\nProceed and remove {}? [y/N] ",
+            text::count_of(to_remove.len(), "worktree")
         );
         std::io::stdout().flush().ok();
         let mut input = String::new();
@@ -1326,19 +1364,22 @@ fn run_prune_command(
         Ok(())
     })?;
 
-    println!("\nDone. Pruned {} worktree(s).", outcome.removed_count());
+    println!(
+        "\nDone. Pruned {}.",
+        text::count_of(outcome.removed_count(), "worktree")
+    );
     worktree::empty_trash(&config.project_root);
     let plan_not_saved = outcome.plan_not_saved();
     if !plan_not_saved.is_empty() {
         anyhow::bail!(
-            "kept {} worktree(s) whose plan couldn't be saved; fix it or re-run with --force to remove them and lose the plans",
-            plan_not_saved.len()
+            "kept {} whose plan couldn't be saved; fix it or re-run with --force to remove them and lose the plans",
+            text::count_of(plan_not_saved.len(), "worktree")
         );
     }
     if outcome.failed_count() > 0 {
         anyhow::bail!(
-            "{} worktree(s) failed, see .bork/errors.log",
-            outcome.failed_count()
+            "{} failed, see .bork/errors.log",
+            text::count_of(outcome.failed_count(), "worktree")
         );
     }
     Ok(())
@@ -1539,6 +1580,14 @@ fn run_project_command(command: ProjectCommand) -> anyhow::Result<()> {
                 );
             }
             let config = config::load_config_from(&target);
+            project_name::validate_unregistered(&config.project_name, &target).map_err(
+                |error| {
+                    anyhow::anyhow!(
+                        "{error} Set project_name in {} and try again.",
+                        config::config_path(&target).display()
+                    )
+                },
+            )?;
             global_config::register_project(&config.project_name, &target)?;
             println!(
                 "Registered project '{}' at {}",
@@ -1747,6 +1796,7 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
             session,
         } => {
             let attaching = session.is_some();
+            let kind_given = kind.is_some();
             let issue = ops::update_issue(
                 &project_root,
                 &id,
@@ -1767,6 +1817,17 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
                     "Attached {} session {sid}; the next launch resumes it",
                     issue.agent_kind
                 );
+            }
+            if kind_given && issue.kind_brief_pending {
+                match ops::tell_agent_of_kind_change(&project_root, &issue) {
+                    Ok(true) => println!("Told the running agent about its new role"),
+                    Ok(false) => {
+                        println!("The agent is told about its new role on its next launch")
+                    }
+                    Err(e) => eprintln!(
+                        "warning: could not tell the running agent about its new role: {e}"
+                    ),
+                }
             }
             Ok(())
         }
@@ -1961,6 +2022,8 @@ fn find_project_root_from(path: &Path) -> Option<PathBuf> {
 
 fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<StartIssueReport> {
     let config = config::load_config_from(project_root);
+    // Before the card and worktree exist: the launch would refuse it anyway.
+    global_config::ensure_name_free(&config.project_name, project_root)?;
     let mut issue = ops::create_issue(
         project_root,
         ops::CreateOptions {
@@ -2134,7 +2197,7 @@ fn run_integration_command(command: IntegrationCommand) -> anyhow::Result<()> {
 }
 
 struct SharedWorkers {
-    tmux_rx: mpsc::Receiver<HashSet<String>>,
+    tmux_rx: mpsc::Receiver<external::mux::SessionPoll>,
     tmux_wake_tx: mpsc::Sender<()>,
     port_rx: mpsc::Receiver<PortPollResult>,
     port_sessions: Arc<Mutex<HashSet<String>>>,
@@ -2285,8 +2348,41 @@ fn request_pr_targets(
     }
 }
 
-/// Only stores the PR data: imports and title rewrites wait until the project
-/// is shown and gets its full workers.
+struct PrPolls {
+    needs_redraw: bool,
+    data_changed: bool,
+    refreshed_stacks: HashSet<u32>,
+}
+
+/// Stores the PR polls waiting on `pr_rx` and retitles the cards imported
+/// from a PR they found renamed. Hidden projects go through it too: a rename
+/// is only seen by the poll that brings it.
+fn drain_pr_polls(
+    project: &mut app::Project,
+    pr_rx: &mpsc::Receiver<github_poll::Snapshot>,
+    protected_imports: &HashSet<String>,
+) -> PrPolls {
+    let mut polls = PrPolls {
+        needs_redraw: false,
+        data_changed: false,
+        refreshed_stacks: HashSet::new(),
+    };
+    let mut titles_before = None;
+    while let Ok(snapshot) = pr_rx.try_recv() {
+        polls.refreshed_stacks.extend(&snapshot.refreshed_stacks);
+        titles_before.get_or_insert_with(|| project.imported_pr_titles());
+        let applied = snapshot.apply_to(project);
+        polls.needs_redraw |= applied != github_poll::Applied::Unchanged;
+        polls.data_changed |= applied == github_poll::Applied::DataChanged;
+    }
+    if polls.data_changed {
+        project.refresh_imported_pr_titles(&titles_before.unwrap_or_default(), protected_imports);
+    }
+    polls
+}
+
+/// Only stores the PR data and retitles imported cards: imports wait until
+/// the project is shown and gets its full workers.
 fn drain_background_pr_worker(project: &mut app::Project, worker: &BackgroundPrWorker) -> bool {
     let mut needs_redraw = false;
     while let Ok(branches) = worker.branch_rx.try_recv() {
@@ -2302,9 +2398,7 @@ fn drain_background_pr_worker(project: &mut app::Project, worker: &BackgroundPrW
         github_poll::Targets::for_project(project),
     );
 
-    while let Ok(snapshot) = worker.pr_rx.try_recv() {
-        needs_redraw |= snapshot.apply_to(project) != github_poll::Applied::Unchanged;
-    }
+    needs_redraw |= drain_pr_polls(project, &worker.pr_rx, &HashSet::new()).needs_redraw;
     needs_redraw
 }
 
@@ -2496,38 +2590,12 @@ fn drain_project_workers(
     }
 
     // --- PR status ---
-    let mut pr_data_changed = false;
-    let mut refreshed_stacks = HashSet::new();
-    while let Ok(snapshot) = workers.pr_rx.try_recv() {
-        refreshed_stacks.extend(&snapshot.refreshed_stacks);
-        let applied = snapshot.apply_to(project);
-        needs_redraw |= applied != github_poll::Applied::Unchanged;
-        if applied != github_poll::Applied::DataChanged {
-            continue;
-        }
-        pr_data_changed = true;
-
-        // Rewrite imported issue titles from the fresh PR titles.
-        let pr_titles: Vec<(u32, String)> = project
-            .live
-            .pr_statuses
-            .values()
-            .chain(project.live.review_requested_prs.iter())
-            .map(|pr| (pr.number, pr.title.clone()))
-            .collect();
-        for issue in &mut project.issues {
-            if let Some(pr_num) = issue.pr_number {
-                if issue.pr_imported {
-                    if let Some((_, title)) = pr_titles.iter().find(|(n, _)| *n == pr_num) {
-                        issue.title = title.clone();
-                    }
-                }
-            }
-        }
-    }
+    let polls = drain_pr_polls(project, &workers.pr_rx, protected_imports);
+    needs_redraw |= polls.needs_redraw;
+    let refreshed_stacks = polls.refreshed_stacks;
 
     // --- Auto-import open PRs as issues (only when new PR data arrived) ---
-    if pr_data_changed {
+    if polls.data_changed {
         let stack_changed = project.sync_stack_reviews(protected_imports);
         let reconciled = project.reconcile_stack_imports(&refreshed_stacks, protected_imports);
         let (changed, msg) = project.sync_prs_as_issues();
@@ -2543,11 +2611,11 @@ fn drain_project_workers(
     }
 
     // --- Auto-assign worktrees ---
-    // Runs when git data changed OR when issues changed (state_dirty):
+    // Runs when git data changed OR when issues changed (the board is dirty):
     // a freshly created issue whose worktree already exists must be
     // assigned even if the git poll data is identical. Gated on
     // git_poll_done so an empty pre-poll branch map can't wipe worktrees.
-    if git_data_changed || (project.state_dirty && project.live.git_poll_done) {
+    if git_data_changed || (project.is_dirty() && project.live.git_poll_done) {
         let mut worktree_changed = project.auto_assign_worktrees();
         worktree_changed = project.clear_stale_worktrees() || worktree_changed;
         if worktree_changed {
@@ -2561,7 +2629,7 @@ fn drain_project_workers(
     // skipped, the rest cold. When the classification actually changes (e.g. a
     // card moved columns), wake the worker so a newly-cold worktree's pending
     // edits show immediately instead of waiting out its slow cadence.
-    if git_data_changed || project.state_dirty {
+    if git_data_changed || project.is_dirty() {
         let next = project.worktree_poll_classes();
         let mut classes = workers
             .git_classes
@@ -2747,24 +2815,37 @@ type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>;
 
 /// A worker's panic leaves the board running, so tearing the terminal down
 /// or printing would break the screen under it. Its message is kept for
-/// `report_worker_panics` instead.
+/// `report_worker_panics` instead. `teardown` gets the UI thread's panic
+/// message to record it: inside the tmux wrapper the pane it is printed to
+/// closes with the board.
 fn tui_panic_hook(
     ui_thread: thread::ThreadId,
-    teardown: impl Fn() + Send + Sync + 'static,
+    teardown: impl Fn(&str) + Send + Sync + 'static,
     previous: PanicHook,
 ) -> PanicHook {
     Box::new(move |panic_info| {
+        let message = panic_info.to_string().replace('\n', " ");
         if thread::current().id() == ui_thread {
-            teardown();
+            teardown(&message);
             previous(panic_info);
             return;
         }
-        let message = panic_info.to_string().replace('\n', " ");
         WORKER_PANICS
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .push(message);
     })
+}
+
+/// Keeps a UI thread panic findable after the board is gone: in
+/// `.bork/errors.log`, and inside the tmux wrapper also in the file the
+/// `bork` that attached prints on its way out.
+fn record_ui_panic(project_root: &Path, wrapper_error_path: Option<&Path>, message: &str) {
+    let line = format!("bork crashed: {message}");
+    if let Some(path) = wrapper_error_path {
+        let _ = fs::write(path, format!("{line}\nAlso logged to .bork/errors.log"));
+    }
+    config::append_error_log(project_root, &[line]);
 }
 
 fn report_worker_panics(app: &mut App) -> bool {
@@ -2802,6 +2883,8 @@ fn startup_project() -> anyhow::Result<(config::AppConfig, config::AppState)> {
         entry.path
     };
     let config = config::load_config_from(&root);
+    // Its board would show the other project's sessions as its own.
+    global_config::ensure_name_free(&config.project_name, &config.project_root)?;
     let state = load_state_for_tui(&root);
     config::ensure_agent_status_dir(&config.project_root);
     Ok((config, state))
@@ -2811,7 +2894,18 @@ fn startup_project() -> anyhow::Result<(config::AppConfig, config::AppState)> {
 /// for the sidebar.
 fn load_registered_projects(app: &mut App) {
     let current_root = app.project().config.project_root.clone();
-    let _ = global_config::register_if_absent(&app.project().config.project_name, &current_root);
+    let name = app.project().config.project_name.clone();
+    // The board still opens: the project exists and renaming it changes
+    // its issue ids, so that stays the user's call.
+    if let Err(error) = project_name::validate_unregistered(&name, &current_root) {
+        let warning = format!(
+            "{error} Worktrees and sessions won't work until project_name in .bork/config.toml is changed."
+        );
+        // Another startup message can replace the status bar's.
+        config::append_error_log(&current_root, std::slice::from_ref(&warning));
+        app.set_warning(warning);
+    }
+    let _ = global_config::register_if_absent(&name, &current_root);
     let current_canonical =
         std::fs::canonicalize(&current_root).unwrap_or_else(|_| current_root.clone());
     let registry = global_config::list_projects();
@@ -2838,15 +2932,27 @@ fn run_tui() -> anyhow::Result<()> {
 
     // Tmux auto-wrap: use a dedicated session name that can't collide with project names.
     // Rex hosts the board directly; only tmux needs the wrapper session.
-    if external::mux::backend() == external::mux::Backend::Tmux {
-        match external::tmux::ensure_bork_session(external::tmux::BORK_TUI_SESSION)? {
-            external::tmux::EnsureResult::AlreadyInside => {}
-            external::tmux::EnsureResult::Wrapped { exit_code } => {
-                std::process::exit(exit_code);
-            }
+    let exit_error_path = wrapper_exit_error_path();
+    let on_tmux = external::mux::backend() == external::mux::Backend::Tmux;
+    if on_tmux {
+        let attached = external::tmux::ensure_bork_session(external::tmux::BORK_TUI_SESSION);
+        if let Some(exit_code) = wrapper_exit_code(&exit_error_path, attached)? {
+            std::process::exit(exit_code);
         }
     }
 
+    // An error left by an earlier wrapped board that nobody was attached to.
+    let _ = fs::remove_file(&exit_error_path);
+    let result = run_board(config, state);
+    if let Err(error) = &result {
+        if on_tmux && external::tmux::runs_in_wrapper_session() {
+            record_wrapper_exit_error(&exit_error_path, error);
+        }
+    }
+    result
+}
+
+fn run_board(config: config::AppConfig, state: config::AppState) -> anyhow::Result<()> {
     // --- Single-instance lock (global, not per-project) ---
     let lock_root = global_config::global_config_dir();
     lock::acquire_lock(&lock_root)?;
@@ -2857,9 +2963,16 @@ fn run_tui() -> anyhow::Result<()> {
 
     // --- Panic hook ---
     let panic_lock_root = lock_root.clone();
+    let panic_project_root = config.project_root.clone();
+    let wrapper_error_path = (external::mux::backend() == external::mux::Backend::Tmux
+        && external::tmux::runs_in_wrapper_session())
+    .then(wrapper_exit_error_path);
     std::panic::set_hook(tui_panic_hook(
         thread::current().id(),
-        move || leave_tui(&panic_lock_root, true),
+        move |message| {
+            leave_tui(&panic_lock_root, true);
+            record_ui_panic(&panic_project_root, wrapper_error_path.as_deref(), message);
+        },
         std::panic::take_hook(),
     ));
 
@@ -2884,19 +2997,11 @@ fn run_tui() -> anyhow::Result<()> {
 
     let mut tui = Tui::start(app, terminal, &lock_root);
     tui.run();
-    let (fatal, saved) = tui.shut_down();
+    let result = tui.shut_down();
 
     // Back to the normal screen before an error is printed.
     drop(session);
-    match fatal {
-        Some(error) => {
-            if let Err(unsaved) = saved {
-                eprintln!("bork: {unsaved:#}");
-            }
-            Err(error)
-        }
-        None => saved,
-    }
+    result
 }
 
 /// Files other bork commands write, as the event loop last saw them. Checked
@@ -3084,7 +3189,7 @@ impl Tui {
             reload_tx: &self.reload_tx,
         };
 
-        match handler::handle_action(&mut self.app, action, &ctx, &ch) {
+        match run_action(&mut self.app, action, &ctx, &ch) {
             PostAction::None => {}
             PostAction::OpenTmuxPopup {
                 session_name,
@@ -3203,6 +3308,9 @@ impl Tui {
         if let Some(reset) = result.session_reset {
             handler::finish_session_reset(app, reset);
         }
+        if let Some(key) = &result.kind_brief_delivered {
+            handler::finish_kind_brief(app, key);
+        }
 
         if let Some((project_id, outcome)) = result.prune_outcome {
             if let Some(project) = app.find_project_mut(&project_id) {
@@ -3313,9 +3421,11 @@ impl Tui {
     /// project's sessions changed.
     fn drain_sessions(&mut self) -> bool {
         let mut sessions_changed = false;
-        while let Ok(sessions) = self.shared.tmux_rx.try_recv() {
+        while let Ok(poll) = self.shared.tmux_rx.try_recv() {
             for project in &mut self.app.projects {
-                sessions_changed |= project.apply_session_poll(&sessions);
+                sessions_changed |= project.apply_session_poll(&poll.names);
+                self.needs_redraw |= project.apply_sessions_seen(&poll.seen);
+                self.needs_redraw |= project.apply_session_facts(&poll);
             }
         }
         self.needs_redraw |= sessions_changed;
@@ -3455,41 +3565,15 @@ impl Tui {
                 continue;
             }
             self.last_linear_error = None;
+            let being_edited: HashSet<String> = app
+                .dialog()
+                .and_then(|dialog| dialog.editing_issue_id.clone())
+                .into_iter()
+                .collect();
             for project in &mut app.projects {
-                Self::apply_linear_poll(project, &result);
+                project.apply_linear_poll(&result, &being_edited);
             }
         }
-    }
-
-    /// Stores a successful Linear poll and retitles the cards imported from it.
-    fn apply_linear_poll(project: &mut Project, result: &LinearPollResult) {
-        project.live.linear_issues = result.issues.clone();
-        let linear_titles: Vec<(String, String)> = project
-            .live
-            .linear_issues
-            .iter()
-            .map(|i| (i.id.clone(), i.title.clone()))
-            .collect();
-        for issue in &mut project.issues {
-            if issue.is_any_linear_imported() {
-                if let Some(first_link) = issue.linear_links.first() {
-                    if let Some((_, title)) =
-                        linear_titles.iter().find(|(id, _)| id == &first_link.id)
-                    {
-                        issue.title = title.clone();
-                    }
-                }
-            }
-            let imported_project = issue
-                .linear_projects
-                .iter()
-                .find(|p| p.imported)
-                .and_then(|link| result.projects.iter().find(|p| p.id == link.id));
-            if let Some(linear_project) = imported_project {
-                issue.title = linear_project.name.clone();
-            }
-        }
-        project.live.linear_projects = result.projects.clone();
     }
 
     /// The port worker only looks at ports held by the live agent sessions.
@@ -3678,11 +3762,11 @@ impl Tui {
     }
 
     /// Stops the workers, waits for what must not be cut off and saves the
-    /// boards. Returns the terminal error that ended the loop, if any, and
-    /// whether the last save worked.
-    fn shut_down(&mut self) -> (Option<anyhow::Error>, anyhow::Result<()>) {
+    /// boards. The error says everything the user has to hear after the
+    /// board is gone.
+    fn shut_down(&mut self) -> anyhow::Result<()> {
         self.shared.shutdown.store(true, Ordering::Relaxed);
-        handler::finish_pending_session_resets(
+        let dropped_edits = handler::finish_pending_session_resets(
             &mut self.app,
             &self.action_rx,
             SESSION_RESET_QUIT_WAIT,
@@ -3691,7 +3775,64 @@ impl Tui {
         self.hook_runner.stop();
         let saved = flush_before_exit(&mut self.app);
         external::rex::stop_watching_sessions();
-        (self.fatal.take(), saved)
+        exit_report(self.fatal.take(), dropped_edits, saved)
+    }
+}
+
+/// One error for everything that went wrong on the way out: the terminal
+/// error that ended the loop, edits a session reset dropped and boards that
+/// couldn't be saved.
+fn exit_report(
+    fatal: Option<anyhow::Error>,
+    dropped_edits: Vec<String>,
+    saved: anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut lines: Vec<String> = fatal.iter().map(|error| format!("{error:#}")).collect();
+    lines.extend(dropped_edits);
+    if let Err(unsaved) = saved {
+        lines.push(format!("{unsaved:#}"));
+    }
+    if lines.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(lines.join("\n"))
+}
+
+const WRAPPER_EXIT_ERROR_FILE: &str = "wrapper-exit-error";
+
+/// Where the board inside the tmux wrapper leaves the error it exits with.
+/// Its pane closes with it, so the `bork` that attached prints it instead.
+fn wrapper_exit_error_path() -> PathBuf {
+    global_config::global_config_dir().join(WRAPPER_EXIT_ERROR_FILE)
+}
+
+fn record_wrapper_exit_error(path: &Path, error: &anyhow::Error) {
+    let _ = fs::write(path, format!("{error:#}"));
+}
+
+/// The file stays until the next board starts, so every terminal that was
+/// attached reports the error.
+fn read_wrapper_exit_error(path: &Path) -> Option<String> {
+    let error = fs::read_to_string(path).ok()?;
+    (!error.trim().is_empty()).then_some(error)
+}
+
+/// The exit code for the `bork` that attached to the wrapper, once tmux
+/// returns: the error the board left, else tmux's own result. `None` when
+/// this process is the board.
+fn wrapper_exit_code(
+    exit_error_path: &Path,
+    attached: Result<external::tmux::EnsureResult, error::AppError>,
+) -> anyhow::Result<Option<i32>> {
+    if matches!(attached, Ok(external::tmux::EnsureResult::AlreadyInside)) {
+        return Ok(None);
+    }
+    if let Some(error) = read_wrapper_exit_error(exit_error_path) {
+        anyhow::bail!(error);
+    }
+    match attached? {
+        external::tmux::EnsureResult::Wrapped { exit_code } => Ok(Some(exit_code)),
+        external::tmux::EnsureResult::AlreadyInside => Ok(None),
     }
 }
 
@@ -3775,8 +3916,7 @@ fn show_agent_session(
     action_tx: &mpsc::Sender<ActionResult>,
 ) -> anyhow::Result<()> {
     app.clear_message();
-    // The popup can stay open for a long time. After the clear, so a failed
-    // save is still shown when the board is back.
+    // The popup can stay open for a long time.
     flush_dirty_projects(app, Instant::now());
     // Rex shows the session full-window; the board keeps the terminal, so
     // there is nothing to hand over.
@@ -3855,10 +3995,11 @@ fn open_external_editor(
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
 
-    let status = StdCommand::new(&editor_cmd)
-        .args(&editor_args)
-        .arg(&temp_path)
-        .status();
+    let edited = external::run::status(
+        StdCommand::new(&editor_cmd)
+            .args(&editor_args)
+            .arg(&temp_path),
+    );
 
     enable_raw_mode()?;
     execute!(
@@ -3869,9 +4010,9 @@ fn open_external_editor(
     push_kitty_flags(terminal.backend_mut());
     terminal.clear()?;
 
-    let result = match status {
-        Ok(s) if s.success() => fs::read_to_string(&temp_path).ok(),
-        _ => None,
+    let result = match edited {
+        Ok(()) => fs::read_to_string(&temp_path).ok(),
+        Err(_) => None,
     };
     let _ = fs::remove_file(&temp_path);
 
@@ -4000,11 +4141,10 @@ mod tests {
     }
 
     #[test]
-    fn issue_flags_reject_unknown_and_cloud_values() {
+    fn issue_flags_reject_unknown_values() {
         assert!(parse_cli(&["issue", "create", "T", "--column", "bogus"]).is_err());
         assert!(parse_cli(&["issue", "create", "T", "--mode", "fast"]).is_err());
-        // Cloud issues are created by `bork cloud`, never by `--kind`.
-        assert!(parse_cli(&["issue", "create", "T", "--kind", "cloud"]).is_err());
+        assert!(parse_cli(&["issue", "create", "T", "--kind", "robot"]).is_err());
     }
 
     fn config_rooted_at(project_root: &Path) -> config::AppConfig {
@@ -4027,6 +4167,91 @@ mod tests {
     fn saved_issue_ids(project_root: &Path) -> Vec<String> {
         let state = config::load_state(project_root);
         state.issues.into_iter().map(|issue| issue.id).collect()
+    }
+
+    /// A board's workers with no pollers behind them: the test sends the PR
+    /// polls itself.
+    fn workers_fed_by_test(
+        project: &Project,
+    ) -> (ProjectWorkers, mpsc::Sender<github_poll::Snapshot>) {
+        let (_, session_rx) = mpsc::channel();
+        let (session_wake_tx, _) = mpsc::channel();
+        let (_, git_rx) = mpsc::channel();
+        let (git_wake_tx, _) = mpsc::channel();
+        let (pr_tx, pr_rx) = mpsc::channel();
+        let (pr_wake_tx, _) = mpsc::channel();
+        let workers = ProjectWorkers {
+            session_rx,
+            session_wake_tx,
+            git_rx,
+            git_wake_tx,
+            git_classes: Arc::new(Mutex::new(project.worktree_poll_classes())),
+            pr_rx,
+            pr_wake_tx,
+            linked_prs: Arc::new(Mutex::new(github_poll::Targets::for_project(project))),
+        };
+        (workers, pr_tx)
+    }
+
+    /// A board whose only card was imported from PR 7 while the PR was
+    /// titled "Old PR title".
+    fn board_with_card_imported_from_pr_7() -> Project {
+        let mut project = test_support::test_project(vec![types::Issue {
+            github_pr_links: vec![types::LinkedGithubPr {
+                number: 7,
+                imported: true,
+                import_source: Some(types::PrImportSource::Authored),
+            }],
+            ..test_support::test_issue_titled("bork-1", "Old PR title", Column::CodeReview)
+        }]);
+        let mut known = test_support::test_pr(7, "feature/login");
+        known.title = "Old PR title".into();
+        project.live.pr_statuses_by_number.insert(7, known);
+        project
+    }
+
+    fn poll_finding_pr_7_renamed() -> github_poll::Snapshot {
+        let mut renamed = test_support::test_pr(7, "feature/login");
+        renamed.title = "New PR title".into();
+        github_poll::Snapshot {
+            prs_by_number: HashMap::from([(7, renamed)]),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_pr_poll_retitles_the_card_imported_from_a_renamed_pr() {
+        let mut project = board_with_card_imported_from_pr_7();
+        let (workers, pr_tx) = workers_fed_by_test(&project);
+        pr_tx.send(poll_finding_pr_7_renamed()).unwrap();
+
+        let outcome = drain_project_workers(&mut project, &workers, 1_000, false, &HashSet::new());
+
+        assert_eq!(project.issues[0].title, "New PR title");
+        assert!(project.is_dirty(), "the new title must be saved");
+        assert!(outcome.needs_redraw);
+    }
+
+    #[test]
+    fn a_hidden_project_retitles_its_imported_card_too() {
+        let mut project = board_with_card_imported_from_pr_7();
+        let (pr_tx, pr_rx) = mpsc::channel();
+        let (pr_wake_tx, _pr_wake_rx) = mpsc::channel();
+        let (_branch_tx, branch_rx) = mpsc::channel();
+        let (branch_stop_tx, _branch_stop_rx) = mpsc::channel();
+        let worker = BackgroundPrWorker {
+            pr_rx,
+            pr_wake_tx,
+            targets: Arc::new(Mutex::new(github_poll::Targets::for_project(&project))),
+            branch_rx,
+            _branch_stop_tx: branch_stop_tx,
+        };
+        pr_tx.send(poll_finding_pr_7_renamed()).unwrap();
+
+        assert!(drain_background_pr_worker(&mut project, &worker));
+
+        assert_eq!(project.issues[0].title, "New PR title");
+        assert!(project.is_dirty(), "the new title must be saved");
     }
 
     #[test]
@@ -4127,7 +4352,7 @@ mod tests {
 
     #[test]
     fn the_prune_hint_shows_from_the_threshold_up() {
-        let mut project = Project::new(test_support::test_config(), config::AppState::default());
+        let mut project = test_support::test_project(vec![]);
         project.config.prune_threshold = 5;
 
         assert_eq!(auto_prune_hint(&project, 4), None);
@@ -4200,14 +4425,14 @@ mod tests {
         locked_rx.recv().unwrap();
 
         assert!(!flush_dirty_projects(&mut app, Instant::now()));
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
         assert_eq!(app.message(), None);
 
         finish_tx.send(()).unwrap();
         cli.join().unwrap();
-        flush_dirty_projects(&mut app, Instant::now());
+        flush_when_free(&mut app);
 
-        assert!(!app.project().state_dirty);
+        assert!(!app.project().is_dirty());
         let mut saved = saved_issue_ids(&root);
         saved.sort();
         assert_eq!(saved, ["bork-1", "bork-2", "bork-3"]);
@@ -4238,32 +4463,382 @@ mod tests {
 
         assert!(flush_dirty_projects(&mut app, start));
 
-        let (message, kind) = app.message().unwrap();
-        assert_eq!(kind, app::MessageKind::Error);
+        let warning = app.save_warning().unwrap();
         assert!(
-            message.starts_with("Couldn't save the bork board: "),
-            "{message}"
+            warning.starts_with("Couldn't save the bork board: "),
+            "{warning}"
         );
-        assert!(app.project().state_dirty);
+        assert!(warning.ends_with(", retrying"), "{warning}");
+        assert!(app.project().is_dirty());
 
         make_writable(&app);
-        app.clear_message();
         assert!(!flush_dirty_projects(
             &mut app,
             start + Duration::from_millis(50)
         ));
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
 
         assert!(flush_dirty_projects(&mut app, start + SAVE_RETRY_INTERVAL));
         assert_eq!(
             app.message().unwrap(),
             ("Board saved", app::MessageKind::Info)
         );
-        assert!(!app.project().state_dirty);
+        assert!(!app.project().is_dirty());
         assert_eq!(
             saved_issue_ids(&app.project().config.project_root),
             ["bork-1"]
         );
+    }
+
+    fn status_row(app: &App) -> String {
+        ui::test_screen(200, 30, |frame| ui::render(frame, app))
+            .pop()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_failed_save_stays_in_the_status_bar_until_the_board_is_saved() {
+        const WARNING: &str = "Couldn't save the bork board: ";
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut app = app_with_unwritable_board(dir.path());
+        let start = Instant::now();
+        assert!(flush_dirty_projects(&mut app, start));
+        assert!(status_row(&app).contains(WARNING));
+
+        // Opening a session popup clears the message.
+        app.clear_message();
+        assert!(status_row(&app).contains(WARNING));
+
+        app.tools.linear = true;
+        app.project_mut().live.linear_issues = vec![test_support::test_linear_issue(
+            "uuid-1",
+            "TEST-1",
+            "First issue",
+        )];
+        let ctx = app.action_context();
+        app.open_import_picker(&ctx);
+        assert!(app.import_picker().is_some());
+        assert!(status_row(&app).contains(WARNING));
+        app.close_overlay();
+        assert!(status_row(&app).contains(WARNING));
+
+        // Neither a newer message nor a save that isn't due yet hides it.
+        app.set_message("Moved bork-1 to Done");
+        assert!(!flush_dirty_projects(
+            &mut app,
+            start + Duration::from_millis(50)
+        ));
+        assert!(status_row(&app).contains(WARNING));
+
+        make_writable(&app);
+        assert!(flush_dirty_projects(&mut app, start + SAVE_RETRY_INTERVAL));
+        assert_eq!(app.save_warning(), None);
+        let row = status_row(&app);
+        assert!(row.contains("Board saved"), "{row}");
+    }
+
+    #[test]
+    fn a_board_changed_while_its_save_is_failing_keeps_the_warning() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut app = app_with_unwritable_board(dir.path());
+        assert!(flush_dirty_projects(&mut app, Instant::now()));
+
+        app.project_mut().mark_dirty();
+
+        assert!(app.save_warning().is_some());
+    }
+
+    #[test]
+    fn the_exit_report_lists_everything_that_went_wrong() {
+        assert!(exit_report(None, Vec::new(), Ok(())).is_ok());
+
+        let report = exit_report(
+            Some(anyhow::anyhow!("terminal gone")),
+            vec!["The edit of bork-1 was dropped. Failed to reset session: boom".into()],
+            Err(anyhow::anyhow!("Couldn't save the bork board: read-only")),
+        );
+
+        assert_eq!(
+            report.unwrap_err().to_string(),
+            "terminal gone\n\
+             The edit of bork-1 was dropped. Failed to reset session: boom\n\
+             Couldn't save the bork board: read-only"
+        );
+    }
+
+    #[test]
+    fn the_wrapper_fails_with_the_error_its_board_left() {
+        use external::tmux::EnsureResult;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(WRAPPER_EXIT_ERROR_FILE);
+        record_wrapper_exit_error(&path, &anyhow::anyhow!("Couldn't save the bork board"));
+
+        let result = wrapper_exit_code(&path, Ok(EnsureResult::Wrapped { exit_code: 0 }));
+
+        let error = result.unwrap_err().to_string();
+        assert_eq!(error, "Couldn't save the bork board");
+        // A second terminal attached to the same board reports it too.
+        let result = wrapper_exit_code(&path, Ok(EnsureResult::Wrapped { exit_code: 0 }));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            "Couldn't save the bork board"
+        );
+
+        // The next board removes the file when it starts.
+        fs::remove_file(&path).unwrap();
+        let result = wrapper_exit_code(&path, Ok(EnsureResult::Wrapped { exit_code: 0 }));
+        assert_eq!(result.unwrap(), Some(0));
+    }
+
+    #[test]
+    fn the_wrapper_prefers_the_boards_error_over_a_failed_attach() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(WRAPPER_EXIT_ERROR_FILE);
+        record_wrapper_exit_error(&path, &anyhow::anyhow!("another bork is running"));
+
+        let attach_failed = Err(error::AppError::Tmux("session is gone".into()));
+        let result = wrapper_exit_code(&path, attach_failed);
+
+        assert_eq!(result.unwrap_err().to_string(), "another bork is running");
+    }
+
+    #[test]
+    fn a_board_outside_the_wrapper_never_reads_the_wrappers_error() {
+        use external::tmux::EnsureResult;
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join(WRAPPER_EXIT_ERROR_FILE);
+        record_wrapper_exit_error(&path, &anyhow::anyhow!("from another board"));
+
+        let result = wrapper_exit_code(&path, Ok(EnsureResult::AlreadyInside));
+
+        assert_eq!(result.unwrap(), None);
+        assert!(path.exists());
+    }
+
+    #[test]
+    fn a_card_created_in_the_tui_survives_the_cli_taking_its_id() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join(".bork")).unwrap();
+        std::fs::write(root.join(".bork/config.toml"), "project_name = \"bork\"\n").unwrap();
+        config::save_state(&state_with(&["bork-1"]), &root).unwrap();
+        let mut app = App::new(config_rooted_at(&root), state_with(&["bork-1"]));
+
+        // The CLI creates a card after the TUI last read the board.
+        let from_cli = ops::create_issue(
+            &root,
+            ops::CreateOptions {
+                title: "From the CLI".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(from_cli.id, "bork-2");
+
+        // The TUI creates one before it reloads, so it picks the same id.
+        let id = app.project().next_issue_id();
+        assert_eq!(id, "bork-2");
+        app.project_mut().add_issue(test_support::test_issue_titled(
+            &id,
+            "From the TUI",
+            Column::Todo,
+        ));
+        let status_changed = flush_when_free(&mut app);
+
+        let mut saved: Vec<(String, String)> = config::load_state(&root)
+            .issues
+            .into_iter()
+            .map(|issue| (issue.id, issue.title))
+            .collect();
+        saved.sort();
+        assert_eq!(
+            saved,
+            [
+                ("bork-1".to_string(), "Test issue bork-1".to_string()),
+                ("bork-2".to_string(), "From the CLI".to_string()),
+                ("bork-3".to_string(), "From the TUI".to_string()),
+            ]
+        );
+        assert!(status_changed);
+        assert_eq!(
+            app.message().unwrap(),
+            (
+                "bork-2 was taken by another command, so the new issue is bork-3",
+                app::MessageKind::Warning
+            )
+        );
+    }
+
+    fn press_once(app: &mut App, action: input::action::Action) {
+        let (action_tx, _action_rx) = mpsc::channel();
+        let (pr_wake_tx, _pr_rx) = mpsc::channel();
+        let (linear_wake_tx, _linear_rx) = mpsc::channel();
+        let (backup_wake_tx, _backup_rx) = mpsc::channel();
+        let (git_wake_tx, _git_rx) = mpsc::channel();
+        let (reload_tx, _reload_rx) = mpsc::channel();
+        let ch = handler::ActionChannels {
+            action_tx: &action_tx,
+            pr_wake_tx: &pr_wake_tx,
+            linear_wake_tx: &linear_wake_tx,
+            backup_wake_tx: &backup_wake_tx,
+            git_wake_tx: &git_wake_tx,
+            reload_tx: &reload_tx,
+        };
+        let ctx = app.action_context();
+        run_action(app, action, &ctx, &ch);
+    }
+
+    // A child another test just spawned can hold a copy of the released
+    // state lock until it execs, so a save right after a command's write
+    // may find the lock taken for a moment.
+    const LOCK_RETRIES: usize = 400;
+
+    fn press(app: &mut App, action: input::action::Action) {
+        for _ in 0..LOCK_RETRIES {
+            press_once(app, action.clone());
+            if !app.message().is_some_and(|message| message.0 == BOARD_BUSY) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn flush_when_free(app: &mut App) -> bool {
+        let mut status_changed = false;
+        for _ in 0..LOCK_RETRIES {
+            status_changed |= flush_dirty_projects(app, Instant::now());
+            if !app.project().is_dirty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        status_changed
+    }
+
+    fn cards(project_root: &Path) -> Vec<(String, String, Column)> {
+        let mut cards: Vec<_> = config::load_state(project_root)
+            .issues
+            .into_iter()
+            .map(|issue| (issue.id, issue.title, issue.column))
+            .collect();
+        cards.sort_by(|a, b| a.0.cmp(&b.0));
+        cards
+    }
+
+    /// A board on disk with bork-1 and the TUI on it, with a card the TUI
+    /// just created as bork-2 and a card the CLI then created as bork-2 in
+    /// In Progress.
+    fn app_with_a_new_card_whose_id_the_cli_took(root: &Path) -> App {
+        use input::action::Action;
+        std::fs::create_dir_all(root.join(".bork")).unwrap();
+        std::fs::write(root.join(".bork/config.toml"), "project_name = \"bork\"\n").unwrap();
+        config::save_state(&state_with(&["bork-1"]), root).unwrap();
+        let mut app = App::new(config_rooted_at(root), state_with(&["bork-1"]));
+
+        press(&mut app, Action::CreateIssue);
+        press(&mut app, Action::DialogChar('x'));
+        press(&mut app, Action::DialogSubmit);
+        assert_eq!(app.message().unwrap().0, "Created bork-2");
+
+        let from_cli = ops::create_issue(
+            root,
+            ops::CreateOptions {
+                title: "From the CLI".to_string(),
+                column: Some(Column::InProgress),
+                kind: Some(IssueKind::NonAgentic),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(from_cli.id, "bork-2");
+        app
+    }
+
+    #[test]
+    fn keys_queued_behind_a_create_act_on_the_new_card_not_the_one_that_took_its_id() {
+        use input::action::Action;
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let mut app = app_with_a_new_card_whose_id_the_cli_took(root);
+
+        // Still in the same pass of the event loop, so nothing was saved.
+        press(&mut app, Action::MoveIssueRight);
+        press(&mut app, Action::Undo);
+        flush_when_free(&mut app);
+
+        assert_eq!(
+            cards(root),
+            [
+                ("bork-1".into(), "Test issue bork-1".into(), Column::Todo),
+                ("bork-2".into(), "From the CLI".into(), Column::InProgress),
+                ("bork-3".into(), "x".into(), Column::Todo),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_queued_behind_a_create_stays_on_the_new_card_when_one_lands_above_it() {
+        use input::action::Action;
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path();
+        let mut on_disk = state_with(&["bork-1", "bork-2"]);
+        on_disk.issues[1].column = Column::InProgress;
+        config::save_state(&on_disk, root).unwrap();
+        let mut app = App::new(config_rooted_at(root), on_disk);
+        press(&mut app, Action::CreateIssue);
+        press(&mut app, Action::DialogChar('x'));
+        press(&mut app, Action::DialogSubmit);
+
+        // Lands in To Do above the new card, where the cursor is.
+        ops::move_issue(root, "bork-2", Column::Todo).unwrap();
+        press(&mut app, Action::MoveIssueRight);
+        flush_when_free(&mut app);
+
+        assert_eq!(
+            cards(root),
+            [
+                ("bork-1".into(), "Test issue bork-1".into(), Column::Todo),
+                ("bork-2".into(), "Test issue bork-2".into(), Column::Todo),
+                ("bork-3".into(), "x".into(), Column::InProgress),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_still_works_and_the_failure_shows_when_a_new_card_cant_be_saved() {
+        use input::action::Action;
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut app = app_with_unwritable_board(dir.path());
+
+        press(&mut app, Action::MoveIssueRight);
+
+        assert_eq!(app.project().issues[0].column, Column::InProgress);
+        assert!(status_row(&app).contains("Couldn't save the bork board: "));
+    }
+
+    #[test]
+    fn a_key_waits_while_another_command_is_writing_the_board_a_new_card_is_on() {
+        use input::action::Action;
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = dir.path().to_path_buf();
+        std::fs::create_dir_all(root.join(".bork")).unwrap();
+        config::save_state(&state_with(&["bork-1"]), &root).unwrap();
+        let mut app = App::new(config_rooted_at(&root), state_with(&["bork-1"]));
+        press(&mut app, Action::CreateIssue);
+        press(&mut app, Action::DialogChar('x'));
+        press(&mut app, Action::DialogSubmit);
+
+        config::with_state_lock(&root, || {
+            press_once(&mut app, Action::MoveIssueRight);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(app.project().issues[1].column, Column::Todo);
+        assert_eq!(app.message().unwrap().0, BOARD_BUSY);
+
+        press(&mut app, Action::MoveIssueRight);
+        assert_eq!(app.project().issues[1].column, Column::InProgress);
+        assert_eq!(saved_issue_ids(&root), ["bork-1", "bork-2"]);
     }
 
     #[test]
@@ -4304,6 +4879,32 @@ mod tests {
     }
 
     #[test]
+    fn a_ui_panic_is_logged_and_left_for_the_wrapper_to_print() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::create_dir(dir.path().join(".bork")).unwrap();
+        let wrapper_error = dir.path().join("wrapper-exit-error");
+
+        record_ui_panic(
+            dir.path(),
+            Some(&wrapper_error),
+            "panicked at src/ui/card.rs:1:1",
+        );
+
+        let log = fs::read_to_string(config::error_log_path(dir.path())).unwrap();
+        assert!(
+            log.contains("bork crashed: panicked at src/ui/card.rs:1:1"),
+            "{log}"
+        );
+        let attached = Ok(external::tmux::EnsureResult::Wrapped { exit_code: 0 });
+        let result = wrapper_exit_code(&wrapper_error, attached);
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("bork crashed: panicked at src/ui/card.rs:1:1"),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn only_a_ui_thread_panic_tears_the_terminal_down() {
         let teardowns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = teardowns.clone();
@@ -4312,7 +4913,8 @@ mod tests {
         let previous = harness_hook.clone();
         std::panic::set_hook(tui_panic_hook(
             thread::current().id(),
-            move || {
+            move |message| {
+                assert!(message.contains("ui went down in test"), "{message}");
                 counter.fetch_add(1, Ordering::SeqCst);
             },
             Box::new(move |info| previous(info)),

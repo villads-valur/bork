@@ -58,21 +58,10 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
     };
     let rows_above_footer = || content.height.saturating_sub(next_row.get() + 2);
 
-    let kind_field = if dialog.kind == IssueKind::Cloud {
-        // Cloud cards keep their kind; the selector never offers Cloud.
-        RadioField {
-            label: "Kind:",
-            options: vec![IssueKind::Cloud.to_string()],
-            selected: Some(0),
-            note: "locked",
-        }
-    } else {
-        RadioField {
-            label: "Kind:",
-            options: KIND_ORDER.iter().map(IssueKind::to_string).collect(),
-            selected: KIND_ORDER.iter().position(|kind| *kind == dialog.kind),
-            note: "",
-        }
+    let kind_field = RadioField {
+        label: "Kind:",
+        options: KIND_ORDER.iter().map(IssueKind::to_string).collect(),
+        selected: KIND_ORDER.iter().position(|kind| *kind == dialog.kind),
     };
     render_radio_field(
         frame,
@@ -114,7 +103,7 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
         );
     }
 
-    if dialog.github_available && dialog.kind != IssueKind::Orchestrator {
+    if dialog.shows_github_pr() {
         let numbers: Vec<String> = dialog
             .github_prs
             .iter()
@@ -166,7 +155,6 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
                     .available_agents
                     .iter()
                     .position(|agent| *agent == dialog.agent_kind),
-                note: "",
             };
             render_radio_field(frame, field_area(1), &agents, focused == DialogField::Agent);
         }
@@ -179,7 +167,6 @@ pub fn render_dialog(frame: &mut Frame, app: &App) {
             label: "Mode:",
             options: modes.iter().map(|mode| mode.to_string()).collect(),
             selected: modes.iter().position(|mode| *mode == dialog.agent_mode),
-            note: "",
         };
         render_radio_field(
             frame,
@@ -315,13 +302,11 @@ fn render_scrollbar(frame: &mut Frame, text: &TextArea, area: Rect) {
     frame.render_stateful_widget(scrollbar, area, &mut state);
 }
 
-/// A labelled row of radio buttons: `[● chosen]  [○ other]`, with an
-/// optional dim `note` after them.
+/// A labelled row of radio buttons: `[● chosen]  [○ other]`.
 struct RadioField<'a> {
     label: &'a str,
     options: Vec<String>,
     selected: Option<usize>,
-    note: &'a str,
 }
 
 fn render_radio_field(frame: &mut Frame, area: Rect, field: &RadioField, focused: bool) {
@@ -336,12 +321,6 @@ fn render_radio_field(frame: &mut Frame, area: Rect, field: &RadioField, focused
             ("\u{25cb}", styles::dim_style())
         };
         spans.push(Span::styled(format!("[{indicator} {option}]"), style));
-    }
-    if !field.note.is_empty() {
-        spans.push(Span::styled(
-            format!("  {}", field.note),
-            styles::dim_style(),
-        ));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -394,9 +373,8 @@ fn render_tag_field(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::{DialogState, Overlay};
-    use crate::config::AppState;
-    use crate::test_support::{test_config, test_issue_titled};
+    use crate::app::DialogState;
+    use crate::test_support::{test_app, test_issue_titled};
     use crate::types::{AgentKind, Column, LinkedGithubPr};
 
     fn row_of(width: u16, draw: impl FnOnce(&mut Frame, Rect)) -> String {
@@ -414,7 +392,6 @@ mod tests {
             label: "Mode:",
             options: tags(&["plan", "build", "yolo"]),
             selected: Some(1),
-            note: "",
         };
         let row = row_of(60, |frame, area| {
             render_radio_field(frame, area, &field, false)
@@ -423,20 +400,6 @@ mod tests {
             row,
             "Mode:     [\u{25cb} plan]  [\u{25cf} build]  [\u{25cb} yolo]"
         );
-    }
-
-    #[test]
-    fn radio_field_shows_its_note() {
-        let field = RadioField {
-            label: "Kind:",
-            options: tags(&["Cloud"]),
-            selected: Some(0),
-            note: "locked",
-        };
-        let row = row_of(60, |frame, area| {
-            render_radio_field(frame, area, &field, true)
-        });
-        assert_eq!(row, "Kind:     [\u{25cf} Cloud]  locked");
     }
 
     #[test]
@@ -517,8 +480,9 @@ mod tests {
     }
 
     fn app_with_dialog(dialog: DialogState) -> App {
-        let mut app = App::new(test_config(), AppState::default());
-        app.overlay = Overlay::Dialog(Box::new(dialog));
+        let mut app = test_app(vec![]);
+        app.open_dialog(&app.action_context());
+        *app.dialog_mut().unwrap() = dialog;
         app
     }
 

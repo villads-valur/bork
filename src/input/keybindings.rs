@@ -8,12 +8,15 @@ pub fn map_key_to_action(
     mode: InputMode,
     dialog_field: Option<DialogField>,
 ) -> Action {
-    let is_ctrl_q = key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q');
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let is_ctrl_q = ctrl && key.code == KeyCode::Char('q');
+    let is_ctrl_c = ctrl && key.code == KeyCode::Char('c');
     if is_ctrl_q && mode == InputMode::Normal {
         return Action::CloseWindow;
     }
-    // Ctrl+q closes whatever Esc closes in a modal.
-    let key = if is_ctrl_q {
+    // Ctrl+q and Ctrl+c close whatever Esc closes in a modal. Only the bare
+    // board takes them as leaving bork.
+    let key = if (is_ctrl_q || is_ctrl_c) && mode != InputMode::Normal {
         KeyEvent::from(KeyCode::Esc)
     } else {
         key
@@ -148,7 +151,6 @@ fn map_normal_key(key: KeyEvent) -> Action {
 fn map_sidebar_key(key: KeyEvent) -> Action {
     if key.modifiers.contains(KeyModifiers::CONTROL) {
         return match key.code {
-            KeyCode::Char('c') => Action::Quit,
             KeyCode::Char('p') => Action::ToggleSidebar,
             _ => Action::Noop,
         };
@@ -247,9 +249,6 @@ fn map_link_picker_key(key: KeyEvent) -> Action {
 }
 
 fn map_help_key(key: KeyEvent) -> Action {
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-        return Action::Quit;
-    }
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => Action::CloseHelp,
         _ => Action::Noop,
@@ -257,9 +256,6 @@ fn map_help_key(key: KeyEvent) -> Action {
 }
 
 fn map_debug_inspector_key(key: KeyEvent) -> Action {
-    if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-        return Action::Quit;
-    }
     match key.code {
         KeyCode::Esc | KeyCode::Char('q') => Action::DebugInspectorClose,
         KeyCode::Char('j') | KeyCode::Down => Action::DebugInspectorScrollDown,
@@ -796,7 +792,15 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_q_closes_the_open_modal_instead_of_the_window() {
+    fn ctrl_c_asks_to_quit_on_the_bare_board() {
+        assert_eq!(
+            map_key_to_action(ctrl('c'), InputMode::Normal, None),
+            Action::Quit,
+        );
+    }
+
+    #[test]
+    fn ctrl_q_and_ctrl_c_close_the_open_modal_instead_of_bork() {
         let cases = [
             (InputMode::Confirm, None, Action::ConfirmNo),
             (
@@ -820,11 +824,13 @@ mod tests {
             (InputMode::PruneDialog, None, Action::PruneCancel),
         ];
         for (mode, field, expected) in cases {
-            assert_eq!(
-                map_key_to_action(ctrl('q'), mode, field),
-                expected,
-                "{mode:?}"
-            );
+            for letter in ['q', 'c'] {
+                assert_eq!(
+                    map_key_to_action(ctrl(letter), mode, field),
+                    expected,
+                    "Ctrl+{letter} in {mode:?}"
+                );
+            }
         }
     }
 

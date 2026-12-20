@@ -1,6 +1,6 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -66,14 +66,7 @@ pub fn slugify_title(title: &str) -> String {
 /// resolve against fresh remote refs. Failure (offline, no remote) is
 /// non-fatal and must never block worktree creation.
 fn fetch_origin(main_dir: &Path) -> bool {
-    crate::external::git_command()
-        .args(["fetch", "origin", "--quiet"])
-        .current_dir(main_dir)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    git_stdout(main_dir, &["fetch", "origin", "--quiet"]).is_ok()
 }
 
 /// Count commits the current branch is behind its upstream. Returns the
@@ -170,15 +163,13 @@ pub fn create_worktree_in(
         args.push(base);
     }
 
-    let status = crate::external::git_command()
-        .args(&args)
-        .current_dir(&main_dir)
-        .status()
-        .context("Failed to run git worktree add")?;
-
-    if !status.success() {
-        bail!("git worktree add failed");
-    }
+    // `run::status`, not `git_stdout`: git's own output is shown to the user.
+    run::status(
+        crate::external::git_command()
+            .args(&args)
+            .current_dir(&main_dir),
+    )
+    .map_err(|error| error.into_anyhow("git worktree add failed"))?;
 
     // On the state as it is now, not the copy loaded before the fetch and
     // `git worktree add`, so writes made meanwhile aren't lost. `find_issue`
@@ -286,10 +277,12 @@ pub fn remove_worktree_in(
     let worktree_path = config.project_root.join(worktree_dir);
     if !worktree_path.exists() {
         // Directory already gone; clean up any stale worktree metadata.
-        let _ = crate::external::git_command()
-            .args(["worktree", "prune"])
-            .current_dir(&main_dir)
-            .status();
+        // `run::status`: git exits 0 and only warns when it can't prune.
+        let _ = run::status(
+            crate::external::git_command()
+                .args(["worktree", "prune"])
+                .current_dir(&main_dir),
+        );
         return Ok(Removed::default());
     }
 
@@ -318,6 +311,7 @@ pub fn remove_worktree_in(
     };
     let mut teardown_failure = None;
     if let Some(script) = teardown_script {
+        // Not through `run`: the exit code is reported to the user.
         let status = Command::new("sh")
             .args(["-c", script])
             .current_dir(&worktree_path)
@@ -491,7 +485,7 @@ fn delete_tree(path: &Path) -> std::io::Result<()> {
 }
 
 /// The same check `git worktree remove` makes.
-fn uncommitted_changes(worktree_path: &Path) -> Result<bool, String> {
+pub(crate) fn uncommitted_changes(worktree_path: &Path) -> Result<bool, String> {
     git_stdout(
         worktree_path,
         &["status", "--porcelain", "--ignore-submodules=none"],

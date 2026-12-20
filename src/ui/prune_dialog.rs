@@ -171,18 +171,17 @@ fn summarize(dialog: &PruneDialogState) -> String {
 mod tests {
     use super::*;
     use crate::app::Overlay;
-    use crate::config::AppState;
-    use crate::test_support::test_config;
+    use crate::test_support::test_app;
 
     #[test]
     fn list_scrolls_to_the_selected_worktree_and_points_at_it() {
-        let mut app = App::new(test_config(), AppState::default());
+        let mut app = test_app(vec![]);
         let candidates = (1..=30)
             .map(|n| PruneCandidate::new(format!("worktree-{n:02}"), None, None, false))
             .collect();
         let mut dialog = PruneDialogState::new(app.active_project().id(), candidates);
         dialog.selected = 24;
-        app.overlay = Overlay::PruneDialog(dialog);
+        app.set_overlay(Overlay::PruneDialog(dialog));
 
         let screen =
             crate::ui::test_screen(100, 30, |frame| render_prune_dialog(frame, &app)).join("\n");

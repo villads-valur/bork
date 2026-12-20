@@ -86,6 +86,12 @@ pub trait AgentProvider {
     fn uninstall_hooks(&self) -> anyhow::Result<()> {
         Ok(())
     }
+
+    /// Whether this harness reports its status to bork. Without it a live
+    /// session shows as Idle; with it, one that hasn't reported is unknown.
+    fn reports_status(&self) -> bool {
+        true
+    }
 }
 
 /// Everything a provider needs to assemble its launch/resume command, computed
@@ -104,7 +110,11 @@ pub struct LaunchContext<'a> {
     pub prompt_cleanup: &'a str,
     /// The current agent's stored session id, if resuming.
     pub current_session: Option<&'a str>,
-    /// Lazily builds the full issue prompt (only for fresh sessions).
+    /// The resumed conversation hasn't heard about a kind change yet: pass
+    /// `build_prompt()` (then the kind brief) to the resume command too.
+    pub brief_on_resume: bool,
+    /// Lazily builds the first message: the full issue prompt for a fresh
+    /// session, the kind brief for a resume with `brief_on_resume`.
     build_prompt: &'a dyn Fn() -> String,
 }
 
@@ -225,10 +235,16 @@ pub struct LaunchOutcome {
 /// so bulk launches, which run one after another, can't pick up each
 /// other's ids.
 pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome, AppError> {
+    name_is_this_projects(&config.project_name, &config.project_root)?;
     let session_name = issue.session_name(&config.project_name);
     let cwd = &config.project_root;
 
     if mux::session_exists(&session_name) {
+        // The live agent was never told about a kind change (the notice
+        // failed, or it was started by hand since).
+        if issue.kind_brief_pending {
+            deliver_kind_brief(issue, config)?;
+        }
         return Ok(LaunchOutcome {
             session_name,
             agent_session_id: issue.current_session_id().map(str::to_string),
@@ -499,6 +515,7 @@ fn run_setup(prefix: &str, project_root: &Path) -> Result<(), AppError> {
         .ok()
         .filter(|shell| !shell.is_empty())
         .unwrap_or_else(|| "sh".to_string());
+    // Not through `run`: the exit code is reported to the user.
     let status = Command::new(shell)
         .arg("-c")
         .arg(prefix)
@@ -522,13 +539,25 @@ fn setup_result(status: std::process::ExitStatus) -> Result<(), AppError> {
 ///
 /// Returns whether a live tmux session was killed. An already-absent session
 /// is a successful no-op.
+/// A session is found by its name alone, so one named after a project that
+/// another registered project is also called may be the other project's.
+fn name_is_this_projects(project_name: &str, project_root: &Path) -> Result<(), AppError> {
+    crate::global_config::ensure_name_free(project_name, project_root)
+        .map_err(|err| AppError::Launch(format!("{err:#}")))
+}
+
 pub fn terminate_session(project_root: &Path, session_name: &str) -> Result<bool, AppError> {
+    name_is_this_projects(
+        &config::load_config_from(project_root).project_name,
+        project_root,
+    )?;
     let process_sessions = capture_process_sessions(session_name)?;
     let killed = kill_tmux_session(session_name)?;
 
     let status_dir = config::agent_status_dir(project_root);
     let _ = fs::remove_file(status_dir.join(format!("{session_name}.json")));
     let _ = fs::remove_file(prompt_file_path(&status_dir, session_name));
+    let _ = fs::remove_file(kind_brief_path(&status_dir, session_name));
 
     // Killing tmux does not guarantee that detached descendants exited.
     process::kill_session_survivors(session_name, &process_sessions);
@@ -592,11 +621,135 @@ fn write_prompt_file(path: &Path, contents: &str) -> Result<(), AppError> {
     fs::write(path, contents).map_err(AppError::Io)
 }
 
+/// The full prompt a fresh session of `issue` starts with.
+fn issue_prompt(issue: &Issue, config: &AppConfig) -> String {
+    let default_prompt = if issue.kind == IssueKind::Orchestrator {
+        config
+            .orchestrator_prompt
+            .as_deref()
+            .unwrap_or(config::DEFAULT_ORCHESTRATOR_PROMPT)
+    } else {
+        config
+            .default_prompt
+            .as_deref()
+            .unwrap_or(config::DEFAULT_PROMPT_FALLBACK)
+    };
+    let main_worktree = config.project_root.join("main");
+    let mut prompt = build_prompt(
+        &issue.id,
+        &issue.title,
+        default_prompt,
+        issue.prompt.as_deref(),
+        &issue.linear_links,
+        &issue.github_pr_links,
+        |number| github::pr_url(&main_worktree, number),
+    );
+    prompt.push_str("\n\nBork project: ");
+    prompt.push_str(&config.project_name);
+    if let Some(worktree) = issue.worktree.as_deref() {
+        if issue.kind == IssueKind::Orchestrator {
+            // Only an issue converted with work left in its worktree has one.
+            prompt.push_str(&format!(
+                "\n\nYou still have the worktree {worktree} from before this issue became an orchestrator, with unfinished work in it (uncommitted changes or a linked pull request). Finish that work there or hand it to a sub-issue, and coordinate everything else."
+            ));
+        } else {
+            prompt.push_str("\n\nAssigned worktree: ");
+            prompt.push_str(worktree);
+            prompt.push_str(". Do all work for this issue inside that directory.");
+        }
+    }
+    let is_review = issue.primary_pr_import_source() == Some(PrImportSource::ReviewRequested);
+    if issue.kind == IssueKind::Agentic && !is_review {
+        prompt.push_str(&format!(
+            "\n\nWhen you open a pull request for this work, link it to this issue with `bork integration attach-pr {} <pr-number>`.",
+            issue.id
+        ));
+    }
+    if issue.kind == IssueKind::Orchestrator {
+        prompt.push_str(&format!(
+            "\n\nMaintain your plan in plans/{}/planning.md, relative to the project root (the directory containing main/).",
+            issue.id
+        ));
+    }
+    if issue.kind == IssueKind::Orchestrator && issue.has_linear() {
+        prompt.push_str(LINEAR_TICKET_UPDATES);
+    }
+    if issue.kind.links_linear_projects() && !issue.linear_projects.is_empty() {
+        append_section(
+            &mut prompt,
+            &issue.linear_projects,
+            "Linear project",
+            "Linear projects",
+            |project| format!("{} - {}", project.name, project.url),
+        );
+        prompt.push_str(LINEAR_PROJECT_CONTEXT);
+    }
+    prompt
+}
+
+/// What an agent whose conversation was kept across a kind change is told:
+/// its new role, then the prompt a fresh session of the new kind gets.
+fn kind_brief(issue: &Issue, config: &AppConfig) -> String {
+    let role = if issue.kind == IssueKind::Orchestrator {
+        "an orchestrator"
+    } else {
+        "a regular coding issue"
+    };
+    let mut brief = format!(
+        "bork changed this issue ({}) to {role}. Keep this conversation and what you learned in it, but from now on follow the instructions below. They replace the ones you started with.\n\n{}",
+        issue.id,
+        issue_prompt(issue, config)
+    );
+    if issue.kind != IssueKind::Orchestrator && issue.worktree.is_none() {
+        brief.push_str(&format!(
+            "\n\nYou have no worktree yet. Create one with `bork worktree {} <slug>` before changing code.",
+            issue.id
+        ));
+    }
+    brief
+}
+
+/// Where the brief for a live session is staged for the agent to read.
+fn kind_brief_path(status_dir: &Path, session_name: &str) -> PathBuf {
+    status_dir.join(format!("kind-brief-{session_name}.md"))
+}
+
+/// Tell the issue's live session about its new kind: the brief goes to a
+/// file and one typed line points the agent at it, since a multi-line
+/// message typed into the pane would be submitted line by line. Returns
+/// `false` when no session is live; the next launch then resumes with the
+/// brief (`LaunchContext::brief_on_resume`).
+pub fn deliver_kind_brief(issue: &Issue, config: &AppConfig) -> Result<bool, AppError> {
+    name_is_this_projects(&config.project_name, &config.project_root)?;
+    let session_name = issue.session_name(&config.project_name);
+    if !mux::session_exists(&session_name) {
+        return Ok(false);
+    }
+    let status_dir = config::agent_status_dir(&config.project_root);
+    let path = kind_brief_path(&status_dir, &session_name);
+    write_prompt_file(&path, &kind_brief(issue, config))?;
+    mux::send_keys(&session_name, &kind_brief_notice(issue, &path))?;
+    Ok(true)
+}
+
+fn kind_brief_notice(issue: &Issue, brief_path: &Path) -> String {
+    let role = if issue.kind == IssueKind::Orchestrator {
+        "an orchestrator"
+    } else {
+        "a regular coding issue"
+    };
+    format!(
+        "bork changed this issue to {role}. Read {} now and follow it from here on.",
+        brief_path.display()
+    )
+}
+
 /// Build the agent launch command and return
 /// (command, pre_assigned_session_id, prompt_contents).
 /// Claude pre-assigns fresh IDs; resume commands return the stored ID.
-/// `prompt_contents` is `Some` for fresh sessions (staged to a file by the
-/// caller) and `None` for resume sessions, which carry no prompt.
+/// `prompt_contents` is `Some` for fresh sessions and for a resume that owes
+/// the agent its kind brief (staged to a file by the caller), and `None` for
+/// other resumes, which carry no prompt.
 fn build_agent_cmd(
     issue: &Issue,
     resume_session: Option<&str>,
@@ -612,65 +765,13 @@ fn build_agent_cmd(
         shell_escape_single_quotes(&issue.id),
     );
 
-    // Builds the full issue prompt text. Lazy: only invoked for fresh sessions,
-    // since resume paths skip the prompt entirely. Returned verbatim (no shell
+    // Lazy: a plain resume carries no prompt. Returned verbatim (no shell
     // escaping) because it's staged to a file and read back via `"$(cat ...)"`.
-    let build_prompt_contents = || {
-        let default_prompt = if issue.kind == IssueKind::Orchestrator {
-            config
-                .orchestrator_prompt
-                .as_deref()
-                .unwrap_or(config::DEFAULT_ORCHESTRATOR_PROMPT)
-        } else {
-            config
-                .default_prompt
-                .as_deref()
-                .unwrap_or(config::DEFAULT_PROMPT_FALLBACK)
-        };
-        let main_worktree = config.project_root.join("main");
-        let mut prompt = build_prompt(
-            &issue.id,
-            &issue.title,
-            default_prompt,
-            issue.prompt.as_deref(),
-            &issue.linear_links,
-            &issue.github_pr_links,
-            |number| github::pr_url(&main_worktree, number),
-        );
-        prompt.push_str("\n\nBork project: ");
-        prompt.push_str(&config.project_name);
-        if let Some(worktree) = issue.worktree.as_deref() {
-            prompt.push_str("\n\nAssigned worktree: ");
-            prompt.push_str(worktree);
-            prompt.push_str(". Do all work for this issue inside that directory.");
-        }
-        let is_review = issue.primary_pr_import_source() == Some(PrImportSource::ReviewRequested);
-        if issue.kind == IssueKind::Agentic && !is_review {
-            prompt.push_str(&format!(
-                "\n\nWhen you open a pull request for this work, link it to this issue with `bork integration attach-pr {} <pr-number>`.",
-                issue.id
-            ));
-        }
-        if issue.kind == IssueKind::Orchestrator {
-            prompt.push_str(&format!(
-                "\n\nMaintain your plan in plans/{}/planning.md, relative to the project root (the directory containing main/).",
-                issue.id
-            ));
-        }
-        if issue.kind == IssueKind::Orchestrator && issue.has_linear() {
-            prompt.push_str(LINEAR_TICKET_UPDATES);
-        }
-        if issue.kind.links_linear_projects() && !issue.linear_projects.is_empty() {
-            append_section(
-                &mut prompt,
-                &issue.linear_projects,
-                "Linear project",
-                "Linear projects",
-                |project| format!("{} - {}", project.name, project.url),
-            );
-            prompt.push_str(LINEAR_PROJECT_CONTEXT);
-        }
-        prompt
+    // A resume that still owes the agent its kind brief sends that instead of
+    // the issue prompt.
+    let build_prompt_contents = || match resume_session {
+        Some(_) => kind_brief(issue, config),
+        None => issue_prompt(issue, config),
     };
 
     // Shell snippet that expands to the prompt at runtime by reading the staged
@@ -703,6 +804,7 @@ fn build_agent_cmd(
         prompt_subst: &prompt_subst,
         prompt_cleanup: &prompt_cleanup,
         current_session: resume_session,
+        brief_on_resume: resume_session.is_some() && issue.kind_brief_pending,
         build_prompt: &build_prompt_contents,
     };
 
@@ -985,6 +1087,59 @@ mod tests {
     use super::*;
 
     const TEST_DEFAULT: &str = "The source code is in main/.";
+
+    #[test]
+    fn two_projects_with_one_name_never_share_a_session() {
+        if !crate::external::tmux::tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let name = format!("twin{}", std::process::id());
+        let project_named = |root: &Path| {
+            fs::create_dir_all(root.join(".bork")).unwrap();
+            fs::write(
+                root.join(".bork/config.toml"),
+                format!("project_name = \"{name}\"\n"),
+            )
+            .unwrap();
+            AppConfig {
+                project_root: root.to_path_buf(),
+                ..crate::test_support::test_config_named(&name)
+            }
+        };
+        let home = tempfile::tempdir().unwrap();
+        let first_dir = tempfile::tempdir().unwrap();
+        let second_dir = tempfile::tempdir().unwrap();
+        let first = project_named(first_dir.path());
+        let second = project_named(second_dir.path());
+        let issue =
+            crate::test_support::test_issue(&format!("{name}-1"), crate::types::Column::InProgress);
+
+        // A session the first project started, named the way bork always has.
+        let session = format!("{name}-{name}-1");
+        crate::external::tmux::create_session(&session, first_dir.path()).unwrap();
+        let _cleanup = crate::external::tmux::KillOnDrop(&session);
+
+        crate::global_config::with_test_config_home(home.path(), || {
+            crate::global_config::register_project(&name, first_dir.path()).unwrap();
+
+            let found = launch_session(&issue, &first).unwrap();
+            assert_eq!(found.session_name, session);
+
+            let refused = match launch_session(&issue, &second) {
+                Ok(outcome) => panic!("attached to {}", outcome.session_name),
+                Err(err) => err.to_string(),
+            };
+            assert!(refused.contains("already registered"), "{refused}");
+
+            let kill = terminate_session(second_dir.path(), &session);
+            assert!(kill.is_err(), "the second project killed the session");
+            assert_eq!(
+                terminate_session(first_dir.path(), &session).ok(),
+                Some(false)
+            );
+        });
+    }
 
     fn linear(identifier: &str, url: &str) -> LinkedLinear {
         LinkedLinear {
@@ -2019,6 +2174,81 @@ mod tests {
         assert!(prompt.is_none());
     }
 
+    // --- Kind brief ---
+
+    fn converted_to_orchestrator(agent: AgentKind) -> Issue {
+        let mut issue = resumable_issue(agent, AgentMode::Build, "ses_abc123");
+        let _ = issue.set_kind(crate::types::IssueKind::Orchestrator, true);
+        issue
+    }
+
+    #[test]
+    fn claude_resume_carries_the_brief_after_a_kind_change() {
+        let issue = converted_to_orchestrator(AgentKind::Claude);
+        let (cmd, sid, prompt) = agent_cmd(&issue, &test_config(), "bork-bork-1", "/tmp/status");
+        assert!(
+            cmd.contains("--resume 'ses_abc123' \"$(cat '/tmp/status/prompt-bork-bork-1.txt')\"")
+        );
+        assert_eq!(sid.as_deref(), Some("ses_abc123"));
+        let prompt = prompt.expect("the brief is staged for the resume");
+        assert!(prompt.starts_with("bork changed this issue (bork-1) to an orchestrator."));
+        assert!(prompt.contains("orchestrator agent"));
+        assert!(prompt.contains("plans/bork-1/planning.md"));
+    }
+
+    #[test]
+    fn codex_resume_carries_the_brief_after_a_kind_change() {
+        let issue = converted_to_orchestrator(AgentKind::Codex);
+        let (cmd, _, prompt) = agent_cmd(&issue, &test_config(), "bork-bork-1", "/tmp/status");
+        assert!(cmd.contains("codex resume 'ses_abc123'"));
+        assert!(cmd.ends_with(
+            "\"$(cat '/tmp/status/prompt-bork-bork-1.txt')\"; rm -f '/tmp/status/prompt-bork-bork-1.txt'"
+        ));
+        assert!(prompt.unwrap().contains("to an orchestrator"));
+    }
+
+    #[test]
+    fn a_resume_that_owes_no_brief_carries_no_prompt() {
+        let mut issue = converted_to_orchestrator(AgentKind::Claude);
+        issue.kind_brief_pending = false;
+        let (cmd, _, prompt) = agent_cmd(&issue, &test_config(), "bork-bork-1", "/tmp/status");
+        assert!(cmd.ends_with("--resume 'ses_abc123'"));
+        assert!(prompt.is_none());
+    }
+
+    #[test]
+    fn brief_for_an_issue_that_left_orchestrator_asks_for_a_worktree() {
+        let mut issue = test_issue(AgentKind::Claude, AgentMode::Build);
+        issue.kind = crate::types::IssueKind::Orchestrator;
+        let _ = issue.set_kind(crate::types::IssueKind::Agentic, true);
+        let brief = kind_brief(&issue, &test_config());
+        assert!(brief.starts_with("bork changed this issue (bork-1) to a regular coding issue."));
+        assert!(brief.contains(TEST_DEFAULT));
+        assert!(brief.contains("`bork worktree bork-1 <slug>`"));
+        assert!(!brief.contains("orchestrator agent"));
+    }
+
+    #[test]
+    fn orchestrator_that_kept_its_worktree_is_told_to_finish_or_hand_off() {
+        let mut issue = test_issue(AgentKind::Claude, AgentMode::Build);
+        issue.worktree = Some("bork-1-fix-bug".to_string());
+        let _ = issue.set_kind(crate::types::IssueKind::Orchestrator, false);
+        let brief = kind_brief(&issue, &test_config());
+        assert!(brief.contains("You still have the worktree bork-1-fix-bug"));
+        assert!(!brief.contains("Do all work for this issue inside that directory"));
+    }
+
+    #[test]
+    fn the_typed_notice_is_one_line_pointing_at_the_brief_file() {
+        let issue = converted_to_orchestrator(AgentKind::Claude);
+        let path = kind_brief_path(Path::new("/tmp/status"), "bork-bork-1");
+        let notice = kind_brief_notice(&issue, &path);
+        assert_eq!(
+            notice,
+            "bork changed this issue to an orchestrator. Read /tmp/status/kind-brief-bork-bork-1.md now and follow it from here on."
+        );
+    }
+
     // --- setup_prefix ---
 
     #[test]
@@ -2070,9 +2300,9 @@ mod tests {
 
     #[test]
     fn setup_prefix_skipped_for_orchestrator() {
-        // Orchestrators never have a worktree (set_kind clears it,
-        // auto_assign and `bork worktree` skip them), so setup_script
-        // must not run for their launches.
+        // Orchestrators get no worktree of their own (auto_assign and
+        // `bork worktree` skip them), so setup_script must not run for
+        // their launches.
         let mut issue = test_issue(AgentKind::OpenCode, AgentMode::Build);
         issue.kind = crate::types::IssueKind::Orchestrator;
         issue.worktree = None;

@@ -16,19 +16,23 @@ const MESSAGE_TTL: Duration = Duration::from_secs(3);
 /// session that refuses to die is re-reported by the poller every ~2s; without
 /// this cap the cleanup loop would spawn a kill thread indefinitely.
 const MAX_CLEANUP_ATTEMPTS: u32 = 5;
+/// How long a Busy agent may go without a hook before its card says the
+/// status is unknown. Tool calls report as they start and end, so only a
+/// single very long run, or a turn that ended without a stop event, gets
+/// here.
+const BUSY_UNKNOWN_AFTER_SECS: u64 = 30 * 60;
 
 use crate::attention::Attention;
 use crate::config::{AppConfig, AppState, DEFAULT_REVIEW_PROMPT};
 use crate::event_hooks::HookSnapshots;
 use crate::external::git::PollClass;
-use crate::external::linear::{LinearIssue, LinearProject};
+use crate::external::linear::{LinearIssue, LinearPollResult, LinearProject};
 use crate::prune::{PruneAction, PruneCandidate};
 use crate::text::count_of;
 use crate::types::{
-    cloud_card_status, AgentKind, AgentStatus, AgentStatusInfo, ChecksStatus, CloudAgent,
-    CloudRunInfo, Column, DeletedIssue, GithubStack, Issue, IssueKind, LinkedGithubPr,
-    LinkedLinear, MergeBlocker, PrImportBaseline, PrImportSource, PrState, PrStatus,
-    ReviewDecision, WorktreeStatus,
+    AgentKind, AgentStatus, AgentStatusInfo, ChecksStatus, Column, DeletedIssue, GithubStack,
+    Issue, IssueKind, LinkedGithubPr, LinkedLinear, MergeBlocker, PrImportBaseline, PrImportSource,
+    PrState, PrStatus, ReviewDecision, WorktreeStatus,
 };
 use crate::undo::UndoEntry;
 use crate::worktree::ForceRequired;
@@ -135,6 +139,18 @@ impl BoardCursor {
 pub struct LiveState {
     pub active_sessions: HashSet<String>,
     pub agent_statuses: HashMap<String, AgentStatusInfo>,
+    /// When you last looked at each live session, in seconds since the
+    /// epoch (`Project::apply_sessions_seen`). Kept in memory only.
+    pub session_seen: HashMap<String, u64>,
+    /// When each live session was created, in seconds since the epoch. A
+    /// status file older than its session was left by an earlier one. Empty
+    /// under Rex and until the first session poll.
+    pub session_created: HashMap<String, u64>,
+    /// Live sessions whose agent exited, leaving the pane at its shell.
+    pub exited_sessions: HashSet<String>,
+    /// When the sessions were last polled, in seconds since the epoch: the
+    /// clock a Busy status is aged against. 0 until the first poll.
+    pub polled_at: u64,
     pub listening_ports: HashMap<String, Vec<u16>>,
     pub worktree_statuses: HashMap<String, WorktreeStatus>,
     pub worktree_branches: HashMap<String, String>,
@@ -185,9 +201,6 @@ pub struct LiveState {
     /// every ~2s, so without a cap the cleanup loop would spawn a kill thread
     /// forever. Cleared when the session finally disappears.
     pub cleanup_attempts: HashMap<String, u32>,
-    /// Live run state of Cursor cloud agents, keyed by agent id. Never
-    /// persisted; durable facts live on `Issue.cloud`.
-    pub cloud_runs: HashMap<String, CloudRunInfo>,
 }
 
 /// Work produced by one tick of `Project::drive_session_cleanup`, applied by
@@ -247,8 +260,7 @@ pub struct Project {
     pub hook_snapshots: HookSnapshots,
     pub github_available: bool,
     pub live: LiveState,
-    pub state_dirty: bool,
-    pub save_retry_at: Option<Instant>,
+    save: SaveState,
     pub base_issues: Vec<Issue>,
     /// Deleted issues that can still be restored (persisted in state.json).
     pub deleted_issues: Vec<DeletedIssue>,
@@ -260,6 +272,9 @@ pub struct Project {
     /// project. Ephemeral; throttles both the check and its toast.
     pub last_auto_prune_check: Option<Instant>,
     pub last_config_mtime: Option<SystemTime>,
+    /// `(old id, new id)` of the last card a merge renumbered, until the
+    /// status bar has said so (`App::report_renumbered_issue`).
+    pub renumbered_issue: Option<(String, String)>,
     /// Per-frame render caches keyed on cheap fingerprints of their inputs.
     /// Populated lazily by read-only query methods and invalidated implicitly
     /// when the fingerprint changes, so they never need explicit invalidation
@@ -323,8 +338,7 @@ impl Project {
             hook_snapshots: HookSnapshots::default(),
             github_available: false,
             live: LiveState::default(),
-            state_dirty: false,
-            save_retry_at: None,
+            save: SaveState::Saved,
             base_issues,
             last_state_mtime,
             last_prune_at,
@@ -332,6 +346,7 @@ impl Project {
             deleted_issues,
             last_auto_prune_check: None,
             last_config_mtime,
+            renumbered_issue: None,
             render_cache: RefCell::new(RenderCache::default()),
         };
         project.refresh_available_agents();
@@ -399,8 +414,40 @@ impl Project {
         }
     }
 
+    /// A failed save stays failed: its warning and retry time hold until a
+    /// save works.
     pub fn mark_dirty(&mut self) {
-        self.state_dirty = true;
+        if !self.is_dirty() {
+            self.save = SaveState::Dirty;
+        }
+    }
+
+    pub fn mark_saved(&mut self) {
+        self.save = SaveState::Saved;
+    }
+
+    pub fn mark_save_failed(&mut self, warning: String, retry_at: Instant) {
+        self.save = SaveState::Failed { warning, retry_at };
+    }
+
+    /// Whether the board has changes that aren't in state.json.
+    pub fn is_dirty(&self) -> bool {
+        !matches!(self.save, SaveState::Saved)
+    }
+
+    pub fn save_due(&self, now: Instant) -> bool {
+        match &self.save {
+            SaveState::Saved => false,
+            SaveState::Dirty => true,
+            SaveState::Failed { retry_at, .. } => now >= *retry_at,
+        }
+    }
+
+    pub fn save_warning(&self) -> Option<&str> {
+        match &self.save {
+            SaveState::Failed { warning, .. } => Some(warning),
+            SaveState::Saved | SaveState::Dirty => None,
+        }
     }
 
     /// Add a card the user just created or imported: put it on the board,
@@ -420,6 +467,16 @@ impl Project {
             self.clamp_row_in(column);
         }
         self.mark_dirty();
+    }
+
+    /// Whether a card was created here since the last save, so its id isn't
+    /// final yet (see `renumber_new_issues_taken_in`).
+    pub fn has_unsaved_new_issue(&self) -> bool {
+        if !self.is_dirty() {
+            return false;
+        }
+        let saved: HashSet<&str> = self.base_issues.iter().map(|i| i.id.as_str()).collect();
+        self.issues.iter().any(|i| !saved.contains(i.id.as_str()))
     }
 
     pub fn to_state(&self) -> AppState {
@@ -458,14 +515,28 @@ impl Project {
         }
     }
 
+    /// Merge the board another command saved into this one. The cursor
+    /// stays on its card, also when cards arrive above it or it is
+    /// renumbered: the next key must act on the card the user was on.
     pub fn merge_external_state(&mut self, file_state: AppState) {
+        let selected = self.selected_issue().map(|issue| issue.id.clone());
+        let renumbered = self.merge_state(file_state);
+        let selected = selected.map(|id| {
+            let renumbered_to = renumbered.iter().find(|(old_id, _)| *old_id == id);
+            renumbered_to.map_or(id, |(_, new_id)| new_id.clone())
+        });
+        self.select_in_column(selected.as_deref());
+    }
+
+    /// Returns the `(old id, new id)` of the cards it renumbered.
+    fn merge_state(&mut self, file_state: AppState) -> Vec<(String, String)> {
         // Timestamps only move forward, so the later value wins regardless
         // of whether it came from memory or an external writer.
         self.last_prune_at = self.last_prune_at.max(file_state.last_prune_at);
         let file_issues = file_state.issues;
         let file_deleted = file_state.deleted_issues;
 
-        if !self.state_dirty {
+        if !self.is_dirty() {
             // No local changes pending, safe to fully replace
             self.issues = file_issues.clone();
             self.base_issues = file_issues;
@@ -473,9 +544,10 @@ impl Project {
             self.base_deleted_issues = file_deleted;
             self.clear_stale_link_filter();
             self.clear_stale_marks();
-            self.clamp_all_rows();
-            return;
+            return Vec::new();
         }
+
+        let renumbered = self.renumber_new_issues_taken_in(&file_issues, &file_deleted);
 
         // 3-way merge: base (last known disk state) vs memory vs file
         let file_ids: HashSet<&str> = file_issues.iter().map(|i| i.id.as_str()).collect();
@@ -524,7 +596,82 @@ impl Project {
         self.base_deleted_issues = file_deleted;
         self.clear_stale_link_filter();
         self.clear_stale_marks();
-        self.clamp_all_rows();
+        renumbered
+    }
+
+    /// A card created here and one another command created since the last
+    /// read can get the same id, because both took the next free number.
+    /// They are two cards, so the one here (not saved yet, so nothing outside
+    /// this process knows its id) moves to the next number free on both
+    /// boards. Runs before the rest of the merge, while memory still differs
+    /// from base only by what was done here.
+    ///
+    /// Only ids the allocator hands out count: the same Linear identifier on
+    /// both sides is the same ticket imported twice. An id in the base
+    /// deleted list was restored here, not created.
+    fn renumber_new_issues_taken_in(
+        &mut self,
+        file_issues: &[Issue],
+        file_deleted: &[DeletedIssue],
+    ) -> Vec<(String, String)> {
+        let project_name = self.config.project_name.clone();
+        let ids = |issues: &[Issue], deleted: &[DeletedIssue]| -> HashSet<String> {
+            issues
+                .iter()
+                .chain(deleted.iter().map(|entry| &entry.issue))
+                .map(|issue| issue.id.clone())
+                .collect()
+        };
+        let base_ids = ids(&self.base_issues, &self.base_deleted_issues);
+        let created_here: Vec<String> = self
+            .issues
+            .iter()
+            .map(|issue| &issue.id)
+            .filter(|id| !base_ids.contains(*id))
+            .filter(|id| crate::ops::allocated_number(id, &project_name).is_some())
+            .cloned()
+            .collect();
+        if created_here.is_empty() {
+            return Vec::new();
+        }
+        let file_ids = ids(file_issues, file_deleted);
+        let used = ids(&self.issues, &self.deleted_issues);
+        let taken = created_here.into_iter().filter(|id| file_ids.contains(id));
+        let mut renumbered = Vec::new();
+        for (offset, old_id) in taken.enumerate() {
+            let new_id = crate::ops::next_issue_id_past(
+                used.iter().chain(&file_ids).map(String::as_str),
+                &project_name,
+                offset as u32,
+            );
+            self.renumber_issue(&old_id, &new_id);
+            renumbered.push((old_id, new_id));
+        }
+        if let Some(last) = renumbered.last() {
+            self.renumbered_issue = Some(last.clone());
+        }
+        renumbered
+    }
+
+    fn renumber_issue(&mut self, old_id: &str, new_id: &str) {
+        for issue in &mut self.issues {
+            if issue.id == old_id {
+                issue.id = new_id.to_string();
+            }
+            for linked in &mut issue.linked_issues {
+                if crate::ops::same_issue_id(linked, old_id) {
+                    *linked = new_id.to_string();
+                }
+            }
+        }
+        if self.marked_issues.remove(&crate::ops::issue_id_key(old_id)) {
+            self.marked_issues.insert(crate::ops::issue_id_key(new_id));
+        }
+        if let Some(anchor) = &mut self.filter.linked_to {
+            if crate::ops::same_issue_id(anchor, old_id) {
+                *anchor = new_id.to_string();
+            }
+        }
     }
 
     /// Drop the link filter when its anchor issue no longer exists (e.g. it was
@@ -1002,16 +1149,26 @@ impl Project {
     }
 
     pub fn resolved_agent_status(&self, issue: &Issue) -> AgentStatus {
-        if issue.kind == IssueKind::Cloud {
-            return self.cloud_status(issue).0;
-        }
         let session_name = issue.session_name(&self.config.project_name);
         let live = &self.live;
 
-        if let Some(info) = live.agent_statuses.get(&session_name) {
-            if !live.active_sessions.contains(&session_name) {
-                return AgentStatus::Stopped;
-            }
+        if !live.active_sessions.contains(&session_name) {
+            return AgentStatus::Stopped;
+        }
+        // The pane is back at its shell, so whatever the agent last
+        // reported is over.
+        if live.exited_sessions.contains(&session_name) {
+            return AgentStatus::Exited;
+        }
+        // A status written before the session existed was left by an
+        // earlier session with the same name.
+        let created = live.session_created.get(&session_name).copied();
+        let reported = live
+            .agent_statuses
+            .get(&session_name)
+            .filter(|info| created.is_none_or(|created| info.updated_at / 1000 >= created));
+
+        if let Some(info) = reported {
             // Claude hooks older than bork 0ad6424 wrote these after you'd
             // already answered (and on every idle reminder), without an
             // activity. Agents keep the hooks they started with, so such
@@ -1023,33 +1180,42 @@ impl Project {
             if legacy_waiting {
                 return AgentStatus::Idle;
             }
+            // Busy with no hook since: the agent may be on a long run, or
+            // its turn ended without a stop event. Don't guess which.
+            let silent_for = live.polled_at.saturating_sub(info.updated_at / 1000);
+            if info.status == AgentStatus::Busy && silent_for >= BUSY_UNKNOWN_AFTER_SECS {
+                return AgentStatus::Unknown;
+            }
             return info.status;
         }
 
-        if live.active_sessions.contains(&session_name) {
-            return AgentStatus::Idle;
+        // A live session that hasn't reported. Where the session's age is
+        // known and the agent has status hooks, that is unknown, not idle.
+        let reports = crate::external::agent::provider(issue.agent_kind).reports_status();
+        if created.is_some() && reports {
+            return AgentStatus::Unknown;
         }
+        AgentStatus::Idle
+    }
 
-        AgentStatus::Stopped
+    /// Whether the card's agent last said it was busy and has been silent
+    /// too long to take its word for it.
+    pub fn agent_busy_is_stale(&self, issue: &Issue) -> bool {
+        let session_name = issue.session_name(&self.config.project_name);
+        self.resolved_agent_status(issue) == AgentStatus::Unknown
+            && self
+                .live
+                .agent_statuses
+                .get(&session_name)
+                .is_some_and(|info| info.status == AgentStatus::Busy)
     }
 
     pub fn resolved_activity<'a>(&'a self, issue: &'a Issue) -> Option<&'a str> {
-        if issue.kind == IssueKind::Cloud {
-            return self.cloud_status(issue).1;
-        }
         let session_name = issue.session_name(&self.config.project_name);
         self.live
             .agent_statuses
             .get(&session_name)
             .and_then(|info| info.activity.as_deref())
-    }
-
-    /// Cloud issues never have a tmux session; their status comes from the
-    /// cloud poller's `cloud_runs` and the persisted `Issue.cloud`.
-    fn cloud_status<'a>(&'a self, issue: &'a Issue) -> (AgentStatus, Option<&'a str>) {
-        let cloud = issue.cloud.as_ref();
-        let run = cloud.and_then(|agent| self.live.cloud_runs.get(&agent.agent_id));
-        cloud_card_status(self.config.cloud_agents, cloud, run)
     }
 
     pub fn listening_ports_for(&self, issue: &Issue) -> Option<&Vec<u16>> {
@@ -1100,11 +1266,7 @@ impl Project {
     pub fn auto_assign_worktrees(&mut self) -> bool {
         let assignments: Vec<(usize, String)> = (0..self.issues.len())
             .filter(|&i| {
-                self.issues[i].worktree.is_none()
-                    && !matches!(
-                        self.issues[i].kind,
-                        IssueKind::Orchestrator | IssueKind::Cloud
-                    )
+                self.issues[i].worktree.is_none() && self.issues[i].kind != IssueKind::Orchestrator
             })
             .filter_map(|i| self.detect_worktree(&self.issues[i]).map(|wt| (i, wt)))
             .collect();
@@ -1251,9 +1413,10 @@ impl Project {
 
     fn agent_attention(&self, issue: &Issue) -> Option<Attention> {
         match self.resolved_agent_status(issue) {
-            AgentStatus::WaitingPermission
-            | AgentStatus::WaitingApproval
-            | AgentStatus::WaitingInput => Some(Attention::AgentBlocked),
+            AgentStatus::WaitingInput => Some(Attention::AgentQuestion),
+            AgentStatus::WaitingPermission | AgentStatus::WaitingApproval => {
+                Some(Attention::AgentApproval)
+            }
             AgentStatus::Error => Some(Attention::AgentError),
             _ => None,
         }
@@ -1453,6 +1616,100 @@ impl Project {
             self.clamp_all_rows();
         }
         removable.len()
+    }
+
+    /// The known title of every PR a card was imported from. Taken before a
+    /// PR poll is applied, it tells `refresh_imported_pr_titles` which PRs
+    /// the poll renamed.
+    pub fn imported_pr_titles(&self) -> HashMap<u32, String> {
+        self.issues
+            .iter()
+            .filter_map(|issue| {
+                let pr = self.pr_by_number(issue.imported_pr_number()?)?;
+                Some((pr.number, pr.title.clone()))
+            })
+            .collect()
+    }
+
+    /// Retitles the cards imported from a PR whose title changed on GitHub
+    /// (the rule is `Issue::follow_imported_pr_title`). `previous` is
+    /// `imported_pr_titles` from before the poll. A `protected` card is
+    /// open in the edit dialog, whose save would put the old title back.
+    /// Marks the board dirty and returns true when a title changed.
+    pub fn refresh_imported_pr_titles(
+        &mut self,
+        previous: &HashMap<u32, String>,
+        protected: &HashSet<String>,
+    ) -> bool {
+        let fresh_titles: Vec<(usize, u32, String)> = self
+            .issues
+            .iter()
+            .enumerate()
+            .filter(|(_, issue)| !protected.contains(&issue.id))
+            .filter_map(|(index, issue)| {
+                let pr = self.pr_by_number(issue.imported_pr_number()?)?;
+                (pr.title != issue.title).then(|| (index, pr.number, pr.title.clone()))
+            })
+            .collect();
+        let mut changed = false;
+        for (index, number, title) in fresh_titles {
+            let before = previous.get(&number).map(String::as_str);
+            changed |= self.issues[index].follow_imported_pr_title(before, &title);
+        }
+        if changed {
+            self.mark_dirty();
+        }
+        changed
+    }
+
+    /// The Linear title a card follows: the name of the project it was
+    /// imported from, else the title of the ticket it was imported from.
+    fn imported_linear_title<'a>(
+        issue: &Issue,
+        tickets: &'a [LinearIssue],
+        projects: &'a [LinearProject],
+    ) -> Option<&'a str> {
+        let imported_project = issue.linear_projects.iter().find(|link| link.imported);
+        if let Some(link) = imported_project {
+            let project = projects.iter().find(|project| project.id == link.id)?;
+            return Some(&project.name);
+        }
+        let link = issue.linear_links.iter().find(|link| link.imported)?;
+        let ticket = tickets.iter().find(|ticket| ticket.id == link.id)?;
+        Some(&ticket.title)
+    }
+
+    /// Stores a successful Linear poll and retitles the cards imported from
+    /// a ticket or project it found renamed (the rule is
+    /// `Issue::follow_imported_linear_title`). A `protected` card is open in
+    /// the edit dialog, whose save would put the old title back. Marks the
+    /// board dirty and returns true when a card changed.
+    pub fn apply_linear_poll(
+        &mut self,
+        result: &LinearPollResult,
+        protected: &HashSet<String>,
+    ) -> bool {
+        let live = &self.live;
+        let mut changed = false;
+        for issue in &mut self.issues {
+            if protected.contains(&issue.id) {
+                continue;
+            }
+            let Some(current) =
+                Self::imported_linear_title(issue, &result.issues, &result.projects)
+            else {
+                continue;
+            };
+            let previous =
+                Self::imported_linear_title(issue, &live.linear_issues, &live.linear_projects);
+            changed |= issue.follow_imported_linear_title(previous, current);
+        }
+        self.live.linear_issues = result.issues.clone();
+        self.live.linear_projects = result.projects.clone();
+        if changed {
+            self.mark_dirty();
+        }
+        changed
     }
 
     pub fn sync_prs_as_issues(&mut self) -> (bool, Option<String>) {
@@ -1890,6 +2147,92 @@ impl Project {
         true
     }
 
+    /// Takes in what a session poll says about the agents: when each session
+    /// was created, which agents have exited and when the poll ran. Returns
+    /// whether any card's agent status changed with it.
+    pub fn apply_session_facts(&mut self, poll: &crate::external::mux::SessionPoll) -> bool {
+        let statuses = |project: &Project| -> Vec<AgentStatus> {
+            project
+                .issues
+                .iter()
+                .map(|issue| project.resolved_agent_status(issue))
+                .collect()
+        };
+        let before = statuses(self);
+        if self.live.session_created != poll.created {
+            self.live.session_created.clone_from(&poll.created);
+        }
+        if self.live.exited_sessions != poll.exited {
+            self.live.exited_sessions.clone_from(&poll.exited);
+        }
+        self.live.polled_at = poll.at;
+        before != statuses(self)
+    }
+
+    /// Takes in when each session was last looked at. A time only moves
+    /// forward, so a reply read while attached stays read after you leave.
+    /// Returns whether a reply went from unread to read.
+    pub fn apply_sessions_seen(&mut self, seen: &HashMap<String, u64>) -> bool {
+        let live = &mut self.live;
+        live.session_seen.retain(|name, _| seen.contains_key(name));
+        let mut read_a_reply = false;
+        for (name, &at) in seen {
+            let known = live.session_seen.get(name).copied();
+            if known.is_some_and(|known| known >= at) {
+                continue;
+            }
+            let replied = live
+                .agent_statuses
+                .get(name)
+                .and_then(|info| info.replied_at)
+                .map(|ms| ms / 1000);
+            read_a_reply |= replied
+                .is_some_and(|replied| known.is_none_or(|known| replied > known) && replied <= at);
+            live.session_seen.insert(name.clone(), at);
+        }
+        read_a_reply
+    }
+
+    /// The reply an idle agent left since you last looked at its session,
+    /// or `None` when there is none or you've seen it. Not a reason the card
+    /// needs you: the agent is done, not blocked. Done cards never count.
+    pub fn unread_reply(&self, issue: &Issue) -> Option<&str> {
+        if issue.column == Column::Done || self.resolved_agent_status(issue) != AgentStatus::Idle {
+            return None;
+        }
+        let session = issue.session_name(&self.config.project_name);
+        let info = self.live.agent_statuses.get(&session)?;
+        let replied = info.replied_at? / 1000;
+        let seen = *self.live.session_seen.get(&session)?;
+        if replied <= seen {
+            return None;
+        }
+        info.reply.as_deref()
+    }
+
+    pub fn unread_count(&self) -> usize {
+        self.issues
+            .iter()
+            .filter(|issue| self.unread_reply(issue).is_some())
+            .count()
+    }
+
+    /// What a waiting agent asks: its question, or the tool call it wants
+    /// approved.
+    pub fn agent_prompt(&self, issue: &Issue) -> Option<&str> {
+        let waiting = matches!(
+            self.resolved_agent_status(issue),
+            AgentStatus::WaitingInput
+                | AgentStatus::WaitingPermission
+                | AgentStatus::WaitingApproval
+        );
+        if !waiting {
+            return None;
+        }
+        let session = issue.session_name(&self.config.project_name);
+        self.live.agent_statuses.get(&session)?.prompt.as_deref()
+    }
+
     pub fn can_browse_github(&self) -> bool {
         self.github_available || self.has_github_prs()
     }
@@ -1996,16 +2339,20 @@ impl Project {
     fn keep_selected_issue<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
         let selected = self.selected_issue().map(|issue| issue.id.clone());
         let result = change(self);
+        self.select_in_column(selected.as_deref());
+        result
+    }
 
+    /// Put the cursor on the card with `id` if the selected column shows it.
+    fn select_in_column(&mut self, id: Option<&str>) {
         let row = self
             .issues_in_column(self.cursor.column)
             .iter()
-            .position(|(_, issue)| Some(&issue.id) == selected.as_ref());
+            .position(|(_, issue)| Some(issue.id.as_str()) == id);
         if let Some(row) = row {
             *self.cursor.row_mut() = row;
         }
         self.clamp_all_rows();
-        result
     }
 
     fn leave_collapsed_done(&mut self) {
@@ -2262,6 +2609,8 @@ pub enum ConfirmAction {
     RemoveProject { project_id: ProjectId },
     /// Close the bork window. bork keeps running in its tmux session.
     CloseWindow,
+    /// Quit bork. Agent sessions keep running in tmux.
+    Quit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2302,10 +2651,11 @@ impl ImportSource {
 }
 
 pub use crate::dialog_state::{DialogField, DialogState};
-pub use crate::overlay::{Overlay, PickerPurpose};
-
 mod board_filter;
 pub use board_filter::BoardFilter;
+
+mod overlay;
+pub use overlay::{Overlay, PickerPurpose};
 
 /// 3-way merge of the deleted list, keyed by id and delete time. An entry
 /// either side added since base is kept; one either side removed since base
@@ -2355,10 +2705,6 @@ fn merge_deleted_issues(
     merged
 }
 
-fn crossed_orchestrator_boundary(issue: &Issue, base: &Issue) -> bool {
-    (issue.kind == IssueKind::Orchestrator) != (base.kind == IssueKind::Orchestrator)
-}
-
 /// 3-way field merge: for each field, if file diverged from base but memory didn't,
 /// take the file value. If both diverged, memory wins.
 fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
@@ -2388,12 +2734,12 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
         github_stack: _,
         pr_import_baseline: _,
         stack_review_import: _,
+        linear_title: _,
         linked_issues: _,
         parked_after_pr_close: _,
         rolled_up: _,
-        // Merged field-wise in merge_cloud_fields().
-        cloud: _,
-        // Merged entry-wise, interleaved with the kind/orchestrator logic below.
+        kind_brief_pending: _,
+        // Merged entry-wise below.
         sessions: _,
         // Legacy fields are zeroed on both sides by migrate_legacy_fields at
         // load (types.rs), so they never diverge and need no merge.
@@ -2406,9 +2752,6 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
         pr_imported: _,
         pr_import_source: _,
     } = memory;
-
-    // Must be captured before merge_field!(kind) overwrites memory.kind.
-    let memory_crossed_boundary = crossed_orchestrator_boundary(memory, base);
 
     macro_rules! merge_field {
         ($field:ident) => {
@@ -2438,43 +2781,26 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
     merge_field!(github_stack);
     merge_field!(pr_import_baseline);
     merge_field!(stack_review_import);
+    merge_field!(linear_title);
     merge_field!(linked_issues);
     merge_field!(parked_after_pr_close);
     merge_field!(rolled_up);
 
-    merge_cloud_fields(memory, base, file);
+    merge_field!(kind_brief_pending);
 
     // `sessions` merges entry-wise: per-agent entries are independent, so a
     // concurrent write to one agent's session (e.g. `bork issue start` from a
     // spawned agent) must not clobber another agent's entry held in memory.
-    // Exception: a memory-side crossing of the orchestrator boundary cleared
-    // the whole map, and that clear must win over concurrent file-side
-    // inserts — resuming any pre-conversion session would skip the new
-    // kind's prompt.
-    if !memory_crossed_boundary {
-        for agent in AgentKind::ALL {
-            if memory.sessions.get(&agent) == base.sessions.get(&agent)
-                && file.sessions.get(&agent) != base.sessions.get(&agent)
-            {
-                match file.sessions.get(&agent) {
-                    Some(sid) => memory.sessions.insert(agent, sid.clone()),
-                    None => memory.sessions.remove(&agent),
-                };
-            }
+    // A kind change keeps the sessions, so it needs no special case here.
+    for agent in AgentKind::ALL {
+        if memory.sessions.get(&agent) == base.sessions.get(&agent)
+            && file.sessions.get(&agent) != base.sessions.get(&agent)
+        {
+            match file.sessions.get(&agent) {
+                Some(sid) => memory.sessions.insert(agent, sid.clone()),
+                None => memory.sessions.remove(&agent),
+            };
         }
-    }
-
-    // A file-side crossing of the orchestrator boundary clears sessions
-    // atomically with the kind (`set_kind`). When that kind change won the
-    // merge, its session clear must win too — otherwise a concurrent
-    // memory-side session write survives and resumes the pre-conversion
-    // conversation on the next launch.
-    let file_crossed_boundary = crossed_orchestrator_boundary(file, base);
-    // Skip when memory crossed too: its own set_kind already cleared the
-    // pre-conversion sessions, and anything it recorded since (e.g. the new
-    // orchestrator's session) is newer than the file's empty map.
-    if file_crossed_boundary && !memory_crossed_boundary && memory.kind == file.kind {
-        memory.sessions = file.sessions.clone();
     }
 
     // Kind and projects merge separately, so a kind change on one side and a
@@ -2489,59 +2815,24 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
     }
 }
 
-/// `cloud` merges field-wise: the CLI (create, cancel, archive) and the TUI
-/// poller write different fields of the same agent, so neither may clobber
-/// the other's. A side that adds or drops the whole agent is merged as one
-/// value.
-fn merge_cloud_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
-    let (Some(memory_agent), Some(base_agent), Some(file_agent)) = (
-        memory.cloud.as_mut(),
-        base.cloud.as_ref(),
-        file.cloud.as_ref(),
-    ) else {
-        if memory.cloud == base.cloud && file.cloud != base.cloud {
-            memory.cloud = file.cloud.clone();
-        }
-        return;
-    };
-    // Same compile-time coverage guard as `merge_issue_fields`.
-    let CloudAgent {
-        agent_id: _, // stable key, never merged
-        created: _,
-        run_id: _,
-        url: _,
-        repo_url: _,
-        starting_ref: _,
-        branch: _,
-        last_run_status: _,
-        archived: _,
-        gone: _,
-    } = memory_agent;
-
-    macro_rules! merge_cloud_field {
-        ($field:ident) => {
-            if memory_agent.$field == base_agent.$field && file_agent.$field != base_agent.$field {
-                memory_agent.$field = file_agent.$field.clone();
-            }
-        };
-    }
-    merge_cloud_field!(created);
-    merge_cloud_field!(run_id);
-    merge_cloud_field!(url);
-    merge_cloud_field!(repo_url);
-    merge_cloud_field!(starting_ref);
-    merge_cloud_field!(branch);
-    merge_cloud_field!(last_run_status);
-    merge_cloud_field!(archived);
-    merge_cloud_field!(gone);
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MessageKind {
     #[default]
     Info,
     Warning,
     Error,
+}
+
+/// Whether a board in memory is also in state.json.
+enum SaveState {
+    Saved,
+    Dirty,
+    /// The last save failed, so the changes are still only in memory.
+    Failed {
+        /// Shown in the status bar until a save works.
+        warning: String,
+        retry_at: Instant,
+    },
 }
 
 /// The status bar message together with when it goes away, so a message
@@ -2567,7 +2858,7 @@ pub struct App {
     pub focused_swimlane: usize,
     pub sidebar: Option<SidebarState>,
     /// What is open over the board, and so where key presses go.
-    pub overlay: Overlay,
+    overlay: Overlay,
     /// Archives that stopped short and wait to be offered as a force archive
     /// once the board is back in Normal mode.
     pub queued_force_archives: Vec<(ProjectId, String, ForceRequired)>,
@@ -2898,6 +3189,22 @@ impl App {
         });
     }
 
+    /// Returns whether the status bar changed.
+    pub fn report_renumbered_issue(&mut self) -> bool {
+        let renumbered = self
+            .projects
+            .iter_mut()
+            .filter_map(|project| project.renumbered_issue.take())
+            .last();
+        let Some((old_id, new_id)) = renumbered else {
+            return false;
+        };
+        self.set_warning(format!(
+            "{old_id} was taken by another command, so the new issue is {new_id}"
+        ));
+        true
+    }
+
     /// The status bar message, until it expires or is cleared.
     pub fn message(&self) -> Option<(&str, MessageKind)> {
         self.message
@@ -2907,6 +3214,25 @@ impl App {
 
     pub fn clear_message(&mut self) {
         self.message = None;
+    }
+
+    /// Why a board isn't saved, while its last save failed. The status bar
+    /// shows it ahead of `message()`, so nothing that sets or clears a
+    /// message can hide it.
+    pub fn save_warning(&self) -> Option<String> {
+        let mut warnings = self.projects.iter().filter_map(Project::save_warning);
+        let first = warnings.next()?;
+        let others = warnings.count();
+        if others == 0 {
+            return Some(first.to_string());
+        }
+        let unsaved = count_of(others + 1, "board");
+        Some(format!("{first} ({unsaved} unsaved)"))
+    }
+
+    pub fn board_unsaved(&self, id: &ProjectId) -> bool {
+        self.find_project(id)
+            .is_some_and(|project| project.save_warning().is_some())
     }
 
     /// Fold a backup worker report in. A new failure from a real check goes
@@ -3204,12 +3530,14 @@ impl App {
         }
     }
 
-    /// Open the picker over the issue dialog, to attach what is picked to it.
-    pub fn open_attach_picker(&mut self, ctx: &ActionContext) {
+    /// Open the picker over the issue dialog on `tab`, to attach what is
+    /// picked to it. Falls back to the first tab that has something to pick.
+    pub fn open_attach_picker(&mut self, tab: ImportSource, ctx: &ActionContext) {
         let Overlay::Dialog(dialog) = &self.overlay else {
             return;
         };
         let projects_allowed = dialog.kind.links_linear_projects();
+        self.picker_tab = tab;
         if !self.choose_picker_tab(projects_allowed, ctx) {
             return;
         }
@@ -3427,6 +3755,15 @@ impl App {
             .sum()
     }
 
+    /// Unread agent replies across the visible swimlanes.
+    pub fn visible_unread_count(&self) -> usize {
+        self.visible_swimlanes()
+            .iter()
+            .filter_map(|id| self.find_project(id))
+            .map(|project| project.unread_count())
+            .sum()
+    }
+
     pub fn attention_filter_active(&self) -> bool {
         self.visible_swimlanes().iter().any(|id| {
             self.find_project(id)
@@ -3550,7 +3887,8 @@ mod tests {
 
     use super::*;
     use crate::test_support::{
-        test_app, test_config, test_config_named, test_issue, test_issue_titled,
+        test_app, test_config, test_config_named, test_issue, test_issue_titled, test_linear_issue,
+        test_pr, test_project,
     };
     use crate::types::{AgentKind, IssueKind, MergeQueueState, PrState, PrStatus};
 
@@ -3617,36 +3955,15 @@ mod tests {
             serde_json::from_str::<Issue>(&legacy).unwrap().github_stack,
             None
         );
-        let _ = memory.set_kind(IssueKind::Orchestrator);
-        assert_eq!(memory.github_stack, None);
+        // A stack is a PR link, so becoming an orchestrator keeps it.
+        let _ = memory.set_kind(IssueKind::Orchestrator, true);
+        assert_eq!(memory.github_stack, Some(42));
     }
 
     /// The cards `column` shows while searching for `query`.
     fn searched<'a>(app: &'a mut App, column: Column, query: &str) -> Vec<(usize, &'a Issue)> {
         app.set_search_query(query);
         app.project().issues_in_column(column)
-    }
-
-    fn test_pr(number: u32, branch: &str) -> PrStatus {
-        PrStatus {
-            number,
-            title: format!("PR #{}", number),
-            url: format!("https://github.com/test/repo/pull/{}", number),
-            author: "testuser".into(),
-            state: PrState::Open,
-            is_draft: false,
-            checks: Some(crate::types::ChecksStatus::Success),
-            review: Some(crate::types::ReviewDecision::Approved),
-            additions: 10,
-            deletions: 5,
-            head_branch: branch.into(),
-            is_cross_repository: false,
-            merge_blocker: None,
-            merge_queue: None,
-            unresolved_threads: 0,
-            unresolved_threads_by_you: 0,
-            updated_at: String::new(),
-        }
     }
 
     fn issue_linked_to_pr(id: &str, number: u32, source: Option<PrImportSource>) -> Issue {
@@ -3767,7 +4084,7 @@ mod tests {
         app.project_mut().live.user_prs = vec![own_pr_in_queue(MergeQueueState::Failed)];
         set_agent_status(&mut app, "bork-bork-1", AgentStatus::WaitingPermission);
 
-        assert_eq!(attention_of(&app), Some(Attention::AgentBlocked));
+        assert_eq!(attention_of(&app), Some(Attention::AgentApproval));
     }
 
     #[test]
@@ -4693,6 +5010,7 @@ mod tests {
                 status,
                 activity: activity.map(str::to_string),
                 updated_at: 0,
+                ..Default::default()
             },
         );
     }
@@ -4726,15 +5044,15 @@ mod tests {
             None,
         );
 
-        assert_eq!(attention_of(&app), Some(Attention::AgentBlocked));
+        assert_eq!(attention_of(&app), Some(Attention::AgentApproval));
     }
 
     #[test]
     fn an_agent_blocked_on_you_needs_you_and_passes_the_filter() {
-        for status in [
-            AgentStatus::WaitingPermission,
-            AgentStatus::WaitingApproval,
-            AgentStatus::WaitingInput,
+        for (status, expected) in [
+            (AgentStatus::WaitingPermission, Attention::AgentApproval),
+            (AgentStatus::WaitingApproval, Attention::AgentApproval),
+            (AgentStatus::WaitingInput, Attention::AgentQuestion),
         ] {
             let mut app = test_app(vec![
                 test_issue("bork-1", Column::InProgress),
@@ -4746,11 +5064,7 @@ mod tests {
 
             let visible = app.project().issues_in_column(Column::InProgress);
 
-            assert_eq!(
-                attention_of(&app),
-                Some(Attention::AgentBlocked),
-                "{status}"
-            );
+            assert_eq!(attention_of(&app), Some(expected), "{status}");
             assert_eq!(app.project().attention_count(), 1, "{status}");
             assert_eq!(visible.len(), 1, "{status}");
             assert_eq!(visible[0].1.id, "bork-1", "{status}");
@@ -4791,7 +5105,126 @@ mod tests {
         app.project_mut().live.user_prs = vec![test_pr(7, "feature")];
         set_agent_status(&mut app, "bork-bork-1", AgentStatus::WaitingPermission);
 
-        assert_eq!(attention_of(&app), Some(Attention::AgentBlocked));
+        assert_eq!(attention_of(&app), Some(Attention::AgentApproval));
+    }
+
+    /// An agent on bork-1 that finished its turn at `replied_at` seconds.
+    fn app_with_reply(column: Column, replied_at: u64) -> App {
+        let mut app = test_app(vec![test_issue("bork-1", column)]);
+        let live = &mut app.project_mut().live;
+        live.active_sessions.insert("bork-bork-1".to_string());
+        live.agent_statuses.insert(
+            "bork-bork-1".to_string(),
+            AgentStatusInfo {
+                status: AgentStatus::Idle,
+                reply: Some("Should I open a PR?".to_string()),
+                replied_at: Some(replied_at * 1000),
+                updated_at: replied_at * 1000,
+                ..Default::default()
+            },
+        );
+        app
+    }
+
+    fn seen_at(app: &mut App, at: u64) -> bool {
+        app.project_mut()
+            .apply_sessions_seen(&HashMap::from([("bork-bork-1".to_string(), at)]))
+    }
+
+    fn unread_reply(app: &App) -> Option<&str> {
+        app.project().unread_reply(&app.project().issues[0])
+    }
+
+    #[test]
+    fn a_reply_is_unread_until_you_look_at_the_session() {
+        let mut app = app_with_reply(Column::InProgress, 100);
+
+        seen_at(&mut app, 90);
+        assert_eq!(unread_reply(&app), Some("Should I open a PR?"));
+        assert_eq!(app.project().unread_count(), 1);
+        // Unread is not a reason the card needs you.
+        assert_eq!(app.project().attention_count(), 0);
+
+        assert!(seen_at(&mut app, 100), "reading it should redraw");
+        assert_eq!(unread_reply(&app), None);
+        assert_eq!(app.project().unread_count(), 0);
+    }
+
+    #[test]
+    fn a_reply_read_while_attached_stays_read_after_you_leave() {
+        let mut app = app_with_reply(Column::InProgress, 100);
+        // Attached when the turn ended: the poll reports "now".
+        seen_at(&mut app, 120);
+        // Detached: tmux reports when you attached, before the reply.
+        assert!(!seen_at(&mut app, 80));
+
+        assert_eq!(unread_reply(&app), None);
+    }
+
+    #[test]
+    fn a_reply_is_never_unread_when_the_last_look_is_unknown() {
+        // Rex doesn't report when a session was last looked at.
+        let mut app = app_with_reply(Column::InProgress, 100);
+        app.project_mut().apply_sessions_seen(&HashMap::new());
+
+        assert_eq!(unread_reply(&app), None);
+    }
+
+    #[test]
+    fn done_cards_and_working_agents_have_no_unread_reply() {
+        let mut done = app_with_reply(Column::Done, 100);
+        seen_at(&mut done, 0);
+        assert_eq!(unread_reply(&done), None);
+
+        let mut busy = app_with_reply(Column::InProgress, 100);
+        seen_at(&mut busy, 0);
+        busy.project_mut()
+            .live
+            .agent_statuses
+            .get_mut("bork-bork-1")
+            .unwrap()
+            .status = AgentStatus::Busy;
+        assert_eq!(unread_reply(&busy), None);
+    }
+
+    #[test]
+    fn a_closed_session_forgets_when_it_was_seen() {
+        let mut app = app_with_reply(Column::InProgress, 100);
+        seen_at(&mut app, 120);
+        app.project_mut().apply_sessions_seen(&HashMap::new());
+
+        assert!(app.project().live.session_seen.is_empty());
+    }
+
+    #[test]
+    fn a_waiting_agent_shows_what_it_asks() {
+        let mut app = test_app(vec![test_issue("bork-1", Column::InProgress)]);
+        set_agent_status_info(
+            &mut app,
+            "bork-bork-1",
+            AgentStatus::WaitingPermission,
+            Some("Bash"),
+        );
+        let info = app
+            .project_mut()
+            .live
+            .agent_statuses
+            .get_mut("bork-bork-1")
+            .unwrap();
+        info.prompt = Some("Bash: rm -rf build".to_string());
+        assert_eq!(
+            app.project().agent_prompt(&app.project().issues[0]),
+            Some("Bash: rm -rf build")
+        );
+
+        // A prompt left in the file once the agent moved on is not shown.
+        app.project_mut()
+            .live
+            .agent_statuses
+            .get_mut("bork-bork-1")
+            .unwrap()
+            .status = AgentStatus::Busy;
+        assert_eq!(app.project().agent_prompt(&app.project().issues[0]), None);
     }
 
     // ================================================================
@@ -5627,6 +6060,166 @@ mod tests {
         assert!(!issue.is_untouched_pr_import());
     }
 
+    /// A board whose only card was auto-imported from PR 7.
+    fn board_with_auto_imported_pr() -> App {
+        let mut app = test_app(vec![]);
+        let live = &mut app.project_mut().live;
+        live.user_prs = vec![test_pr(7, "feature/login")];
+        live.pr_poll_done = true;
+        assert!(app.project_mut().sync_prs_as_issues().0);
+        assert_eq!(app.project().issues[0].title, "PR #7");
+        app.project_mut().mark_saved();
+        app
+    }
+
+    /// A board whose only card links PR 7 (titled "PR #7"), imported from
+    /// the picker or attached by hand.
+    fn board_with_linked_pr(imported: bool) -> App {
+        let source = imported.then_some(PrImportSource::Authored);
+        let mut issue = issue_linked_to_pr("bork-1", 7, source);
+        issue.title = "PR #7".into();
+        let mut app = test_app(vec![issue]);
+        let live = &mut app.project_mut().live;
+        live.pr_statuses_by_number
+            .insert(7, test_pr(7, "feature/login"));
+        app
+    }
+
+    /// A PR poll that finds PR 7 renamed to `title`. Returns whether a card
+    /// was retitled.
+    fn poll_finds_pr_renamed(app: &mut App, title: &str, protected: &[&str]) -> bool {
+        let project = app.project_mut();
+        let previous = project.imported_pr_titles();
+        let live = &mut project.live;
+        let known = live
+            .user_prs
+            .iter_mut()
+            .chain(live.pr_statuses_by_number.values_mut());
+        for pr in known.filter(|pr| pr.number == 7) {
+            pr.title = title.into();
+        }
+        let protected = protected.iter().map(|id| id.to_string()).collect();
+        project.refresh_imported_pr_titles(&previous, &protected)
+    }
+
+    #[test]
+    fn imported_card_takes_the_new_title_of_its_pr() {
+        let mut app = board_with_auto_imported_pr();
+
+        assert!(poll_finds_pr_renamed(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
+
+        let project = app.project();
+        assert_eq!(project.issues[0].title, "Fix the login redirect");
+        assert!(project.is_dirty());
+        // Still the card bork imported, so a stack can absorb it later.
+        assert!(project.issues[0].is_untouched_pr_import());
+    }
+
+    #[test]
+    fn imported_card_with_an_unchanged_pr_title_is_left_alone() {
+        let mut app = board_with_auto_imported_pr();
+
+        assert!(!poll_finds_pr_renamed(&mut app, "PR #7", &[]));
+        assert!(!app.project().is_dirty());
+    }
+
+    #[test]
+    fn imported_cards_with_a_hand_edited_title_keep_it() {
+        for mut app in [board_with_auto_imported_pr(), board_with_linked_pr(true)] {
+            app.project_mut().issues[0].title = "Login bug (mine)".into();
+
+            assert!(!poll_finds_pr_renamed(
+                &mut app,
+                "Fix the login redirect",
+                &[]
+            ));
+            // A later poll with no rename must not undo the edit either.
+            assert!(!poll_finds_pr_renamed(
+                &mut app,
+                "Fix the login redirect",
+                &[]
+            ));
+
+            assert_eq!(app.project().issues[0].title, "Login bug (mine)");
+            assert!(!app.project().is_dirty());
+        }
+    }
+
+    #[test]
+    fn card_imported_from_the_picker_follows_its_pr() {
+        let mut app = board_with_linked_pr(true);
+
+        assert!(poll_finds_pr_renamed(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
+
+        assert_eq!(app.project().issues[0].title, "Fix the login redirect");
+    }
+
+    #[test]
+    fn card_open_in_the_edit_dialog_is_not_retitled_under_it() {
+        let mut app = board_with_auto_imported_pr();
+        let id = app.project().issues[0].id.clone();
+
+        assert!(!poll_finds_pr_renamed(
+            &mut app,
+            "Fix the login redirect",
+            &[&id]
+        ));
+        assert_eq!(app.project().issues[0].title, "PR #7");
+
+        // The dialog saved the title unchanged, so the next poll catches up.
+        assert!(poll_finds_pr_renamed(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
+    }
+
+    #[test]
+    fn card_the_user_created_keeps_its_title_when_a_pr_is_attached() {
+        let mut app = board_with_linked_pr(false);
+
+        assert!(!poll_finds_pr_renamed(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
+
+        assert_eq!(app.project().issues[0].title, "PR #7");
+    }
+
+    #[test]
+    fn card_with_several_prs_follows_the_one_it_was_imported_from() {
+        let mut app = board_with_linked_pr(true);
+        let project = app.project_mut();
+        project.issues[0].github_pr_links.insert(
+            0,
+            LinkedGithubPr {
+                number: 8,
+                imported: false,
+                import_source: None,
+            },
+        );
+        let mut attached = test_pr(8, "feature/follow-up");
+        attached.title = "Follow-up".into();
+        project.live.pr_statuses_by_number.insert(8, attached);
+
+        assert!(poll_finds_pr_renamed(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
+
+        assert_eq!(app.project().issues[0].title, "Fix the login redirect");
+    }
+
     #[test]
     fn sync_prs_imports_open_pr_as_issue() {
         let mut app = test_app(vec![]);
@@ -6432,12 +7025,7 @@ mod tests {
         // Legacy issues in Done without done_at should get backfilled on App::new
         let mut issue = test_issue("bork-1", Column::Done);
         issue.done_at = None;
-        let state = AppState {
-            last_prune_at: None,
-            deleted_issues: Vec::new(),
-            issues: vec![issue],
-        };
-        let app = App::new(test_config(), state);
+        let app = test_app(vec![issue]);
         assert!(
             app.project().issues[0].done_at.is_some(),
             "Done issue with no done_at should be backfilled on startup"
@@ -6448,12 +7036,7 @@ mod tests {
     fn backfill_does_not_overwrite_existing_done_at() {
         let mut issue = test_issue("bork-1", Column::Done);
         issue.done_at = Some(1000);
-        let state = AppState {
-            last_prune_at: None,
-            deleted_issues: Vec::new(),
-            issues: vec![issue],
-        };
-        let app = App::new(test_config(), state);
+        let app = test_app(vec![issue]);
         assert_eq!(app.project().issues[0].done_at, Some(1000));
     }
 
@@ -6461,12 +7044,7 @@ mod tests {
     fn backfill_skips_non_done_issues() {
         let mut issue = test_issue("bork-1", Column::Todo);
         issue.done_at = None;
-        let state = AppState {
-            last_prune_at: None,
-            deleted_issues: Vec::new(),
-            issues: vec![issue],
-        };
-        let app = App::new(test_config(), state);
+        let app = test_app(vec![issue]);
         assert_eq!(app.project().issues[0].done_at, None);
     }
 
@@ -6966,6 +7544,7 @@ mod tests {
                 status: AgentStatus::Busy,
                 activity: Some("Edit".to_string()),
                 updated_at: 0,
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -6985,6 +7564,7 @@ mod tests {
                 status: AgentStatus::Busy,
                 activity: None,
                 updated_at: 0,
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -7005,6 +7585,108 @@ mod tests {
             app.project().resolved_agent_status(&issue),
             AgentStatus::Idle
         );
+    }
+
+    const SESSION: &str = "bork-bork-1";
+
+    /// bork-1 with a live session created at 1000s whose agent last
+    /// reported `status` at `updated_at` seconds.
+    fn app_with_session(status: Option<(AgentStatus, u64)>) -> App {
+        let mut app = test_app(vec![test_issue("bork-1", Column::InProgress)]);
+        let live = &mut app.project_mut().live;
+        live.active_sessions.insert(SESSION.to_string());
+        if let Some((status, updated_at)) = status {
+            live.agent_statuses.insert(
+                SESSION.to_string(),
+                AgentStatusInfo {
+                    status,
+                    activity: Some("Bash".to_string()),
+                    updated_at: updated_at * 1000,
+                    ..Default::default()
+                },
+            );
+        }
+        app
+    }
+
+    fn poll_at(at: u64, exited: bool) -> crate::external::mux::SessionPoll {
+        crate::external::mux::SessionPoll {
+            names: HashSet::from([SESSION.to_string()]),
+            created: HashMap::from([(SESSION.to_string(), 1000)]),
+            exited: exited.then(|| SESSION.to_string()).into_iter().collect(),
+            at,
+            ..Default::default()
+        }
+    }
+
+    fn status_of(app: &App) -> AgentStatus {
+        app.project()
+            .resolved_agent_status(&app.project().issues[0])
+    }
+
+    #[test]
+    fn a_status_left_by_an_earlier_session_is_not_shown() {
+        let mut app = app_with_session(Some((AgentStatus::WaitingPermission, 900)));
+        assert!(app.project_mut().apply_session_facts(&poll_at(1100, false)));
+
+        assert_eq!(status_of(&app), AgentStatus::Unknown);
+        assert_eq!(app.project().attention_count(), 0);
+    }
+
+    #[test]
+    fn a_status_reported_by_this_session_is_shown() {
+        let mut app = app_with_session(Some((AgentStatus::WaitingPermission, 1000)));
+        assert!(!app.project_mut().apply_session_facts(&poll_at(1100, false)));
+
+        assert_eq!(status_of(&app), AgentStatus::WaitingPermission);
+    }
+
+    #[test]
+    fn an_exited_agent_overrides_its_last_status_and_does_not_need_you() {
+        let mut app = app_with_session(Some((AgentStatus::WaitingPermission, 1050)));
+        assert_eq!(app.project().attention_count(), 1);
+
+        assert!(app.project_mut().apply_session_facts(&poll_at(1100, true)));
+
+        assert_eq!(status_of(&app), AgentStatus::Exited);
+        assert_eq!(app.project().attention_count(), 0);
+    }
+
+    #[test]
+    fn a_live_session_that_never_reported_is_unknown() {
+        let mut app = app_with_session(None);
+        app.project_mut().apply_session_facts(&poll_at(1100, false));
+        assert_eq!(status_of(&app), AgentStatus::Unknown);
+
+        // Cursor has no status hooks, so silence says nothing.
+        app.project_mut().issues[0].agent_kind = AgentKind::Cursor;
+        assert_eq!(status_of(&app), AgentStatus::Idle);
+    }
+
+    #[test]
+    fn a_busy_agent_silent_for_half_an_hour_is_unknown_not_idle() {
+        let mut app = app_with_session(Some((AgentStatus::Busy, 2000)));
+        let issue = app.project().issues[0].clone();
+
+        app.project_mut()
+            .apply_session_facts(&poll_at(2000 + 29 * 60, false));
+        assert_eq!(status_of(&app), AgentStatus::Busy);
+        assert!(!app.project().agent_busy_is_stale(&issue));
+
+        assert!(app
+            .project_mut()
+            .apply_session_facts(&poll_at(2000 + 30 * 60, false)));
+        assert_eq!(status_of(&app), AgentStatus::Unknown);
+        assert!(app.project().agent_busy_is_stale(&issue));
+    }
+
+    #[test]
+    fn an_idle_agent_never_goes_unknown_with_age() {
+        let mut app = app_with_session(Some((AgentStatus::Idle, 2000)));
+        app.project_mut()
+            .apply_session_facts(&poll_at(2000 + 86_400, false));
+
+        assert_eq!(status_of(&app), AgentStatus::Idle);
     }
 
     #[test]
@@ -8289,16 +8971,177 @@ mod tests {
     // Linear picker
     // ================================================================
 
-    fn test_linear_issue(id: &str, identifier: &str, title: &str) -> LinearIssue {
-        LinearIssue {
-            id: id.to_string(),
-            identifier: identifier.to_string(),
-            title: title.to_string(),
-            url: format!("https://linear.app/test/issue/{}", identifier),
-            priority: 2,
-            state_name: "In Progress".to_string(),
-            team_key: "TEST".to_string(),
-        }
+    /// A board whose only card was imported from the Linear ticket `lin-1`
+    /// while the ticket was titled "Fix login", with that poll applied.
+    fn board_with_card_imported_from_linear() -> App {
+        let mut issue = test_issue_titled("bork-1", "Fix login", Column::Todo);
+        issue.linear_links.push(LinkedLinear {
+            id: "lin-1".into(),
+            identifier: "TEST-1".into(),
+            url: String::new(),
+            imported: true,
+        });
+        let mut app = test_app(vec![issue]);
+        linear_poll_finds_title(&mut app, "Fix login", &[]);
+        app.project_mut().mark_saved();
+        app
+    }
+
+    /// A Linear poll in which ticket `lin-1` is titled `title`. Returns
+    /// whether a card changed.
+    fn linear_poll_finds_title(app: &mut App, title: &str, protected: &[&str]) -> bool {
+        let result = LinearPollResult {
+            issues: vec![test_linear_issue("lin-1", "TEST-1", title)],
+            projects: Vec::new(),
+            error: None,
+        };
+        let protected = protected.iter().map(|id| id.to_string()).collect();
+        app.project_mut().apply_linear_poll(&result, &protected)
+    }
+
+    #[test]
+    fn linear_card_takes_the_new_title_of_its_ticket() {
+        let mut app = board_with_card_imported_from_linear();
+
+        assert!(linear_poll_finds_title(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
+
+        assert_eq!(app.project().issues[0].title, "Fix the login redirect");
+        assert!(app.project().is_dirty());
+    }
+
+    #[test]
+    fn linear_poll_with_nothing_renamed_leaves_the_board_clean() {
+        let mut app = board_with_card_imported_from_linear();
+
+        assert!(!linear_poll_finds_title(&mut app, "Fix login", &[]));
+
+        assert_eq!(app.project().issues[0].title, "Fix login");
+        assert!(!app.project().is_dirty());
+    }
+
+    #[test]
+    fn linear_card_with_a_hand_edited_title_keeps_it_across_polls() {
+        let mut app = board_with_card_imported_from_linear();
+        app.project_mut().issues[0].title = "Login bug (mine)".into();
+
+        assert!(!linear_poll_finds_title(&mut app, "Fix login", &[]));
+        assert!(!linear_poll_finds_title(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
+        assert!(!linear_poll_finds_title(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
+
+        assert_eq!(app.project().issues[0].title, "Login bug (mine)");
+        assert!(!app.project().is_dirty());
+    }
+
+    #[test]
+    fn linear_card_follows_a_rename_made_while_bork_was_not_running() {
+        let app = board_with_card_imported_from_linear();
+        let saved = serde_json::to_string(&app.project().issues).unwrap();
+        let mut restarted = test_app(serde_json::from_str(&saved).unwrap());
+
+        assert!(linear_poll_finds_title(
+            &mut restarted,
+            "Fix the login redirect",
+            &[]
+        ));
+
+        assert_eq!(
+            restarted.project().issues[0].title,
+            "Fix the login redirect"
+        );
+    }
+
+    #[test]
+    fn linear_card_saved_before_titles_were_recorded_keeps_an_edited_title() {
+        let mut app = board_with_card_imported_from_linear();
+        let issue = &mut app.project_mut().issues[0];
+        issue.linear_title = None;
+        issue.title = "Login bug (mine)".into();
+        let saved = serde_json::to_string(&app.project().issues).unwrap();
+        let mut restarted = test_app(serde_json::from_str(&saved).unwrap());
+
+        assert!(!linear_poll_finds_title(&mut restarted, "Fix login", &[]));
+
+        assert_eq!(restarted.project().issues[0].title, "Login bug (mine)");
+    }
+
+    #[test]
+    fn linear_card_open_in_the_edit_dialog_is_not_retitled_under_it() {
+        let mut app = board_with_card_imported_from_linear();
+
+        assert!(!linear_poll_finds_title(
+            &mut app,
+            "Fix the login redirect",
+            &["bork-1"]
+        ));
+        assert_eq!(app.project().issues[0].title, "Fix login");
+
+        // The dialog saved the title unchanged, so the next poll catches up.
+        assert!(linear_poll_finds_title(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
+        assert_eq!(app.project().issues[0].title, "Fix the login redirect");
+    }
+
+    #[test]
+    fn card_with_an_attached_linear_ticket_keeps_its_title() {
+        let mut app = board_with_card_imported_from_linear();
+        app.project_mut().issues[0].linear_links[0].imported = false;
+        app.project_mut().issues[0].linear_title = None;
+
+        assert!(!linear_poll_finds_title(
+            &mut app,
+            "Fix the login redirect",
+            &[]
+        ));
+
+        assert_eq!(app.project().issues[0].title, "Fix login");
+    }
+
+    #[test]
+    fn orchestrator_imported_from_a_linear_project_follows_its_name() {
+        let mut issue = test_issue_titled("bork-1", "Billing revamp", Column::Todo);
+        issue.kind = IssueKind::Orchestrator;
+        issue
+            .linear_projects
+            .push(crate::types::LinkedLinearProject {
+                id: "proj-1".into(),
+                slug: "abc123".into(),
+                name: "Billing revamp".into(),
+                url: String::new(),
+                imported: true,
+            });
+        let mut app = test_app(vec![issue]);
+        let poll_naming_project = |name: &str| LinearPollResult {
+            issues: Vec::new(),
+            projects: vec![LinearProject {
+                id: "proj-1".into(),
+                slug: "abc123".into(),
+                name: name.into(),
+                url: String::new(),
+                status_name: "Started".into(),
+            }],
+            error: None,
+        };
+        let project = app.project_mut();
+        project.apply_linear_poll(&poll_naming_project("Billing revamp"), &HashSet::new());
+
+        assert!(project.apply_linear_poll(&poll_naming_project("Billing v2"), &HashSet::new()));
+
+        assert_eq!(project.issues[0].title, "Billing v2");
     }
 
     #[test]
@@ -8979,23 +9822,26 @@ mod tests {
     }
 
     #[test]
-    fn merge_memory_side_conversion_rejects_file_session_insert() {
-        // TUI converts to orchestrator (clears sessions) while an external
-        // `bork issue start` writes a brand-new session entry to disk. The
-        // in-memory clear is part of the conversion and must win.
+    fn merge_memory_side_conversion_adopts_a_file_session_insert() {
+        // TUI converts to orchestrator while an external launch records a
+        // session. The conversion keeps sessions, so the new one merges in.
         let base = test_issue_titled("a", "Original", Column::Todo);
         let mut memory = base.clone();
-        let _ = memory.set_kind(IssueKind::Orchestrator);
+        let _ = memory.set_kind(IssueKind::Orchestrator, true);
         let mut file = base.clone();
         file.sessions
             .insert(AgentKind::OpenCode, "ses_external".to_string());
 
         merge_issue_fields(&mut memory, &base, &file);
         assert_eq!(memory.kind, IssueKind::Orchestrator);
-        assert!(
-            memory.sessions.is_empty(),
-            "conversion's clear must not adopt concurrent file-side sessions"
+        assert_eq!(
+            memory
+                .sessions
+                .get(&AgentKind::OpenCode)
+                .map(String::as_str),
+            Some("ses_external")
         );
+        assert!(memory.kind_brief_pending);
     }
 
     #[test]
@@ -9012,38 +9858,16 @@ mod tests {
     }
 
     #[test]
-    fn merge_orchestrator_conversion_clears_memory_sessions() {
-        // File side converted to orchestrator (set_kind cleared sessions);
-        // a concurrent memory-side session write must not survive the merge.
+    fn merge_file_side_conversion_keeps_a_memory_session_and_the_owed_brief() {
+        // The CLI converted the issue to an orchestrator while the TUI
+        // recorded a session: the session stays and the brief is still owed.
         let base = test_issue_titled("a", "Original", Column::Todo);
         let mut memory = base.clone();
         memory
             .sessions
-            .insert(AgentKind::OpenCode, "ses_stale".to_string());
+            .insert(AgentKind::OpenCode, "ses_running".to_string());
         let mut file = base.clone();
-        file.kind = IssueKind::Orchestrator;
-
-        merge_issue_fields(&mut memory, &base, &file);
-        assert_eq!(memory.kind, IssueKind::Orchestrator);
-        assert!(
-            memory.sessions.is_empty(),
-            "conversion's session clear wins over the concurrent write"
-        );
-    }
-
-    #[test]
-    fn merge_double_crossing_keeps_memory_post_conversion_session() {
-        // Both sides converted to orchestrator; memory then launched it and
-        // recorded the new orchestrator's session. The file's empty map is
-        // older than that write and must not wipe it.
-        let base = test_issue_titled("a", "Original", Column::Todo);
-        let mut memory = base.clone();
-        let _ = memory.set_kind(IssueKind::Orchestrator);
-        memory
-            .sessions
-            .insert(AgentKind::OpenCode, "ses_orch".to_string());
-        let mut file = base.clone();
-        let _ = file.set_kind(IssueKind::Orchestrator);
+        let _ = file.set_kind(IssueKind::Orchestrator, true);
 
         merge_issue_fields(&mut memory, &base, &file);
         assert_eq!(memory.kind, IssueKind::Orchestrator);
@@ -9052,9 +9876,9 @@ mod tests {
                 .sessions
                 .get(&AgentKind::OpenCode)
                 .map(String::as_str),
-            Some("ses_orch"),
-            "memory's post-conversion session survives a concurrent file-side conversion"
+            Some("ses_running")
         );
+        assert!(memory.kind_brief_pending);
     }
 
     #[test]
@@ -9146,19 +9970,6 @@ mod tests {
     // merge_external_state (full Project-level merge)
     // ---------------------------------------------------------------
 
-    fn test_project(issues: Vec<Issue>) -> Project {
-        let state = AppState {
-            last_prune_at: None,
-            deleted_issues: Vec::new(),
-            issues: issues.clone(),
-        };
-        let mut project = Project::new(test_config(), state);
-        // base_issues is set by new(), but last_state_mtime will be None
-        // since /tmp/test-bork/.bork/state.json doesn't exist. That's fine for tests.
-        project.base_issues = issues;
-        project
-    }
-
     #[test]
     fn add_issue_selects_the_new_card_and_marks_the_state_dirty() {
         let mut project = test_project(vec![
@@ -9172,7 +9983,7 @@ mod tests {
         assert_eq!(project.cursor.column, Column::CodeReview);
         assert_eq!(project.cursor.rows[Column::CodeReview.index()], 1);
         assert_eq!(project.selected_issue().map(|i| i.id.as_str()), Some("c"));
-        assert!(project.state_dirty);
+        assert!(project.is_dirty());
     }
 
     #[test]
@@ -9184,7 +9995,7 @@ mod tests {
 
         assert_eq!(project.issues.len(), 2);
         assert_eq!(project.cursor.column, Column::Todo);
-        assert!(project.state_dirty);
+        assert!(project.is_dirty());
     }
 
     #[test]
@@ -9209,7 +10020,7 @@ mod tests {
     #[test]
     fn merge_clean_state_replaces_entirely() {
         let mut project = test_project(vec![test_issue("a", Column::Todo)]);
-        assert!(!project.state_dirty);
+        assert!(!project.is_dirty());
 
         let file_state = AppState {
             last_prune_at: None,
@@ -9313,6 +10124,121 @@ mod tests {
         // deleted elsewhere, so it survives until the flush writes it.
         let ids: Vec<_> = project.issues.iter().map(|i| i.id.as_str()).collect();
         assert_eq!(ids, ["a", "local-new"]);
+    }
+
+    fn ids_and_titles(project: &Project) -> Vec<(&str, &str)> {
+        project
+            .issues
+            .iter()
+            .map(|i| (i.id.as_str(), i.title.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn merge_renumbers_a_new_card_whose_id_was_taken_on_disk() {
+        let mut project = test_project(vec![test_issue("bork-1", Column::Todo)]);
+        project
+            .issues
+            .push(test_issue_titled("bork-2", "Mine", Column::Todo));
+        project.issues[0].add_link("bork-2");
+        project.marked_issues.insert("bork-2".to_string());
+        project.filter.linked_to = Some("bork-2".to_string());
+        project.mark_dirty();
+
+        // Another command created bork-2, then created and deleted bork-3.
+        project.merge_external_state(AppState {
+            last_prune_at: None,
+            issues: vec![
+                test_issue("bork-1", Column::Todo),
+                test_issue_titled("bork-2", "Theirs", Column::Todo),
+            ],
+            deleted_issues: vec![DeletedIssue {
+                issue: test_issue("bork-3", Column::Todo),
+                deleted_at: 1,
+            }],
+        });
+
+        assert_eq!(
+            ids_and_titles(&project),
+            [
+                ("bork-1", "Test issue bork-1"),
+                ("bork-4", "Mine"),
+                ("bork-2", "Theirs")
+            ]
+        );
+        assert_eq!(project.issues[0].linked_issues, ["bork-4"]);
+        assert!(project.marked_issues.contains("bork-4"));
+        assert_eq!(project.filter.linked_to.as_deref(), Some("bork-4"));
+        assert_eq!(
+            project.renumbered_issue,
+            Some(("bork-2".to_string(), "bork-4".to_string()))
+        );
+    }
+
+    #[test]
+    fn merge_renumbers_a_new_card_whose_id_was_created_and_deleted_on_disk() {
+        let mut project = test_project(vec![test_issue("bork-1", Column::Todo)]);
+        project.issues.push(test_issue("bork-2", Column::Todo));
+        project.mark_dirty();
+
+        project.merge_external_state(AppState {
+            last_prune_at: None,
+            issues: vec![test_issue("bork-1", Column::Todo)],
+            deleted_issues: vec![DeletedIssue {
+                issue: test_issue("bork-2", Column::Todo),
+                deleted_at: 1,
+            }],
+        });
+
+        let ids: Vec<_> = project.issues.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["bork-1", "bork-3"]);
+        assert_eq!(project.deleted_issues[0].issue.id, "bork-2");
+    }
+
+    #[test]
+    fn merge_keeps_one_card_for_a_ticket_imported_on_both_sides() {
+        let mut project = test_project(vec![test_issue("bork-1", Column::Todo)]);
+        project
+            .issues
+            .push(test_issue_titled("eng-7", "Mine", Column::Todo));
+        project.mark_dirty();
+
+        project.merge_external_state(AppState {
+            last_prune_at: None,
+            deleted_issues: Vec::new(),
+            issues: vec![
+                test_issue("bork-1", Column::Todo),
+                test_issue_titled("eng-7", "Theirs", Column::Todo),
+            ],
+        });
+
+        assert_eq!(
+            ids_and_titles(&project),
+            [("bork-1", "Test issue bork-1"), ("eng-7", "Mine")]
+        );
+        assert_eq!(project.renumbered_issue, None);
+    }
+
+    #[test]
+    fn merge_keeps_one_card_for_an_issue_restored_on_both_sides() {
+        let deleted = DeletedIssue {
+            issue: test_issue("bork-2", Column::Todo),
+            deleted_at: 1,
+        };
+        let mut project = test_project(vec![test_issue("bork-1", Column::Todo)]);
+        project.base_deleted_issues = vec![deleted.clone()];
+        // Undo put it back here, `bork issue restore` on disk.
+        project.issues.push(deleted.issue.clone());
+        project.mark_dirty();
+
+        project.merge_external_state(AppState {
+            last_prune_at: None,
+            deleted_issues: Vec::new(),
+            issues: vec![test_issue("bork-1", Column::Todo), deleted.issue],
+        });
+
+        let ids: Vec<_> = project.issues.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids, ["bork-1", "bork-2"]);
     }
 
     #[test]
@@ -9837,7 +10763,7 @@ mod tests {
             Ok("Rolled up 2 linked under bork-1, z to show".to_string())
         );
         assert_eq!(visible_ids(&app), ["bork-1", "bork-4", "bork-5", "bork-6"]);
-        assert!(app.project().state_dirty);
+        assert!(app.project().is_dirty());
     }
 
     #[test]
@@ -10001,7 +10927,7 @@ mod tests {
         let mut memory = base.clone();
         memory.rolled_up = true;
         let mut file = base.clone();
-        let _ = file.set_kind(IssueKind::Agentic);
+        let _ = file.set_kind(IssueKind::Agentic, true);
 
         merge_issue_fields(&mut memory, &base, &file);
 
@@ -10078,100 +11004,5 @@ mod tests {
         let candidates = app.link_picker_candidates();
         let ids: Vec<&str> = candidates.iter().map(|(id, _, _)| id.as_str()).collect();
         assert_eq!(ids, vec!["bork-2"]);
-    }
-
-    // ---------------------------------------------------------------
-    // Cursor cloud agents (bork-214)
-    // ---------------------------------------------------------------
-
-    fn cloud_issue(id: &str, created: bool) -> Issue {
-        Issue {
-            kind: IssueKind::Cloud,
-            cloud: Some(CloudAgent {
-                agent_id: format!("bc-{id}"),
-                created,
-                ..Default::default()
-            }),
-            ..test_issue(id, Column::InProgress)
-        }
-    }
-
-    #[test]
-    fn cloud_status_ignores_tmux_and_reads_cloud_runs() {
-        let issue = cloud_issue("bork-1", true);
-        let mut project = test_project(vec![issue.clone()]);
-        // A stray tmux session or status file under the cloud issue's
-        // session name must not leak into its status.
-        let session = issue.session_name(&project.config.project_name);
-        project.live.active_sessions.insert(session.clone());
-        project.live.agent_statuses.insert(
-            session,
-            AgentStatusInfo {
-                status: AgentStatus::WaitingPermission,
-                activity: Some("tmux".to_string()),
-                updated_at: 0,
-            },
-        );
-
-        assert_eq!(project.resolved_agent_status(&issue), AgentStatus::Stopped);
-        assert_eq!(
-            project.resolved_activity(&issue),
-            Some("cloud agents disabled")
-        );
-
-        project.config.cloud_agents = true;
-        assert_eq!(project.resolved_agent_status(&issue), AgentStatus::Busy);
-        assert_eq!(project.resolved_activity(&issue), None);
-
-        project.live.cloud_runs.insert(
-            "bc-bork-1".to_string(),
-            CloudRunInfo {
-                status: Some(crate::types::CloudRunStatus::Finished),
-                error: None,
-            },
-        );
-        assert_eq!(project.resolved_agent_status(&issue), AgentStatus::Idle);
-    }
-
-    #[test]
-    fn cloud_issue_is_never_auto_assigned_a_worktree() {
-        let mut project = test_project(vec![cloud_issue("bork-1", true)]);
-        project
-            .live
-            .worktree_branches
-            .insert("bork-1-readme".to_string(), "bork-1/readme".to_string());
-        assert!(!project.auto_assign_worktrees());
-        assert!(project.issues[0].worktree.is_none());
-    }
-
-    #[test]
-    fn merge_cloud_file_wins_while_memory_is_unconfirmed() {
-        let base = cloud_issue("bork-1", false);
-        let mut memory = Issue {
-            title: "edited in TUI".to_string(),
-            ..base.clone()
-        };
-        let mut file = cloud_issue("bork-1", true);
-        file.cloud.as_mut().unwrap().url = Some("https://cursor.com/a".to_string());
-
-        merge_issue_fields(&mut memory, &base, &file);
-        assert_eq!(memory.cloud, file.cloud);
-        assert_eq!(memory.title, "edited in TUI");
-    }
-
-    #[test]
-    fn merge_cloud_keeps_both_sides_field_changes() {
-        let base = cloud_issue("bork-1", true);
-        let mut memory = base.clone();
-        memory.cloud.as_mut().unwrap().branch = Some("cursor/memory".to_string());
-        let mut file = base.clone();
-        file.cloud.as_mut().unwrap().archived = true;
-        file.cloud.as_mut().unwrap().branch = Some("cursor/file".to_string());
-
-        merge_issue_fields(&mut memory, &base, &file);
-        let merged = memory.cloud.as_ref().unwrap();
-        // Different fields: both come through. Same field: memory wins.
-        assert!(merged.archived);
-        assert_eq!(merged.branch.as_deref(), Some("cursor/memory"));
     }
 }

@@ -391,11 +391,14 @@ fn finished_run(busy_since: &mut Option<u64>, status: AgentStatus, now: u64) -> 
             busy_since.get_or_insert(now);
             None
         }
-        AgentStatus::WaitingPermission | AgentStatus::WaitingApproval => None,
+        // Unknown says nothing about the run, so it neither ends nor resets it.
+        AgentStatus::WaitingPermission | AgentStatus::WaitingApproval | AgentStatus::Unknown => {
+            None
+        }
         AgentStatus::Idle | AgentStatus::WaitingInput => {
             Some(now.saturating_sub(busy_since.take()?))
         }
-        AgentStatus::Stopped | AgentStatus::Error => {
+        AgentStatus::Stopped | AgentStatus::Error | AgentStatus::Exited => {
             *busy_since = None;
             None
         }
@@ -418,7 +421,8 @@ fn reason(attention: Attention) -> &'static str {
         Attention::Queue(MergeQueueState::Queued | MergeQueueState::Testing) => {
             "in the merge queue"
         }
-        Attention::AgentBlocked => "agent waiting on an approval",
+        Attention::AgentQuestion => "agent has a question for you",
+        Attention::AgentApproval => "agent waiting on an approval",
         Attention::AgentError => "agent reported an error",
     }
 }

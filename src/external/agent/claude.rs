@@ -44,12 +44,17 @@ impl AgentProvider for Claude {
         let escaped_name = shell_escape_single_quotes(&session_display_name);
 
         if let Some(sid) = ctx.current_session {
-            // Resume existing session — skip the prompt, history is preserved
+            // Resume existing session: history is preserved, so the only
+            // prompt it can carry is a kind brief.
             let escaped_sid = shell_escape_single_quotes(sid);
             let cmd = format!(
                 "{} && claude --name '{}'{} --resume '{}'",
                 ctx.env_prefix, escaped_name, ctx.trailing, escaped_sid,
             );
+            if ctx.brief_on_resume {
+                let cmd = format!("{cmd} {}{}", ctx.prompt_subst, ctx.prompt_cleanup);
+                return (cmd, Some(sid.to_string()), Some(ctx.build_prompt()));
+            }
             (cmd, Some(sid.to_string()), None)
         } else {
             // Fresh session: stage prompt and optionally pre-assign a UUID
