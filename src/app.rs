@@ -24,6 +24,7 @@ const BUSY_UNKNOWN_AFTER_SECS: u64 = 30 * 60;
 
 use crate::attention::Attention;
 use crate::config::{AppConfig, AppState, DEFAULT_REVIEW_PROMPT};
+use crate::event_hooks::HookSnapshots;
 use crate::external::git::PollClass;
 use crate::external::linear::{LinearIssue, LinearPollResult, LinearProject};
 use crate::prune::{PruneAction, PruneCandidate};
@@ -184,6 +185,9 @@ pub struct LiveState {
     pub base_sync: Option<crate::external::git::BaseSync>,
     pub git_poll_done: bool,
     pub pr_poll_done: bool,
+    /// The PR worker finished a poll cycle since startup, so PR states are
+    /// GitHub's now and not the cache from the last session.
+    pub pr_poll_fresh: bool,
     pub pr_loading_more: bool,
     pub pr_refreshing: bool,
     pub gh_missing: bool,
@@ -252,6 +256,8 @@ pub struct Project {
     pub marked_issues: HashSet<String>,
     /// Which cards the board shows. Applied in `issues_in_column`.
     pub filter: BoardFilter,
+    /// How each card looked at the last hook check, see `collect_hook_runs`.
+    pub hook_snapshots: HookSnapshots,
     pub github_available: bool,
     pub live: LiveState,
     save: SaveState,
@@ -329,6 +335,7 @@ impl Project {
             cursor: BoardCursor::default(),
             marked_issues: HashSet::new(),
             filter: BoardFilter::default(),
+            hook_snapshots: HookSnapshots::default(),
             github_available: false,
             live: LiveState::default(),
             save: SaveState::Saved,
@@ -1417,7 +1424,7 @@ impl Project {
 
     /// Only the owner's own open, non-draft PRs. A review-requested card
     /// waiting for its first review is the board's ordinary workload.
-    fn pr_attention(&self, issue: &Issue) -> Option<Attention> {
+    pub(crate) fn pr_attention(&self, issue: &Issue) -> Option<Attention> {
         let pr = self.pr_for(issue)?;
         let mine = self.live.user_prs.iter().any(|own| own.number == pr.number);
         if pr.state != PrState::Open || pr.is_draft || !mine {
@@ -3887,6 +3894,8 @@ mod tests {
         test_pr, test_project,
     };
     use crate::types::{AgentKind, IssueKind, MergeQueueState, PrState, PrStatus};
+
+    mod event_hooks;
 
     #[test]
     fn background_project_uses_its_own_agent_allowlist() {
