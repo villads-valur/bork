@@ -122,6 +122,7 @@ src/
 │   ├── git.rs        # Git worktree status polling
 │   ├── github.rs     # GitHub PR polling via gh api graphql (per-repo identity cache)
 │   ├── linear.rs     # Linear CLI integration (assigned issues and projects via graphql)
+│   ├── agent_hook.rs # `bork agent-hook <agent>`: what the Claude and Codex hooks run; turns a hook payload into the status file (status, prompt, reply)
 │   └── hooks.rs      # Shared hook install/uninstall helpers; install()/uninstall() iterate the registry
 └── ui/
     ├── mod.rs         # Root render, layout composition, swimlane splitting
@@ -281,6 +282,14 @@ XDG_CONFIG_HOME=/tmp/bork-sandbox/xdg <worktree>/target/debug/bork issue create 
 - `Agentic` (default) — launches a coding agent in a tmux session, usually in its own worktree
 - `NonAgentic` ("Todo") — plain checklist card, never launches an agent; Enter opens the edit dialog
 - `Orchestrator` — launches a coordinating agent at the project root with no worktree and no GitHub PR field. Its prompt comes from `orchestrator_prompt` (project overrides global, falls back to `DEFAULT_ORCHESTRATOR_PROMPT` in config.rs) instead of `default_prompt`, and bork appends the planning file path `plans/{issue-id}/planning.md`. The agent breaks the goal into issues, spawns them via `bork issue start`, and monitors/nudges their agents via `bork issue list --json` and tmux. Cards render with a magenta border and an `◆ orch` badge. `IssueKind::is_agentic()` is true for both `Agentic` and `Orchestrator`. Kind changes go through `Issue::set_kind()`, which clears all agent sessions when crossing the orchestrator boundary and additionally drops the worktree and PR links when becoming an orchestrator (`bork integration attach-pr` also rejects orchestrators). Only orchestrators carry Linear projects (`Issue.linear_projects`): leaving the kind drops them, `bork integration attach-linear-project` rejects other kinds, the dialog's Projects field only appears for orchestrators, and the picker's Projects tab is offered when attaching only if the dialog is an orchestrator (importing a project from it always creates an orchestrator, so the tab shows in import mode for any card). Linked projects are appended to the orchestrator prompt as context (read the project; link tickets via `--linear` when a spawned issue covers one), not as a backlog to work through.
+
+## Agent status
+
+- The Claude and Codex hooks only run `bork agent-hook <agent>` (`external/agent_hook.rs`). `status_for` maps a hook payload to the status file's `AgentStatusInfo`: `prompt` is what a waiting agent asks, `reply`/`replied_at` the last line of a finished turn. Change status logic there, not in the hook command in `hooks.rs`. The hook never prints and never fails.
+- A waiting status always carries an `activity` (the tool or notification kind): `resolved_agent_status` treats a waiting status without one as left by old hooks.
+- Unread reply (`Project::unread_reply`): the agent is Idle and `replied_at` is later than the session was last looked at (`LiveState::session_seen`, from the session poll: now while a client is attached, else tmux's last attach, kept in memory and only moving forward). It is not an `Attention` and stays out of the needs-you count and filter. Rex reports no last look, so nothing is unread there.
+
+- `Project::resolved_agent_status` never shows a guess as fact. In order: no live session is Stopped; a session whose first pane has no child process is `Exited` (`tmux::sessions_at_a_shell`, after a 15s launch grace in `mux::poll_sessions`); a status file older than the session (`LiveState::session_created`) is ignored; Busy with no hook for `BUSY_UNKNOWN_AFTER_SECS` is `Unknown`; a live session with no report is `Unknown` when its provider `reports_status()`, else Idle. `Exited` and `Unknown` are derived by the board, never written by a hook, and are not an `Attention`. The session facts come with the shared session poll (`Project::apply_session_facts`) and are empty under Rex, where the old rules apply. The status is aged against the poll time (`LiveState::polled_at`), not the clock, so rendering stays pure.
 
 ## Agent Sessions
 

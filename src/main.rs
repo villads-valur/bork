@@ -240,12 +240,12 @@ fn flush_before_exit(app: &mut App) -> anyhow::Result<()> {
 fn spawn_tmux_session_worker(
     suspended: Arc<AtomicBool>,
     wake_rx: mpsc::Receiver<()>,
-) -> mpsc::Receiver<HashSet<String>> {
+) -> mpsc::Receiver<external::mux::SessionPoll> {
     poller::spawn_every(
         external::mux::session_poll_interval(),
         suspended,
         Stop::Wake(wake_rx),
-        |_| Some(external::mux::list_sessions()),
+        |_| Some(external::mux::poll_sessions()),
     )
 }
 
@@ -677,6 +677,14 @@ enum Command {
 
     /// Remove agent status hooks
     Uninstall,
+
+    /// Record an agent's status from a hook payload on stdin (run by the
+    /// installed Claude Code and Codex hooks)
+    #[command(hide = true)]
+    AgentHook {
+        /// The agent whose hook is reporting: claude or codex
+        agent: String,
+    },
 
     /// Create a git worktree and register it with bork
     Worktree {
@@ -1160,6 +1168,10 @@ fn main() -> anyhow::Result<()> {
         }) => init::run_init(&repo, directory.as_deref(), agent, None),
         Some(Command::Install) => external::hooks::install(),
         Some(Command::Uninstall) => external::hooks::uninstall(),
+        Some(Command::AgentHook { agent }) => {
+            external::agent_hook::run(&agent);
+            Ok(())
+        }
         Some(Command::Worktree {
             issue_id,
             slug,
@@ -2140,7 +2152,7 @@ fn run_integration_command(command: IntegrationCommand) -> anyhow::Result<()> {
 }
 
 struct SharedWorkers {
-    tmux_rx: mpsc::Receiver<HashSet<String>>,
+    tmux_rx: mpsc::Receiver<external::mux::SessionPoll>,
     tmux_wake_tx: mpsc::Sender<()>,
     port_rx: mpsc::Receiver<PortPollResult>,
     port_sessions: Arc<Mutex<HashSet<String>>>,
@@ -3358,9 +3370,11 @@ impl Tui {
     /// project's sessions changed.
     fn drain_sessions(&mut self) -> bool {
         let mut sessions_changed = false;
-        while let Ok(sessions) = self.shared.tmux_rx.try_recv() {
+        while let Ok(poll) = self.shared.tmux_rx.try_recv() {
             for project in &mut self.app.projects {
-                sessions_changed |= project.apply_session_poll(&sessions);
+                sessions_changed |= project.apply_session_poll(&poll.names);
+                self.needs_redraw |= project.apply_sessions_seen(&poll.seen);
+                self.needs_redraw |= project.apply_session_facts(&poll);
             }
         }
         self.needs_redraw |= sessions_changed;

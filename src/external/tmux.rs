@@ -170,6 +170,84 @@ pub fn list_sessions() -> HashSet<String> {
         .unwrap_or_default()
 }
 
+/// When a session was created and last looked at, in seconds since the epoch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionTimes {
+    pub created: u64,
+    /// `now` while a client is attached, else its last attach (0 when it
+    /// never had one).
+    pub seen: u64,
+}
+
+/// Every session with its times (one tmux call).
+pub fn list_session_times(now: u64) -> HashMap<String, SessionTimes> {
+    let format =
+        "#{session_name}\t#{session_attached}\t#{session_last_attached}\t#{session_created}";
+    tmux_stdout(&["list-sessions", "-F", format])
+        .map(|stdout| parse_session_times(&stdout, now))
+        .unwrap_or_default()
+}
+
+fn parse_session_times(stdout: &str, now: u64) -> HashMap<String, SessionTimes> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let name = fields.next().filter(|name| !name.is_empty())?;
+            let attached = fields.next().is_some_and(|clients| clients.trim() != "0");
+            let mut time = || fields.next().and_then(|at| at.trim().parse::<u64>().ok());
+            let last_attached = time().unwrap_or(0);
+            let created = time().unwrap_or(0);
+            let seen = if attached { now } else { last_attached };
+            Some((name.to_string(), SessionTimes { created, seen }))
+        })
+        .collect()
+}
+
+/// Sessions whose first pane is back at its shell with nothing running in
+/// it: the agent bork started there has exited. Empty when the process
+/// table can't be read, so a failed `ps` never reports an exit.
+pub fn sessions_at_a_shell() -> HashSet<String> {
+    let format = "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_pid}";
+    let Ok(stdout) = tmux_stdout(&["list-panes", "-a", "-F", format]) else {
+        return HashSet::new();
+    };
+    let parents: HashSet<u32> = crate::external::ports::build_process_table()
+        .values()
+        .map(|process| process.ppid)
+        .collect();
+    childless_first_panes(&stdout, &parents)
+}
+
+fn childless_first_panes(stdout: &str, parents: &HashSet<u32>) -> HashSet<String> {
+    if parents.is_empty() {
+        return HashSet::new();
+    }
+    // The agent runs in the pane the session was created with.
+    let mut first_panes: HashMap<&str, ((u32, u32), u32)> = HashMap::new();
+    for line in stdout.lines() {
+        let mut fields = line.split('\t');
+        let (Some(session), Some(window), Some(pane), Some(pid)) =
+            (fields.next(), fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let (Ok(window), Ok(pane), Ok(pid)) = (window.parse(), pane.parse(), pid.parse()) else {
+            continue;
+        };
+        let position = (window, pane);
+        let first = first_panes.entry(session).or_insert((position, pid));
+        if position < first.0 {
+            *first = (position, pid);
+        }
+    }
+    first_panes
+        .into_iter()
+        .filter(|(_, (_, pid))| !parents.contains(pid))
+        .map(|(session, _)| session.to_string())
+        .collect()
+}
+
 pub fn create_session(name: &str, cwd: &Path) -> Result<(), AppError> {
     create_session_with_env(name, cwd, &[])
 }
@@ -661,6 +739,40 @@ impl Drop for KillOnDrop<'_> {
 mod tests {
     use super::*;
     use crate::test_support::wait_until;
+
+    #[test]
+    fn a_session_was_last_seen_now_while_attached_else_at_its_last_attach() {
+        let stdout = "bork-bork-1\t1\t100\t50\nbork-bork-2\t0\t200\t60\nbork-bork-3\t0\t\t70\n\n";
+        let times = |created, seen| SessionTimes { created, seen };
+
+        assert_eq!(
+            parse_session_times(stdout, 900),
+            HashMap::from([
+                ("bork-bork-1".to_string(), times(50, 900)),
+                ("bork-bork-2".to_string(), times(60, 200)),
+                // Created detached and never opened.
+                ("bork-bork-3".to_string(), times(70, 0)),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_session_is_at_a_shell_when_nothing_runs_in_its_first_pane() {
+        // bork-1: agent running. bork-2: back at the shell, while a second
+        // window still runs something. bork-3: agent pane is window 1.
+        let panes = "bork-1\t0\t0\t100\nbork-2\t1\t0\t201\nbork-2\t0\t0\t200\nbork-3\t1\t0\t300\n";
+        let parents = HashSet::from([100, 201]);
+
+        assert_eq!(
+            childless_first_panes(panes, &parents),
+            HashSet::from(["bork-2".to_string(), "bork-3".to_string()])
+        );
+        // No process table: nothing is reported as exited.
+        assert_eq!(
+            childless_first_panes(panes, &HashSet::new()),
+            HashSet::new()
+        );
+    }
 
     #[test]
     fn the_popup_title_names_the_way_back_only_where_ctrl_q_is_bound() {

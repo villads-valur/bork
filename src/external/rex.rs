@@ -1242,6 +1242,7 @@ fn overlay(statuses: &mut HashMap<String, AgentStatusInfo>, native: &NativeStatu
                         status: *status,
                         activity: activity.clone(),
                         updated_at: *since,
+                        ..Default::default()
                     },
                 );
             }
@@ -1491,6 +1492,7 @@ mod tests {
             status,
             activity: activity.map(str::to_string),
             updated_at: 1,
+            ..Default::default()
         };
         let native = NativeStatuses::from([
             (
@@ -1575,6 +1577,7 @@ mod tests {
             status,
             activity: Some("Bash".into()),
             updated_at: 1,
+            ..Default::default()
         };
         *native_statuses().lock().unwrap() = HashMap::from([
             ("a".to_string(), (AgentStatus::Idle, 9, None)),

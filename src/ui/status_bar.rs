@@ -39,6 +39,13 @@ pub fn render_header(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(ratatui::style::Color::Yellow),
         ));
     }
+    let unread = app.visible_unread_count();
+    if unread > 0 {
+        title_spans.push(Span::styled(
+            format!(" {} {unread} unread ", styles::UNREAD_SYMBOL),
+            Style::default().fg(styles::UNREAD),
+        ));
+    }
     if let Some(base) = app.active_project().live.base_sync.as_ref() {
         if base.behind > 0 {
             title_spans.push(Span::styled(
