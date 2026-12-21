@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::{bail, Context};
 
@@ -90,7 +91,23 @@ pub fn slugify_title(title: &str) -> String {
 /// resolve against fresh remote refs. Failure (offline, no remote) is
 /// non-fatal and must never block worktree creation.
 fn fetch_origin(main_dir: &Path) -> bool {
-    git_stdout(main_dir, &["fetch", "origin", "--quiet"]).is_ok()
+    fetched_recently(main_dir) || git_stdout(main_dir, &["fetch", "origin", "--quiet"]).is_ok()
+}
+
+/// A fetch this recent is fresh enough to branch from.
+const FETCH_FRESH_FOR: Duration = Duration::from_secs(60);
+
+/// Whether main/ was fetched within `FETCH_FRESH_FOR`. Callers queued on the
+/// creation lock would otherwise each repeat the fetch the one ahead just ran.
+fn fetched_recently(main_dir: &Path) -> bool {
+    let Ok(fetch_head) = git_stdout(main_dir, &["rev-parse", "--git-path", "FETCH_HEAD"]) else {
+        return false;
+    };
+    std::fs::metadata(main_dir.join(fetch_head))
+        .and_then(|file| file.modified())
+        .ok()
+        .and_then(|fetched_at| fetched_at.elapsed().ok())
+        .is_some_and(|age| age < FETCH_FRESH_FOR)
 }
 
 /// How far main/'s branch is ahead of and behind its upstream.
@@ -951,6 +968,32 @@ mod tests {
             "the new branch tracks an upstream"
         );
         assert!(!main_dir.join("AHEAD.md").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_fetch_from_the_last_minute_is_not_repeated() {
+        let (tmp, project, cfg) = setup_test_project();
+        let main_dir = project.join("main");
+        git_in(&main_dir, &["push", "-u", "origin", "HEAD"]);
+        create_worktree_in(&cfg, "bork-1", Some("first"), None, None).unwrap();
+
+        // Origin moves on right after that fetch.
+        put_origin_one_commit_ahead(&tmp, &main_dir);
+        create_worktree_in(&cfg, "bork-1", Some("second"), None, None).unwrap();
+        assert!(!project.join("bork-1-second/AHEAD.md").exists());
+
+        // Once the last fetch is over a minute old, the next worktree fetches.
+        let fetch_head = fs::File::options()
+            .write(true)
+            .open(main_dir.join(".git/FETCH_HEAD"))
+            .unwrap();
+        fetch_head
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+        create_worktree_in(&cfg, "bork-1", Some("third"), None, None).unwrap();
+        assert!(project.join("bork-1-third/AHEAD.md").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }
