@@ -91,7 +91,29 @@ pub fn slugify_title(title: &str) -> String {
 /// resolve against fresh remote refs. Failure (offline, no remote) is
 /// non-fatal and must never block worktree creation.
 fn fetch_origin(main_dir: &Path) -> bool {
-    fetched_recently(main_dir) || git_stdout(main_dir, &["fetch", "origin", "--quiet"]).is_ok()
+    if fetched_recently(main_dir) {
+        return true;
+    }
+    let fetched = git_stdout(main_dir, &["fetch", "origin", "--quiet"]).is_ok();
+    // In a fork, main/ tracks another remote than origin. The default start
+    // point is main/'s upstream, so that remote has to be fresh too.
+    match tracked_remote(main_dir) {
+        Some(remote) if remote != "origin" => {
+            git_stdout(main_dir, &["fetch", &remote, "--quiet"]).is_ok()
+        }
+        _ => fetched,
+    }
+}
+
+/// The remote main/'s current branch tracks, if any.
+fn tracked_remote(main_dir: &Path) -> Option<String> {
+    let branch = git_stdout(main_dir, &["symbolic-ref", "--short", "HEAD"]).ok()?;
+    git_stdout(
+        main_dir,
+        &["config", "--get", &format!("branch.{branch}.remote")],
+    )
+    .ok()
+    .filter(|remote| !remote.is_empty() && remote != ".")
 }
 
 /// A fetch this recent is fresh enough to branch from.
@@ -181,11 +203,15 @@ fn require_main_repo(project_root: &Path) -> anyhow::Result<PathBuf> {
 /// Git options that write a new worktree's files with one worker per core.
 /// Git checks files out one at a time by default, which takes minutes in a
 /// repo with 100k+ files. A `checkout.workers` the user set is left alone.
-fn parallel_checkout_args(main_dir: &Path) -> Vec<&'static str> {
-    if git_stdout(main_dir, &["config", "--get", "checkout.workers"]).is_ok() {
+fn parallel_checkout_args(user_set_workers: bool) -> Vec<&'static str> {
+    if user_set_workers {
         return Vec::new();
     }
     vec!["-c", "checkout.workers=0"]
+}
+
+fn user_set_checkout_workers(main_dir: &Path) -> bool {
+    git_stdout(main_dir, &["config", "--get", "checkout.workers"]).is_ok()
 }
 
 pub fn create_worktree_in(
@@ -242,7 +268,7 @@ pub fn create_worktree_in(
     };
 
     let worktree_path = format!("../{}", worktree_dir);
-    let mut args = parallel_checkout_args(&main_dir);
+    let mut args = parallel_checkout_args(user_set_checkout_workers(&main_dir));
     args.extend(["worktree", "add", &worktree_path, "-b", &branch_name]);
     args.extend(start_point.iter().map(String::as_str));
 
@@ -914,12 +940,7 @@ mod tests {
 
     #[test]
     fn a_new_worktree_is_checked_out_in_parallel() {
-        let (tmp, project, _cfg) = setup_test_project();
-        assert_eq!(
-            parallel_checkout_args(&project.join("main")),
-            ["-c", "checkout.workers=0"]
-        );
-        let _ = fs::remove_dir_all(&tmp);
+        assert_eq!(parallel_checkout_args(false), ["-c", "checkout.workers=0"]);
     }
 
     #[test]
@@ -928,7 +949,8 @@ mod tests {
         let main_dir = project.join("main");
         git_in(&main_dir, &["config", "checkout.workers", "1"]);
 
-        assert!(parallel_checkout_args(&main_dir).is_empty());
+        assert!(user_set_checkout_workers(&main_dir));
+        assert!(parallel_checkout_args(true).is_empty());
         create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
         assert!(project.join("bork-1-fix-bug/README.md").exists());
 
@@ -969,6 +991,35 @@ mod tests {
         );
         assert!(!main_dir.join("AHEAD.md").exists());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_new_worktree_in_a_fork_starts_from_the_remote_main_tracks() {
+        let (tmp, project, cfg) = setup_test_project();
+        let main_dir = project.join("main");
+
+        // origin is the fork. main/ tracks a second remote, which moves on.
+        let upstream = tmp.join("upstream.git");
+        git_in(&tmp, &["init", "--bare", upstream.to_str().unwrap()]);
+        git_in(
+            &main_dir,
+            &["remote", "add", "upstream", upstream.to_str().unwrap()],
+        );
+        git_in(&main_dir, &["push", "-u", "upstream", "HEAD"]);
+        let other = tmp.join("other");
+        git_in(
+            &tmp,
+            &["clone", upstream.to_str().unwrap(), other.to_str().unwrap()],
+        );
+        fs::write(other.join("AHEAD.md"), "ahead").unwrap();
+        git_in(&other, &["add", "."]);
+        git_in(&other, &["commit", "-m", "ahead of local main"]);
+        git_in(&other, &["push", "origin", "HEAD"]);
+
+        create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
+
+        assert!(project.join("bork-1-fix-bug/AHEAD.md").exists());
         let _ = fs::remove_dir_all(&tmp);
     }
 

@@ -601,11 +601,13 @@ fn agents_start_here() -> String {
 Start here (for AI agents):
   bork issue list                List the kanban board (use --json to parse)
   bork issue create \"<title>\"    Add an issue to the board
-  bork issue start \"<title>\"     Create issue + worktree + agent in one step
-                                 (--no-worktree to skip it, --base <branch> to
-                                  pick the worktree's base; defaults to main)
-  bork worktree <id> <slug>      Create the git worktree for an issue
-                                 (--base <branch> to pick its base branch)
+  bork issue start \"<title>\"     Create issue + agent in one step. The agent
+                                 creates its worktree when it has code to change
+                                 (--worktree to create it up front, --base
+                                  <branch> to also pick its base)
+  bork worktree <id> <slug>      Create the git worktree for an issue and run
+                                 its setup script (--base <branch> to pick its
+                                 base branch)
   bork issue archive <id>        Kill session + teardown + remove worktree
                                  (--force to discard uncommitted changes)
   bork integration attach-pr <pr>
@@ -918,7 +920,7 @@ enum IssueCommand {
         kind: Option<IssueKind>,
     },
 
-    /// Create an issue, create a worktree, and start its agent session
+    /// Create an issue and start its agent session
     Start {
         /// Issue title
         title: String,

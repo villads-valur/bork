@@ -20,7 +20,7 @@
 
 ## Overview
 
-Bork is a terminal UI for managing multiple AI coding sessions. It gives you a 4-column kanban board where each issue maps to a git worktree and a tmux session running [OpenCode](https://opencode.ai), [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://developers.openai.com/codex), or [Pi](https://pi.dev). Switch between sessions with a keypress, see agent status at a glance, and keep your work organized. Register multiple projects and view them side-by-side in stacked swimlanes.
+Bork is a terminal UI for managing multiple AI coding sessions. It gives you a 4-column kanban board where each issue maps to a tmux session (plus a git worktree once it has code to change) running [OpenCode](https://opencode.ai), [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://developers.openai.com/codex), or [Pi](https://pi.dev). Switch between sessions with a keypress, see agent status at a glance, and keep your work organized. Register multiple projects and view them side-by-side in stacked swimlanes.
 
 ## Quickstart
 
@@ -631,7 +631,7 @@ The new/edit issue dialog hides the Agent field when only one agent is available
 Cursor notes:
 
 - Requires `cursor-agent` >= 2026.09.02 (`cursor-agent update`). Older builds fail at launch on the flags below.
-- `--trust` is passed in every mode. Each issue gets a fresh worktree, and the first run in an untrusted directory otherwise blocks on Cursor's Workspace Trust prompt.
+- `--trust` is passed in every mode. Issues work in fresh worktrees, and the first run in an untrusted directory otherwise blocks on Cursor's Workspace Trust prompt.
 - Plan runs with `--mode plan`, so it is enforced by Cursor, not just a prompt instruction. Build passes only `--trust`.
 - `-f` is passed only in Yolo. It auto-approves every command, so bork doesn't use it to get past the trust prompt, which would make Build behave like Yolo.
 - Don't put `-c` or `--cloud` in `agent.cursor.args`. Cloud agents run on Cursor's machines, not in the tmux pane, so bork can't see or track the session.
@@ -881,7 +881,7 @@ myproject/                   # Container directory (bork's working directory)
     └── src/
 ```
 
-Each issue gets its own git worktree. Tmux sessions are named `bork-{issue-id}` with a single window running the AI agent.
+Each issue gets its own git worktree once it has code to change (its agent creates it with `bork worktree`). Tmux sessions are named `bork-{issue-id}` with a single window running the AI agent.
 
 ## Built With
 
