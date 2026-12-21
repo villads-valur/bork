@@ -324,7 +324,6 @@ pub(crate) fn agent_line<'a>(ctx: &CardContext<'a>) -> AgentLine<'a> {
         };
     }
 
-    // The activity names the tool a busy agent is running.
     let label = match ctx.activity {
         Some(activity) if !activity.is_empty() && ctx.agent_status == AgentStatus::Busy => {
             activity.to_string()
