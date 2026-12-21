@@ -2848,6 +2848,24 @@ fn record_ui_panic(project_root: &Path, wrapper_error_path: Option<&Path>, messa
     config::append_error_log(project_root, &[line]);
 }
 
+/// The error a board exits with is only printed in the terminal that
+/// started it, which is gone once that terminal is reused or closed.
+fn record_board_exit_error(project_root: &Path, error: &anyhow::Error) {
+    let message = format!("{error:#}").replace('\n', " ");
+    config::append_error_log(project_root, &[format!("bork exited: {message}")]);
+}
+
+/// Makes the next draw repaint the whole screen, after something else drew
+/// on it. Not `Terminal::clear`: that first asks the terminal where the
+/// cursor is, and no answer within 2 seconds is an error that ends the
+/// board.
+fn repaint_from_scratch<B: ratatui::backend::Backend>(
+    terminal: &mut Terminal<B>,
+) -> Result<(), B::Error> {
+    let size = terminal.size()?;
+    terminal.resize(ratatui::layout::Rect::new(0, 0, size.width, size.height))
+}
+
 fn report_worker_panics(app: &mut App) -> bool {
     let panics = std::mem::take(
         &mut *WORKER_PANICS
@@ -2963,7 +2981,8 @@ fn run_board(config: config::AppConfig, state: config::AppState) -> anyhow::Resu
 
     // --- Panic hook ---
     let panic_lock_root = lock_root.clone();
-    let panic_project_root = config.project_root.clone();
+    let startup_project_root = config.project_root.clone();
+    let panic_project_root = startup_project_root.clone();
     let wrapper_error_path = (external::mux::backend() == external::mux::Backend::Tmux
         && external::tmux::runs_in_wrapper_session())
     .then(wrapper_exit_error_path);
@@ -2998,6 +3017,9 @@ fn run_board(config: config::AppConfig, state: config::AppState) -> anyhow::Resu
     let mut tui = Tui::start(app, terminal, &lock_root);
     tui.run();
     let result = tui.shut_down();
+    if let Err(error) = &result {
+        record_board_exit_error(&startup_project_root, error);
+    }
 
     // Back to the normal screen before an error is printed.
     drop(session);
@@ -3948,7 +3970,7 @@ fn show_agent_session(
         SetTitle(format!("bork: {}", display_name))
     )?;
     push_kitty_flags(terminal.backend_mut());
-    terminal.clear()?;
+    repaint_from_scratch(terminal)?;
 
     Ok(())
 }
@@ -4008,7 +4030,7 @@ fn open_external_editor(
         SetTitle(format!("bork: {}", display_name))
     )?;
     push_kitty_flags(terminal.backend_mut());
-    terminal.clear()?;
+    repaint_from_scratch(terminal)?;
 
     let result = match edited {
         Ok(()) => fs::read_to_string(&temp_path).ok(),
@@ -4902,6 +4924,102 @@ mod tests {
             error.contains("bork crashed: panicked at src/ui/card.rs:1:1"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn the_error_a_board_exits_with_is_logged() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::create_dir(dir.path().join(".bork")).unwrap();
+
+        record_board_exit_error(
+            dir.path(),
+            &anyhow::anyhow!("The cursor position could not be read\nCouldn't save the board"),
+        );
+
+        let log = fs::read_to_string(config::error_log_path(dir.path())).unwrap();
+        assert!(
+            log.contains(
+                "bork exited: The cursor position could not be read Couldn't save the board\n"
+            ),
+            "{log}"
+        );
+    }
+
+    /// A terminal that never answers the cursor position query.
+    struct NoCursorReply(ratatui::backend::TestBackend);
+
+    impl ratatui::backend::Backend for NoCursorReply {
+        type Error = io::Error;
+
+        fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+        {
+            self.0.draw(content).map_err(|never| match never {})
+        }
+
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn show_cursor(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn get_cursor_position(&mut self) -> io::Result<ratatui::layout::Position> {
+            Err(io::Error::other(
+                "The cursor position could not be read within a normal duration",
+            ))
+        }
+
+        fn set_cursor_position<P: Into<ratatui::layout::Position>>(
+            &mut self,
+            _position: P,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn clear(&mut self) -> io::Result<()> {
+            self.0.clear().map_err(|never| match never {})
+        }
+
+        fn clear_region(&mut self, clear_type: ratatui::backend::ClearType) -> io::Result<()> {
+            self.0
+                .clear_region(clear_type)
+                .map_err(|never| match never {})
+        }
+
+        fn size(&self) -> io::Result<ratatui::layout::Size> {
+            self.0.size().map_err(|never| match never {})
+        }
+
+        fn window_size(&mut self) -> io::Result<ratatui::backend::WindowSize> {
+            self.0.window_size().map_err(|never| match never {})
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn repainting_works_on_a_terminal_that_never_reports_its_cursor() {
+        let backend = NoCursorReply(ratatui::backend::TestBackend::new(12, 1));
+        let mut terminal = Terminal::new(backend).unwrap();
+        let draw_board = |terminal: &mut Terminal<NoCursorReply>| {
+            terminal
+                .draw(|frame| frame.render_widget("board", frame.area()))
+                .unwrap();
+        };
+        draw_board(&mut terminal);
+        // What a popup or an editor leaves behind: a screen that no longer
+        // shows what bork last drew.
+        ratatui::backend::Backend::clear(&mut terminal.backend_mut().0).unwrap();
+
+        repaint_from_scratch(&mut terminal).unwrap();
+        draw_board(&mut terminal);
+
+        terminal.backend().0.assert_buffer_lines(["board       "]);
     }
 
     #[test]
