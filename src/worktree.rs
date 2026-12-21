@@ -103,6 +103,25 @@ fn require_main_repo(project_root: &Path) -> anyhow::Result<PathBuf> {
     );
 }
 
+/// The directory `create_worktree_in` gives an issue's worktree, relative to
+/// the project root.
+pub fn worktree_dir_name(issue_id: &str, slug: Option<&str>) -> String {
+    match slug {
+        Some(s) => format!("{}-{}", issue_id, s),
+        None => issue_id.to_string(),
+    }
+}
+
+/// Git options that write a new worktree's files with one worker per core.
+/// Git checks files out one at a time by default, which takes minutes in a
+/// repo with 100k+ files. A `checkout.workers` the user set is left alone.
+fn parallel_checkout_args(main_dir: &Path) -> Vec<&'static str> {
+    if git_stdout(main_dir, &["config", "--get", "checkout.workers"]).is_ok() {
+        return Vec::new();
+    }
+    vec!["-c", "checkout.workers=0"]
+}
+
 pub fn create_worktree_in(
     config: &config::AppConfig,
     issue_id: &str,
@@ -123,10 +142,7 @@ pub fn create_worktree_in(
 
     let main_dir = require_main_repo(&config.project_root)?;
 
-    let worktree_dir = match slug {
-        Some(s) => format!("{}-{}", issue_id, s),
-        None => issue_id.to_string(),
-    };
+    let worktree_dir = worktree_dir_name(issue_id, slug);
     if config.project_root.join(&worktree_dir).exists() {
         bail!(
             "Directory '{}' already exists. Use the existing worktree or remove it first.",
@@ -155,7 +171,8 @@ pub fn create_worktree_in(
     };
 
     let worktree_path = format!("../{}", worktree_dir);
-    let mut args = vec!["worktree", "add", &worktree_path, "-b", &branch_name];
+    let mut args = parallel_checkout_args(&main_dir);
+    args.extend(["worktree", "add", &worktree_path, "-b", &branch_name]);
     // When a base branch is given, pass it as the start-point so the new branch
     // is created from it. Without one, git branches off main/'s current HEAD
     // (the main/master branch by bork convention).
@@ -813,6 +830,29 @@ mod tests {
 
         // The new worktree should contain the marker file only present on the base.
         assert!(project.join("bork-1-fix-bug/BASE_MARKER.md").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_new_worktree_is_checked_out_in_parallel() {
+        let (tmp, project, _cfg) = setup_test_project();
+        assert_eq!(
+            parallel_checkout_args(&project.join("main")),
+            ["-c", "checkout.workers=0"]
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_checkout_workers_setting_of_the_users_is_kept() {
+        let (tmp, project, cfg) = setup_test_project();
+        let main_dir = project.join("main");
+        git_in(&main_dir, &["config", "checkout.workers", "1"]);
+
+        assert!(parallel_checkout_args(&main_dir).is_empty());
+        create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
+        assert!(project.join("bork-1-fix-bug/README.md").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

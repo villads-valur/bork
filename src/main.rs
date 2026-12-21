@@ -1022,6 +1022,22 @@ enum IssueCommand {
         id: String,
     },
 
+    /// Launch the issue `bork issue start` just created and record the
+    /// result (`bork issue start` runs this in the background)
+    #[command(hide = true)]
+    FinishStart {
+        /// Issue ID (e.g. bork-1)
+        id: String,
+
+        /// Slug of the worktree to create in the issue's pane
+        #[arg(long)]
+        slug: Option<String>,
+
+        /// Branch to base the new worktree on
+        #[arg(long)]
+        base: Option<String>,
+    },
+
     /// Delete an issue. It stays restorable for `keep_deleted_days` (30 by
     /// default); see `restore` and `purge`
     Delete {
@@ -1775,7 +1791,7 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
             )?;
             println!("Started {}: \"{}\"", report.issue_id, report.title);
             if let Some(worktree_dir) = report.worktree_dir {
-                println!("Worktree: {}/", worktree_dir);
+                println!("Worktree: {}/ (being created in the session)", worktree_dir);
             }
             if let Some(linked) = report.linked_to {
                 println!("Linked:   {}", linked);
@@ -1880,6 +1896,13 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
             Ok(())
         }
         IssueCommand::Launch { id } => external::agent::exec_launch(&project_root, &id),
+        IssueCommand::FinishStart { id, slug, base } => {
+            let worktree = slug.map(|slug| external::agent::WorktreeRequest {
+                slug,
+                base_branch: base,
+            });
+            finish_start(&project_root, &id, worktree)
+        }
         IssueCommand::ResetSession { id, agent } => {
             let reset = ops::reset_session(&project_root, &id, agent)?;
             if reset.removed {
@@ -2020,6 +2043,15 @@ fn find_project_root_from(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// How long `bork issue start` waits for the new issue's session to show up
+/// before it returns anyway. Covers a slow shell or tmux, not the worktree
+/// checkout, which runs in the session's pane.
+const START_SESSION_WAIT: Duration = Duration::from_secs(15);
+
+/// Create the card and hand the slow part to a background helper: the
+/// worktree checkout, the setup script and the wait for the agent. Returns
+/// once the issue's session exists, so whoever spawned the issue (often an
+/// orchestrator agent) isn't held up by a large repo.
 fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<StartIssueReport> {
     let config = config::load_config_from(project_root);
     // Before the card and worktree exist: the launch would refuse it anyway.
@@ -2041,25 +2073,28 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
         issue = ops::attach_linear(project_root, &issue.id, linear_link(identifier))?;
     }
 
-    let worktree_dir = if opts.no_worktree {
+    let worktree = if opts.no_worktree {
         None
     } else {
         let slug = opts
             .slug
             .unwrap_or_else(|| worktree::slugify_title(&opts.title));
-        let result = worktree::create_worktree_in(
-            &config,
-            &issue.id,
-            Some(&slug),
-            None,
-            opts.base_branch.as_deref(),
-        )?;
-        issue.attach_worktree(result.worktree_dir.clone());
-        Some(result.worktree_dir)
+        Some(external::agent::WorktreeRequest {
+            slug,
+            base_branch: opts.base_branch,
+        })
     };
-
-    let outcome = external::agent::launch_session(&issue, &config)
-        .map_err(|e| anyhow::anyhow!("Failed to launch agent: {e}"))?;
+    let worktree_dir = worktree
+        .as_ref()
+        .map(|request| worktree::worktree_dir_name(&issue.id, Some(&request.slug)));
+    if let Some(dir) = &worktree_dir {
+        // The pane would fail on this a moment later, with nobody watching.
+        if project_root.join(dir).exists() {
+            anyhow::bail!(
+                "Directory '{dir}' already exists. Use the existing worktree or remove it first."
+            );
+        }
+    }
 
     // Resolve the link target: explicit --link wins, else the spawning agent's
     // issue from BORK_ISSUE_ID. Only link when the target exists in this same
@@ -2069,14 +2104,10 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
         .link
         .or_else(session_issue_id)
         .filter(|id| !id.is_empty() && !ops::same_issue_id(id, &issue.id));
-
-    let linked_to = ops::record_start(
-        project_root,
-        &issue,
-        outcome.agent_session_id,
-        outcome.setup_ran,
-        link_target.as_deref(),
-    )?;
+    let linked_to = link_target
+        .as_deref()
+        .and_then(|target| ops::link_issues(project_root, &issue.id, target).ok())
+        .map(|(_, target_id)| target_id);
 
     // An env-derived target missing here means a cross-project spawn: skip
     // quietly. An explicit --link miss is a user error worth noting.
@@ -2087,13 +2118,113 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
         );
     }
 
+    let session_name = issue.session_name(&config.project_name);
+    let mut helper = spawn_start_helper(project_root, &issue.id, worktree.as_ref())?;
+    wait_for_started_session(&mut helper, &session_name, &issue.id)?;
+
     Ok(StartIssueReport {
         issue_id: issue.id,
         title: issue.title,
         worktree_dir,
-        session_name: outcome.session_name,
+        session_name,
         linked_to,
     })
+}
+
+/// Run `bork issue finish-start` detached from this command, so it keeps
+/// going after `bork issue start` has returned.
+fn spawn_start_helper(
+    project_root: &Path,
+    issue_id: &str,
+    worktree: Option<&external::agent::WorktreeRequest>,
+) -> anyhow::Result<std::process::Child> {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+
+    let mut command = StdCommand::new(std::env::current_exe()?);
+    command.args(["issue", "finish-start", issue_id]);
+    if let Some(request) = worktree {
+        command.args(["--slug", &request.slug]);
+        if let Some(base) = &request.base_branch {
+            command.args(["--base", base]);
+        }
+    }
+    // Not through `run`: the helper outlives this command. Its own process
+    // group keeps it alive when the caller's group is signalled on exit.
+    command
+        .current_dir(project_root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|error| anyhow::anyhow!("Failed to launch agent: {error}"))
+}
+
+/// Wait until the helper has created the issue's session, so the caller can
+/// attach or look at it straight away. A helper that fails first has logged
+/// why.
+fn wait_for_started_session(
+    helper: &mut std::process::Child,
+    session_name: &str,
+    issue_id: &str,
+) -> anyhow::Result<()> {
+    let deadline = Instant::now() + START_SESSION_WAIT;
+    loop {
+        if let Some(status) = helper.try_wait()? {
+            if !status.success() {
+                anyhow::bail!("Failed to launch agent for {issue_id}: see .bork/errors.log");
+            }
+            return Ok(());
+        }
+        if external::mux::session_exists(session_name) || Instant::now() >= deadline {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Body of `bork issue finish-start`: launch the issue `bork issue start`
+/// created and record the result, logging a failure since nobody is left to
+/// read this command's output.
+fn finish_start(
+    project_root: &Path,
+    issue_id: &str,
+    worktree: Option<external::agent::WorktreeRequest>,
+) -> anyhow::Result<()> {
+    let result = launch_started_issue(project_root, issue_id, worktree.as_ref());
+    if let Err(error) = &result {
+        config::append_error_log(
+            project_root,
+            &[format!("Failed to start {issue_id}: {error:#}")],
+        );
+    }
+    result
+}
+
+fn launch_started_issue(
+    project_root: &Path,
+    issue_id: &str,
+    worktree: Option<&external::agent::WorktreeRequest>,
+) -> anyhow::Result<()> {
+    let config = config::load_config_from(project_root);
+    let state = config::load_state(project_root);
+    let issue = ops::find_issue(&state.issues, issue_id)?.clone();
+
+    let outcome = match worktree {
+        Some(request) => {
+            external::agent::launch_session_creating_worktree(&issue, &config, request)
+        }
+        None => external::agent::launch_session(&issue, &config),
+    }
+    .map_err(|e| anyhow::anyhow!("Failed to launch agent: {e}"))?;
+
+    ops::record_start(
+        project_root,
+        &issue,
+        outcome.agent_session_id,
+        outcome.setup_ran,
+    )
 }
 
 /// The link to store for a Linear identifier given on the command line, with

@@ -28,9 +28,22 @@ pub(super) enum Report {
     },
 }
 
+const WORKTREE_FILE: &str = "worktree.json";
+
+/// A worktree for the launch command to create before it starts the agent,
+/// so the caller doesn't sit through the checkout of a large repo.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct WorktreeRequest {
+    pub slug: String,
+    /// Branch to start from. `None` branches off main/'s HEAD.
+    pub base_branch: Option<String>,
+}
+
 /// Files shared between `launch_session` and the `bork issue launch` command
 /// it types into the pane, in `.bork/agent-status/launch-<id>/`:
 ///   - `request.json`: the issue to launch, written by the caller
+///   - `worktree.json`: a `WorktreeRequest`, written by the caller when the
+///     command should create the worktree
 ///   - `pid`: written by the command on start
 ///   - `result.json`: the command's `Report`, written before it execs
 ///
@@ -61,6 +74,14 @@ impl Handoff {
             .map_err(|e| AppError::Launch(format!("failed to stage launch: {e}")))?;
         write_atomic(&handoff.dir.join("request.json"), &request)?;
         Ok(handoff)
+    }
+
+    /// Caller side: ask the launch command to create the issue's worktree
+    /// first. Call before the command is typed into the pane.
+    pub(super) fn request_worktree(&self, request: &WorktreeRequest) -> Result<(), AppError> {
+        let json = serde_json::to_string(request)
+            .map_err(|e| AppError::Launch(format!("failed to stage launch: {e}")))?;
+        write_atomic(&self.dir.join(WORKTREE_FILE), &json)
     }
 
     /// Caller side: wait for the launch command's report. Fails when the
@@ -132,6 +153,12 @@ impl Claim {
         // launch either way.
         write_atomic(&dir.join("pid"), &std::process::id().to_string()).ok()?;
         Some((Self { dir }, issue))
+    }
+
+    /// The worktree the caller asked this launch to create, if any.
+    pub(super) fn worktree_request(&self) -> Option<WorktreeRequest> {
+        let json = fs::read_to_string(self.dir.join(WORKTREE_FILE)).ok()?;
+        serde_json::from_str(&json).ok()
     }
 
     /// Publish the report the caller is waiting on.
@@ -239,6 +266,27 @@ mod tests {
         let caller = Handoff::prepare(status.path(), &issue()).unwrap();
 
         assert!(caller.wait(|| false).is_err());
+    }
+
+    #[test]
+    fn a_requested_worktree_reaches_the_launch_command() {
+        let status = tempfile::TempDir::new().unwrap();
+        let caller = Handoff::prepare(status.path(), &issue()).unwrap();
+        let request = WorktreeRequest {
+            slug: "launch-me".into(),
+            base_branch: Some("origin/release".into()),
+        };
+        caller.request_worktree(&request).unwrap();
+        let (command, _) = Claim::take(status.path(), "bork-7").unwrap();
+        assert_eq!(command.worktree_request(), Some(request));
+    }
+
+    #[test]
+    fn a_launch_without_a_requested_worktree_creates_none() {
+        let status = tempfile::TempDir::new().unwrap();
+        let _caller = Handoff::prepare(status.path(), &issue()).unwrap();
+        let (command, _) = Claim::take(status.path(), "bork-7").unwrap();
+        assert_eq!(command.worktree_request(), None);
     }
 
     #[test]
