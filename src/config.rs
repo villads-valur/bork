@@ -120,7 +120,7 @@ pub const DEFAULT_BASE_BRANCH: &str = "main";
 /// honest without turning the poller into a fetch loop.
 pub const DEFAULT_BASE_FETCH_INTERVAL_SECS: u64 = 900;
 
-pub const DEFAULT_PROMPT_FALLBACK: &str = "The source code is in main/. Use `bork issue start \"Title\" --project <name-or-path> --prompt \"Details...\"` to spin off new issues with their own worktrees and agents.";
+pub const DEFAULT_PROMPT_FALLBACK: &str = "The source code is in main/. Use `bork issue start \"Title\" --project <name-or-path> --prompt \"Details...\"` to spin off new issues with their own agents.";
 
 pub const DEFAULT_STACK_REVIEW_PROMPT: &str = "Review this PR stack in dependency order. Read all members for context, focusing your review on the PRs where your review is requested. Check each PR against its own base, and check for bugs introduced by interactions between stack members. Report actionable findings against the relevant PR, with severity and file/line references. Do not submit reviews or modify code unless explicitly asked.";
 
@@ -132,7 +132,8 @@ Break the goal into discrete issues and spawn each one with `bork issue start \"
 Issues you spawn are automatically linked back to you (pass `--link <your-issue-id>` explicitly if a spawned issue ends up unlinked), so you can review just your sub-issues with `bork issue list --linked <your-issue-id> --json`. \
 Monitor progress with `bork issue list --json` and `bork issue show <id> --json`. \
 Inspect a running agent's output with `tmux capture-pane -p -t <project>-<issue-id>`, and if an agent is heading in the wrong direction, nudge it with `tmux send-keys -t <project>-<issue-id> 'your message' Enter`. \
-Do not create a worktree for yourself; the issues you spawn get their own worktrees.";
+Do not create a worktree for yourself; the issues you spawn create their own when they have code to change. \
+Pass `--base <branch>` only when an issue has to start on an existing branch.";
 
 impl AppConfig {
     /// The built-in defaults for a project at `project_root`. This is the
@@ -800,6 +801,18 @@ pub fn try_with_state_lock<T>(
 /// it. The lock is held until the returned file is dropped.
 pub fn lock_exclusive(path: &Path) -> std::io::Result<fs::File> {
     flock_file(path, libc::LOCK_EX)
+}
+
+/// The project's lock for creating a worktree, held until the returned file
+/// is dropped. `None` when it can't be taken, which never blocks the caller.
+pub fn lock_worktree_creation(project_root: &Path) -> Option<fs::File> {
+    lock_exclusive(&config_dir(project_root).join("worktree.lock")).ok()
+}
+
+/// Written after each full fetch a worktree creation runs. Its age says
+/// whether the next one can skip the fetch.
+pub fn worktree_fetch_marker(project_root: &Path) -> PathBuf {
+    config_dir(project_root).join("worktree-fetched")
 }
 
 fn flock_file(path: &Path, operation: libc::c_int) -> std::io::Result<fs::File> {

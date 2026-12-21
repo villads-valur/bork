@@ -20,7 +20,7 @@
 
 ## Overview
 
-Bork is a terminal UI for managing multiple AI coding sessions. It gives you a 4-column kanban board where each issue maps to a git worktree and a tmux session running [OpenCode](https://opencode.ai), [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://developers.openai.com/codex), or [Pi](https://pi.dev). Switch between sessions with a keypress, see agent status at a glance, and keep your work organized. Register multiple projects and view them side-by-side in stacked swimlanes.
+Bork is a terminal UI for managing multiple AI coding sessions. It gives you a 4-column kanban board where each issue maps to a tmux session (plus a git worktree once it has code to change) running [OpenCode](https://opencode.ai), [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://developers.openai.com/codex), or [Pi](https://pi.dev). Switch between sessions with a keypress, see agent status at a glance, and keep your work organized. Register multiple projects and view them side-by-side in stacked swimlanes.
 
 ## Quickstart
 
@@ -138,7 +138,7 @@ bork --help
 | `bork project remove [path]` | Unregister a project |
 | `bork issue list` | List all issues (`--json` for structured output) |
 | `bork issue create <title>` | Create a new issue |
-| `bork issue start <title>` | Create an issue, create a worktree, and start its agent |
+| `bork issue start <title>` | Create an issue and start its agent (`--worktree` to create its worktree first) |
 | `bork issue show <id>` | Show issue details |
 | `bork issue update <id>` | Update issue fields |
 | `bork issue move <id> <column>` | Move an issue to a column |
@@ -211,7 +211,7 @@ Bork exposes its kanban board through the command line so you (or your AI agents
 
 ```bash
 bork issue create "Fix auth bug" --agent claude --prompt "Check the login flow"
-bork issue start "Add search" --prompt "Implement search in a separate worktree"
+bork issue start "Add search" --prompt "Implement search"
 bork issue start "Add API route" --project my-api --prompt "Implement this in my-api"
 bork issue list --column in-progress
 bork issue list --json                    # machine-readable output
@@ -227,7 +227,7 @@ bork issue restore bork-3
 
 **Create options:** `--column` (todo, in-progress, code-review, done), `--agent` (opencode, claude, codex, pi), `--mode` (plan, build, yolo), `--prompt`, `--model`, `--kind` (agentic, todo, orchestrator).
 
-**Start options:** `--prompt`, `--agent` (opencode, claude, codex), `--mode` (plan, build, yolo), `--model`, `--slug`, `--no-worktree`, `--project` (registered project name or path). `bork issue start` creates a worktree with a slug generated from the title. If a `setup_script` is configured, it runs inside the worktree before the agent starts.
+**Start options:** `--prompt`, `--agent` (opencode, claude, codex), `--mode` (plan, build, yolo), `--model`, `--worktree`, `--slug`, `--base`, `--project` (registered project name or path). An issue starts without a worktree, since many only read code and the checkout of a large repo takes minutes: its agent reads `main/` and runs `bork worktree <issue-id> <slug>` when it has code to change. `--worktree` creates it before the agent starts, with a slug generated from the title, and `--slug` or `--base <branch>` imply it. A `setup_script` runs inside the worktree, before the agent starts or at the end of `bork worktree`. It never runs for a review card, whose worktree holds someone else's PR. A new worktree starts from the freshly fetched remote branch that `main/` tracks, unless `main/` has commits the remote lacks.
 
 **Model per issue:** `--model <name>` on `create`, `start` and `update` is saved on the issue and passed to the agent as `--model <name>` on every launch and resume, e.g. `bork issue start "Review PR 42" --agent claude --model sonnet`. It replaces any `--model`/`-m` in `[agent.<name>].args`. Model names are agent-specific, so changing an issue's agent clears it. OpenCode's TUI has no `--model` flag, so `--model` on an opencode issue is an error. `bork issue update <id> --model ""` clears it.
 
@@ -631,7 +631,7 @@ The new/edit issue dialog hides the Agent field when only one agent is available
 Cursor notes:
 
 - Requires `cursor-agent` >= 2026.09.02 (`cursor-agent update`). Older builds fail at launch on the flags below.
-- `--trust` is passed in every mode. Each issue gets a fresh worktree, and the first run in an untrusted directory otherwise blocks on Cursor's Workspace Trust prompt.
+- `--trust` is passed in every mode. Issues work in fresh worktrees, and the first run in an untrusted directory otherwise blocks on Cursor's Workspace Trust prompt.
 - Plan runs with `--mode plan`, so it is enforced by Cursor, not just a prompt instruction. Build passes only `--trust`.
 - `-f` is passed only in Yolo. It auto-approves every command, so bork doesn't use it to get past the trust prompt, which would make Build behave like Yolo.
 - Don't put `-c` or `--cloud` in `agent.cursor.args`. Cloud agents run on Cursor's machines, not in the tmux pane, so bork can't see or track the session.
@@ -881,7 +881,7 @@ myproject/                   # Container directory (bork's working directory)
     └── src/
 ```
 
-Each issue gets its own git worktree. Tmux sessions are named `bork-{issue-id}` with a single window running the AI agent.
+Each issue gets its own git worktree once it has code to change (its agent creates it with `bork worktree`). Tmux sessions are named `bork-{issue-id}` with a single window running the AI agent.
 
 ## Built With
 

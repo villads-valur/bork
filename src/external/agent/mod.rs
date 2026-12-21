@@ -454,10 +454,7 @@ fn prepare_launch(
 ) -> Result<Prepared, AppError> {
     let session_name = issue.session_name(&config.project_name);
 
-    let setup = setup_prefix(issue, config);
-    if let Some(prefix) = &setup {
-        run_setup(prefix, &config.project_root)?;
-    }
+    let setup_ran = run_setup_if_due(issue, config)?;
 
     // A stored session the agent no longer has (e.g. Claude cleaned up the
     // transcript) would fail to resume, so launch fresh instead.
@@ -489,7 +486,7 @@ fn prepare_launch(
     Ok(Prepared {
         agent_cmd,
         session_id,
-        setup_ran: setup.is_some(),
+        setup_ran,
         replaced_lost_session,
     })
 }
@@ -593,8 +590,14 @@ fn kill_tmux_session(_session_name: &str) -> Result<bool, AppError> {
 /// once-per-worktree rule. The script itself is user-authored shell and is
 /// inserted verbatim; the worktree dir is escaped. The tmux session's cwd is
 /// the project root, so the relative worktree dir resolves correctly.
+///
+/// Never for a review card: its worktree holds someone else's PR, and the
+/// script (say `npm install`) would run that code before anyone has read it.
 fn setup_prefix(issue: &Issue, config: &AppConfig) -> Option<String> {
     if issue.setup_ran {
+        return None;
+    }
+    if issue.primary_pr_import_source() == Some(PrImportSource::ReviewRequested) {
         return None;
     }
     let worktree = issue.worktree.as_deref()?;
@@ -604,6 +607,17 @@ fn setup_prefix(issue: &Issue, config: &AppConfig) -> Option<String> {
         shell_escape_single_quotes(worktree),
         script
     ))
+}
+
+/// Run the setup script in the issue's worktree when it is due (see
+/// `setup_prefix`). Returns whether it ran, for the caller to record in
+/// `Issue::setup_ran`.
+pub fn run_setup_if_due(issue: &Issue, config: &AppConfig) -> Result<bool, AppError> {
+    let Some(prefix) = setup_prefix(issue, config) else {
+        return Ok(false);
+    };
+    run_setup(&prefix, &config.project_root)?;
+    Ok(true)
 }
 
 /// Path for an issue's staged prompt file, scoped to its session name so
@@ -657,6 +671,8 @@ fn issue_prompt(issue: &Issue, config: &AppConfig) -> String {
             prompt.push_str(worktree);
             prompt.push_str(". Do all work for this issue inside that directory.");
         }
+    } else if issue.kind == IssueKind::Agentic {
+        prompt.push_str(&no_worktree_yet(&issue.id));
     }
     let is_review = issue.primary_pr_import_source() == Some(PrImportSource::ReviewRequested);
     if issue.kind == IssueKind::Agentic && !is_review {
@@ -695,18 +711,21 @@ fn kind_brief(issue: &Issue, config: &AppConfig) -> String {
     } else {
         "a regular coding issue"
     };
-    let mut brief = format!(
+    format!(
         "bork changed this issue ({}) to {role}. Keep this conversation and what you learned in it, but from now on follow the instructions below. They replace the ones you started with.\n\n{}",
         issue.id,
         issue_prompt(issue, config)
-    );
-    if issue.kind != IssueKind::Orchestrator && issue.worktree.is_none() {
-        brief.push_str(&format!(
-            "\n\nYou have no worktree yet. Create one with `bork worktree {} <slug>` before changing code.",
-            issue.id
-        ));
-    }
-    brief
+    )
+}
+
+/// What an issue without a worktree is told. Issues start without one, since
+/// many only read code, and the checkout of a large repo takes minutes.
+fn no_worktree_yet(issue_id: &str) -> String {
+    format!(
+        "\n\nYou have no worktree yet. Read the code in main/, and never edit, commit or switch branches there. \
+         Before you change code or need another branch checked out, create a worktree with `bork worktree {issue_id} <slug>` \
+         (add `--base <branch>` to start from an existing branch) and do all the work inside it."
+    )
 }
 
 /// Where the brief for a live session is staged for the agent to read.
@@ -1740,6 +1759,17 @@ mod tests {
     }
 
     #[test]
+    fn fresh_prompt_without_a_worktree_says_how_to_create_one() {
+        let issue = test_issue(AgentKind::OpenCode, AgentMode::Build);
+        let (_, _, prompt) = agent_cmd(&issue, &test_config(), "bork-bork-1", "/tmp/status");
+        let prompt = prompt.unwrap();
+        assert!(prompt.contains("You have no worktree yet"));
+        assert!(prompt.contains("`bork worktree bork-1 <slug>`"));
+        assert!(prompt.contains("never edit, commit or switch branches there"));
+        assert!(!prompt.contains("Assigned worktree"));
+    }
+
+    #[test]
     fn agentic_prompt_asks_to_link_prs() {
         let issue = test_issue(AgentKind::OpenCode, AgentMode::Build);
         let config = test_config();
@@ -1773,6 +1803,7 @@ mod tests {
         assert!(prompt.contains("bork issue start"));
         assert!(prompt.contains("plans/bork-1/planning.md"));
         assert!(!prompt.contains("Assigned worktree"));
+        assert!(!prompt.contains("You have no worktree yet"));
         assert!(!prompt.contains("attach-pr"));
         // The regular default prompt is not used for orchestrators.
         assert!(!prompt.contains("The source code is in main/."));
@@ -2293,6 +2324,20 @@ mod tests {
     #[test]
     fn setup_prefix_skipped_without_worktree() {
         let issue = test_issue(AgentKind::OpenCode, AgentMode::Build);
+        let mut config = test_config();
+        config.setup_script = Some("npm install".to_string());
+        assert_eq!(setup_prefix(&issue, &config), None);
+    }
+
+    #[test]
+    fn setup_prefix_skipped_for_a_review_card() {
+        let mut issue = test_issue(AgentKind::OpenCode, AgentMode::Build);
+        issue.worktree = Some("bork-1-their-pr".to_string());
+        issue.github_pr_links.push(LinkedGithubPr {
+            number: 42,
+            imported: true,
+            import_source: Some(PrImportSource::ReviewRequested),
+        });
         let mut config = test_config();
         config.setup_script = Some("npm install".to_string());
         assert_eq!(setup_prefix(&issue, &config), None);

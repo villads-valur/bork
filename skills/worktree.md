@@ -24,13 +24,15 @@ The `main/` directory is a regular git repo. All worktrees are created from it a
 
 ## Creating a worktree
 
-Use `bork issue start` when you want to create a new issue, create a worktree, and start another agent immediately:
+Issues start without a worktree. Read code in `main/` while you only need to read, and create your issue's worktree once you have code to change.
+
+Use `bork issue start` when you want to create a new issue and start another agent on it. That agent creates its own worktree when it needs one:
 
 ```bash
-bork issue start "Add search" --prompt "Implement search in a separate worktree"
+bork issue start "Add search" --prompt "Implement search"
 ```
 
-Use `bork worktree` when an issue already exists and you only need to create/register its worktree. This creates the git worktree AND registers it with bork's state so the TUI can track it.
+Use `bork worktree` to create and register an existing issue's worktree, including your own. This creates the git worktree AND registers it with bork's state so the TUI can track it, then runs the project's `setup_script` in it.
 
 ```bash
 bork worktree {issue-id} {slug}
@@ -43,7 +45,7 @@ bork worktree bork-14 add-worktree-support
 
 This creates:
 - Directory: `bork-14-add-worktree-support/` (sibling of `main/`)
-- Branch: `bork-14/add-worktree-support` (branched from current HEAD of main)
+- Branch: `bork-14/add-worktree-support` (branched from the freshly fetched remote branch `main/` tracks, or from `main/`'s HEAD when that has commits the remote lacks)
 - Updates `.bork/state.json` to link the issue to the worktree
 
 To also create the issue if it doesn't exist:

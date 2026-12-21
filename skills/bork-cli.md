@@ -46,19 +46,20 @@ bork issue start "Implement search" --prompt "Add search using the existing inde
 bork issue start "Fix auth bug" --agent claude --mode build --slug fix-auth-bug
 bork issue start "Review PR 42" --agent claude --model sonnet --prompt "Review the diff"
 bork issue start "Add API route" --project my-api --prompt "Implement this in my-api"
-bork issue start "Investigate flaky test" --no-worktree --prompt "Find the root cause"
+bork issue start "Fix release bug" --base origin/release --prompt "Details..."  # worktree up front, from a branch
 bork issue start "Fix login" --linear VIL-789 --prompt "Details..."  # link a ticket before launch
 ```
 
-This creates an agentic issue, creates a git worktree by default, moves the issue to In Progress, and starts the configured agent in a tmux session. If the project configures a `setup_script`, it runs inside the worktree before the agent starts.
+This creates an agentic issue, moves it to In Progress, and starts the configured agent in a tmux session. The issue starts without a git worktree: its agent reads `main/` and runs `bork worktree <issue-id> <slug>` when it has code to change, which also runs the project's `setup_script` in the new worktree. With `--worktree` the worktree is created before the agent starts, which can take minutes in a large repo.
 
 Options:
 - `--prompt`: agent prompt text
 - `--agent`: opencode (default from project config), claude, codex
 - `--mode`: plan, build (default), yolo
 - `--model`: model passed to the agent's `--model` flag (e.g. `sonnet`). Errors for opencode, which has no such flag. Changing the agent clears it.
-- `--slug`: worktree/branch slug (generated from title by default)
-- `--no-worktree`: launch without creating a worktree
+- `--worktree`: create the worktree before the agent starts
+- `--slug`: worktree/branch slug (generated from title by default). Implies `--worktree`
+- `--base`: branch to start the worktree from. Implies `--worktree`
 - `--project`: registered project name or path (defaults to current project)
 
 ### Show issue details
@@ -208,7 +209,7 @@ Rebuilding a wiped laptop:
 ## Typical workflow
 
 1. Spin off work: `bork issue start "Implement feature X" --prompt "Details..."`
-2. The new agent works in the created worktree
+2. The new agent creates its worktree when it has code to change, and works there
 3. Open a PR and link it straight away: `bork integration attach-pr bork-1 123`
 4. Move to review: `bork issue move bork-1 code-review`
 5. When merged, clean up: `bork issue archive bork-1` (kills session, runs teardown, removes worktree, marks Done)

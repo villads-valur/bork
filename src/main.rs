@@ -604,11 +604,13 @@ fn agents_start_here() -> String {
 Start here (for AI agents):
   bork issue list                List the kanban board (use --json to parse)
   bork issue create \"<title>\"    Add an issue to the board
-  bork issue start \"<title>\"     Create issue + worktree + agent in one step
-                                 (--no-worktree to skip it, --base <branch> to
-                                  pick the worktree's base; defaults to main)
-  bork worktree <id> <slug>      Create the git worktree for an issue
-                                 (--base <branch> to pick its base branch)
+  bork issue start \"<title>\"     Create issue + agent in one step. The agent
+                                 creates its worktree when it has code to change
+                                 (--worktree to create it up front, --base
+                                  <branch> to also pick its base)
+  bork worktree <id> <slug>      Create the git worktree for an issue and run
+                                 its setup script (--base <branch> to pick its
+                                 base branch)
   bork issue archive <id>        Kill session + teardown + remove worktree
                                  (--force to discard uncommitted changes)
   bork integration attach-pr <pr>
@@ -921,7 +923,7 @@ enum IssueCommand {
         kind: Option<IssueKind>,
     },
 
-    /// Create an issue, create a worktree, and start its agent session
+    /// Create an issue and start its agent session
     Start {
         /// Issue title
         title: String,
@@ -943,15 +945,23 @@ enum IssueCommand {
         #[arg(long)]
         model: Option<String>,
 
-        /// Branch/worktree slug. Defaults to a slug generated from the title.
+        /// Create the issue's git worktree before launching the agent.
+        /// Without it the agent starts with none and creates one with
+        /// `bork worktree` when it has code to change.
+        #[arg(long)]
+        worktree: bool,
+
+        /// Branch/worktree slug, generated from the title by default.
+        /// Implies --worktree.
         #[arg(long)]
         slug: Option<String>,
 
-        /// Skip creating a git worktree before launching the agent
-        #[arg(long)]
+        /// No longer needed: starting without a worktree is the default
+        #[arg(long, hide = true, conflicts_with_all = ["worktree", "slug", "base"])]
         no_worktree: bool,
 
-        /// Branch to base the new worktree on (defaults to main/master)
+        /// Branch to base the worktree on (defaults to main/master).
+        /// Implies --worktree.
         #[arg(long)]
         base: Option<String>,
 
@@ -1753,8 +1763,9 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
             agent,
             mode,
             model,
+            worktree,
             slug,
-            no_worktree,
+            no_worktree: _,
             base,
             project,
             link,
@@ -1769,8 +1780,8 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
                     agent_kind: agent,
                     agent_mode: mode,
                     model,
+                    with_worktree: wants_worktree(worktree, slug.as_deref(), base.as_deref()),
                     slug,
-                    no_worktree,
                     base_branch: base,
                     link,
                     linear,
@@ -1969,7 +1980,9 @@ struct StartIssueOptions {
     agent_mode: Option<AgentMode>,
     model: Option<String>,
     slug: Option<String>,
-    no_worktree: bool,
+    /// Create the worktree before the launch, instead of leaving it to the
+    /// agent.
+    with_worktree: bool,
     base_branch: Option<String>,
     /// Explicit issue id to link the new issue to. Falls back to `BORK_ISSUE_ID`
     /// (the spawning agent's issue) when None.
@@ -1984,6 +1997,14 @@ struct StartIssueReport {
     worktree_dir: Option<String>,
     session_name: String,
     linked_to: Option<String>,
+}
+
+/// Whether `bork issue start` creates the worktree itself. By default it
+/// doesn't: many issues only read code, and the checkout of a large repo
+/// holds up whoever is starting the issue. Naming a slug or a base branch
+/// only makes sense for a worktree, so either asks for one.
+fn wants_worktree(worktree: bool, slug: Option<&str>, base: Option<&str>) -> bool {
+    worktree || slug.is_some() || base.is_some()
 }
 
 fn resolve_start_project_root(project: Option<&str>) -> anyhow::Result<PathBuf> {
@@ -2044,7 +2065,7 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
         issue = ops::attach_linear(project_root, &issue.id, linear_link(identifier))?;
     }
 
-    let worktree_dir = if opts.no_worktree {
+    let worktree_dir = if !opts.with_worktree {
         None
     } else {
         let slug = opts
@@ -4150,6 +4171,44 @@ mod tests {
         assert_eq!(column, Some(Column::CodeReview));
         assert_eq!(mode, Some(AgentMode::Yolo));
         assert_eq!(kind, Some(IssueKind::Orchestrator));
+    }
+
+    fn parse_start(args: &[&str]) -> Result<Cli, clap::Error> {
+        parse_cli(&[&["issue", "start", "Title"], args].concat())
+    }
+
+    fn start_creates_worktree(args: &[&str]) -> bool {
+        let Some(Command::Issue {
+            command:
+                IssueCommand::Start {
+                    worktree,
+                    slug,
+                    base,
+                    ..
+                },
+        }) = parse_start(args).unwrap().command
+        else {
+            panic!("expected `issue start`");
+        };
+        wants_worktree(worktree, slug.as_deref(), base.as_deref())
+    }
+
+    #[test]
+    fn issue_start_leaves_the_worktree_to_the_agent_unless_asked() {
+        assert!(!start_creates_worktree(&[]));
+        assert!(!start_creates_worktree(&["--prompt", "Look into it"]));
+        assert!(start_creates_worktree(&["--worktree"]));
+        assert!(start_creates_worktree(&["--slug", "fix-bug"]));
+        assert!(start_creates_worktree(&["--base", "origin/release"]));
+    }
+
+    #[test]
+    fn issue_start_still_takes_the_old_no_worktree_flag() {
+        assert!(!start_creates_worktree(&["--no-worktree"]));
+        for asks in [&["--worktree"][..], &["--slug", "x"], &["--base", "main"]] {
+            let args = [&["--no-worktree"], asks].concat();
+            assert!(parse_start(&args).is_err(), "{asks:?} was accepted");
+        }
     }
 
     #[test]
