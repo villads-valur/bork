@@ -590,8 +590,14 @@ fn kill_tmux_session(_session_name: &str) -> Result<bool, AppError> {
 /// once-per-worktree rule. The script itself is user-authored shell and is
 /// inserted verbatim; the worktree dir is escaped. The tmux session's cwd is
 /// the project root, so the relative worktree dir resolves correctly.
+///
+/// Never for a review card: its worktree holds someone else's PR, and the
+/// script (say `npm install`) would run that code before anyone has read it.
 fn setup_prefix(issue: &Issue, config: &AppConfig) -> Option<String> {
     if issue.setup_ran {
+        return None;
+    }
+    if issue.primary_pr_import_source() == Some(PrImportSource::ReviewRequested) {
         return None;
     }
     let worktree = issue.worktree.as_deref()?;
@@ -2318,6 +2324,20 @@ mod tests {
     #[test]
     fn setup_prefix_skipped_without_worktree() {
         let issue = test_issue(AgentKind::OpenCode, AgentMode::Build);
+        let mut config = test_config();
+        config.setup_script = Some("npm install".to_string());
+        assert_eq!(setup_prefix(&issue, &config), None);
+    }
+
+    #[test]
+    fn setup_prefix_skipped_for_a_review_card() {
+        let mut issue = test_issue(AgentKind::OpenCode, AgentMode::Build);
+        issue.worktree = Some("bork-1-their-pr".to_string());
+        issue.github_pr_links.push(LinkedGithubPr {
+            number: 42,
+            imported: true,
+            import_source: Some(PrImportSource::ReviewRequested),
+        });
         let mut config = test_config();
         config.setup_script = Some("npm install".to_string());
         assert_eq!(setup_prefix(&issue, &config), None);
