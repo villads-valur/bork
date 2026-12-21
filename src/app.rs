@@ -134,6 +134,15 @@ impl BoardCursor {
     }
 }
 
+/// A reply an idle agent left since you last looked at its session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnreadReply<'a> {
+    /// How long ago the turn ended, once a session poll has given a clock.
+    pub age_secs: Option<u64>,
+    /// The question the reply ends on, if it asks one.
+    pub question: Option<&'a str>,
+}
+
 #[derive(Default)]
 pub struct LiveState {
     pub active_sessions: HashSet<String>,
@@ -1191,16 +1200,16 @@ impl Project {
         AgentStatus::Idle
     }
 
-    /// Whether the card's agent last said it was busy and has been silent
-    /// too long to take its word for it.
-    pub fn agent_busy_is_stale(&self, issue: &Issue) -> bool {
+    /// How many seconds ago the card's agent last said it was busy, when
+    /// that is too long to take its word for it.
+    pub fn agent_quiet_for(&self, issue: &Issue) -> Option<u64> {
+        if self.resolved_agent_status(issue) != AgentStatus::Unknown {
+            return None;
+        }
         let session_name = issue.session_name(&self.config.project_name);
-        self.resolved_agent_status(issue) == AgentStatus::Unknown
-            && self
-                .live
-                .agent_statuses
-                .get(&session_name)
-                .is_some_and(|info| info.status == AgentStatus::Busy)
+        let info = self.live.agent_statuses.get(&session_name)?;
+        (info.status == AgentStatus::Busy)
+            .then(|| self.live.polled_at.saturating_sub(info.updated_at / 1000))
     }
 
     pub fn resolved_activity<'a>(&'a self, issue: &'a Issue) -> Option<&'a str> {
@@ -2189,7 +2198,7 @@ impl Project {
     /// The reply an idle agent left since you last looked at its session,
     /// or `None` when there is none or you've seen it. Not a reason the card
     /// needs you: the agent is done, not blocked. Done cards never count.
-    pub fn unread_reply(&self, issue: &Issue) -> Option<&str> {
+    pub fn unread_reply(&self, issue: &Issue) -> Option<UnreadReply<'_>> {
         if issue.column == Column::Done || self.resolved_agent_status(issue) != AgentStatus::Idle {
             return None;
         }
@@ -2200,7 +2209,12 @@ impl Project {
         if replied <= seen {
             return None;
         }
-        info.reply.as_deref()
+        Some(UnreadReply {
+            // Unknown until the first session poll gives a clock.
+            age_secs: self.live.polled_at.checked_sub(replied),
+            // Older hooks stored the first line of any reply.
+            question: info.reply.as_deref().filter(|text| text.ends_with('?')),
+        })
     }
 
     pub fn unread_count(&self) -> usize {
@@ -5143,8 +5157,33 @@ mod tests {
             .apply_sessions_seen(&HashMap::from([("bork-bork-1".to_string(), at)]))
     }
 
+    /// The question of bork-1's unread reply ("" when it asks none), or
+    /// `None` when nothing is unread.
     fn unread_reply(app: &App) -> Option<&str> {
-        app.project().unread_reply(&app.project().issues[0])
+        app.project()
+            .unread_reply(&app.project().issues[0])
+            .map(|reply| reply.question.unwrap_or(""))
+    }
+
+    #[test]
+    fn an_unread_reply_carries_its_age_and_only_a_question_as_text() {
+        let mut app = app_with_reply(Column::InProgress, 100);
+        seen_at(&mut app, 90);
+        fn reply(app: &App) -> UnreadReply<'_> {
+            app.project()
+                .unread_reply(&app.project().issues[0])
+                .unwrap()
+        }
+        assert_eq!(reply(&app).age_secs, None, "no clock before the first poll");
+
+        app.project_mut().live.polled_at = 100 + 12 * 60;
+        assert_eq!(reply(&app).age_secs, Some(12 * 60));
+
+        // A summary is unread too, but has no text worth showing.
+        let info = app.project_mut().live.agent_statuses.get_mut("bork-bork-1");
+        info.unwrap().reply = Some("Fixed the flaky test.".to_string());
+        assert_eq!(reply(&app).question, None);
+        assert_eq!(app.project().unread_count(), 1);
     }
 
     #[test]
@@ -7683,13 +7722,13 @@ mod tests {
         app.project_mut()
             .apply_session_facts(&poll_at(2000 + 29 * 60, false));
         assert_eq!(status_of(&app), AgentStatus::Busy);
-        assert!(!app.project().agent_busy_is_stale(&issue));
+        assert_eq!(app.project().agent_quiet_for(&issue), None);
 
         assert!(app
             .project_mut()
             .apply_session_facts(&poll_at(2000 + 30 * 60, false)));
         assert_eq!(status_of(&app), AgentStatus::Unknown);
-        assert!(app.project().agent_busy_is_stale(&issue));
+        assert_eq!(app.project().agent_quiet_for(&issue), Some(30 * 60));
     }
 
     #[test]

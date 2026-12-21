@@ -5,6 +5,7 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use ratatui::Frame;
 
 use crate::app::{CardSize, Project};
+use crate::attention::Attention;
 use crate::text::count_of;
 use crate::types::{
     AgentStatus, Issue, IssueKind, PrImportSource, PrState, PrStatus, WorktreeStatus,
@@ -92,6 +93,14 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
                 .take(pr_row_limit),
         );
     }
+    // What the agent asks goes under the status when a row is free. The
+    // bottom line keeps the last row of a card tall enough to have one.
+    let rows = inner.height as usize - usize::from(inner.height > 3);
+    if lines.len() < rows {
+        if let Some(detail) = agent_detail_line(ctx, max_width) {
+            lines.insert(2, detail);
+        }
+    }
     frame.render_widget(Paragraph::new(lines), inner);
 
     if inner.height > 3 {
@@ -169,7 +178,6 @@ fn format_status_line(ctx: &CardContext, max_width: usize) -> Line<'static> {
         return Line::from(attention_spans(ctx));
     }
 
-    let status_color = styles::agent_status_color(&ctx.agent_status);
     let session_indicator = if ctx.session_alive { "▶" } else { " " };
     let session_style = if ctx.session_alive {
         styles::session_alive_style()
@@ -191,48 +199,11 @@ fn format_status_line(ctx: &CardContext, max_width: usize) -> Line<'static> {
         trailing.extend(git_spans);
     }
 
-    // A waiting agent shows what it asks and an unread reply shows its
-    // text, so you can triage from the board. Otherwise the activity names
-    // the tool a busy agent is running, and the status says the rest.
-    let unread_reply = ctx.project.unread_reply(ctx.issue);
-    let (symbol, symbol_color, label, label_style) =
-        match (ctx.project.agent_prompt(ctx.issue), unread_reply) {
-            (Some(prompt), _) => (
-                ctx.agent_status.symbol(),
-                status_color,
-                prompt.to_string(),
-                Style::default().fg(styles::TEXT),
-            ),
-            (None, Some(reply)) => (
-                styles::UNREAD_SYMBOL,
-                styles::UNREAD,
-                reply.to_string(),
-                Style::default().fg(styles::TEXT),
-            ),
-            (None, None) => {
-                let label = match ctx.activity {
-                    Some(activity)
-                        if !activity.is_empty() && ctx.agent_status == AgentStatus::Busy =>
-                    {
-                        activity.to_string()
-                    }
-                    // It said busy long ago and nothing since.
-                    _ if ctx.project.agent_busy_is_stale(ctx.issue) => "busy?".to_string(),
-                    _ => ctx.agent_status.to_string(),
-                };
-                (
-                    ctx.agent_status.symbol(),
-                    status_color,
-                    label,
-                    styles::dim_style(),
-                )
-            }
-        };
-
+    let agent = agent_line(ctx);
     let mut spans = vec![
         Span::styled(session_indicator, session_style),
         Span::raw(" "),
-        Span::styled(symbol, Style::default().fg(symbol_color)),
+        Span::styled(agent.symbol, Style::default().fg(agent.symbol_color)),
         Span::raw(" "),
     ];
     let used = spans
@@ -241,18 +212,141 @@ fn format_status_line(ctx: &CardContext, max_width: usize) -> Line<'static> {
         .map(Span::width)
         .sum::<usize>();
     spans.push(Span::styled(
-        styles::truncate(&label, max_width.saturating_sub(used)),
-        label_style,
+        styles::truncate(&agent.label, max_width.saturating_sub(used)),
+        agent.label_style,
     ));
     spans.extend(trailing);
 
     Line::from(spans)
 }
 
+/// What the card says about its agent: a short status for the status line
+/// and, when the agent asks something, the text for the row below.
+struct AgentLine {
+    symbol: &'static str,
+    symbol_color: Color,
+    label: String,
+    label_style: Style,
+    detail: Option<String>,
+}
+
+fn agent_line(ctx: &CardContext) -> AgentLine {
+    let status_color = styles::agent_status_color(&ctx.agent_status);
+    let waiting = |label: String, detail: Option<&str>| AgentLine {
+        symbol: ctx.agent_status.symbol(),
+        symbol_color: status_color,
+        label,
+        label_style: Style::default()
+            .fg(status_color)
+            .add_modifier(Modifier::BOLD),
+        detail: detail.map(str::to_string),
+    };
+    let prompt = ctx.project.agent_prompt(ctx.issue);
+    let tool = ctx.activity.unwrap_or_default();
+
+    match ctx.agent_status {
+        AgentStatus::WaitingInput => return waiting("question".to_string(), prompt),
+        AgentStatus::WaitingApproval => return waiting("approve plan".to_string(), prompt),
+        AgentStatus::WaitingPermission => {
+            // The hook records "Bash: rm -rf build"; the tool goes in the
+            // status and what it acts on below.
+            let subject = prompt
+                .and_then(|prompt| prompt.strip_prefix(tool))
+                .and_then(|rest| rest.strip_prefix(": "));
+            let label = if tool.is_empty() || tool == "permission" {
+                "approve".to_string()
+            } else {
+                format!("approve {tool}")
+            };
+            return waiting(label, subject);
+        }
+        _ => {}
+    }
+
+    if let Some(reply) = ctx.project.unread_reply(ctx.issue) {
+        let verb = if reply.question.is_some() {
+            "asked"
+        } else {
+            "replied"
+        };
+        let label = match reply.age_secs {
+            Some(age) => format!("{verb} {}", humanize_age(age)),
+            None => verb.to_string(),
+        };
+        return AgentLine {
+            symbol: styles::UNREAD_SYMBOL,
+            symbol_color: styles::UNREAD,
+            label,
+            label_style: Style::default().fg(styles::TEXT),
+            detail: reply.question.map(str::to_string),
+        };
+    }
+
+    // It said busy long ago and nothing since: still shown as busy, greyed
+    // out, with how long it has been quiet.
+    if let Some(quiet) = ctx.project.agent_quiet_for(ctx.issue) {
+        return AgentLine {
+            symbol: AgentStatus::Busy.symbol(),
+            symbol_color: status_color,
+            label: format!("busy \u{b7} quiet {}", short_duration(quiet)),
+            label_style: styles::dim_style(),
+            detail: None,
+        };
+    }
+
+    // The activity names the tool a busy agent is running.
+    let label = match ctx.activity {
+        Some(activity) if !activity.is_empty() && ctx.agent_status == AgentStatus::Busy => {
+            activity.to_string()
+        }
+        _ => ctx.agent_status.to_string(),
+    };
+    AgentLine {
+        symbol: ctx.agent_status.symbol(),
+        symbol_color: status_color,
+        label,
+        label_style: styles::dim_style(),
+        detail: None,
+    }
+}
+
+/// The row under the status line with what the agent asks, lined up with
+/// the status text.
+fn agent_detail_line(ctx: &CardContext, max_width: usize) -> Option<Line<'static>> {
+    if ctx.issue.kind == IssueKind::NonAgentic {
+        return None;
+    }
+    let detail = agent_line(ctx).detail?;
+    const INDENT: &str = "    ";
+    let room = max_width.saturating_sub(INDENT.len());
+    Some(Line::from(vec![
+        Span::raw(INDENT),
+        Span::styled(styles::truncate(&detail, room), styles::dim_style()),
+    ]))
+}
+
+/// A duration in its largest whole unit: `45m`, `2h`, `3d`.
+fn short_duration(secs: u64) -> String {
+    if secs < 3600 {
+        return format!("{}m", secs / 60);
+    }
+    if secs < 86_400 {
+        return format!("{}h", secs / 3600);
+    }
+    format!("{}d", secs / 86_400)
+}
+
 fn attention_spans(ctx: &CardContext) -> Vec<Span<'static>> {
     let Some(attention) = ctx.project.attention_for(ctx.issue) else {
         return Vec::new();
     };
+    // The status next to it already says the agent waits on you.
+    if matches!(
+        attention,
+        Attention::AgentQuestion | Attention::AgentApproval
+    ) {
+        return Vec::new();
+    }
     let (badge, color) = styles::attention_badge(attention);
     vec![
         Span::raw(" "),
@@ -635,11 +729,11 @@ mod tests {
         assert_eq!(roll_up_text(5, 0, 9), "▸5");
     }
 
-    /// The status line of bork-1's card, `width` columns wide.
-    fn status_line(app: &crate::app::App, width: usize) -> String {
+    /// The card of bork-1 as `check` sees it.
+    fn with_card<T>(app: &crate::app::App, check: impl FnOnce(&CardContext) -> T) -> T {
         let project = app.project();
         let issue = &project.issues[0];
-        let ctx = CardContext {
+        check(&CardContext {
             issue,
             selected: false,
             marked: false,
@@ -650,10 +744,34 @@ mod tests {
             pr: None,
             project,
             ports: None,
+        })
+    }
+
+    /// The status line of bork-1's card, `width` columns wide.
+    fn status_line(app: &crate::app::App, width: usize) -> String {
+        with_card(app, |ctx| {
+            let line = format_status_line(ctx, width);
+            assert!(line.width() <= width, "{line:?} overflows {width}");
+            line.spans.iter().map(|s| s.content.as_ref()).collect()
+        })
+    }
+
+    /// The rows inside bork-1's card, drawn `width` by `height` with its border.
+    fn card_rows(app: &crate::app::App, width: u16, height: u16) -> Vec<String> {
+        let rows = with_card(app, |ctx| {
+            crate::ui::test_screen(width, height, |frame| {
+                render_card(frame, ctx, frame.area(), CardSize::Full)
+            })
+        });
+        let inside = |row: &String| {
+            let cells: Vec<char> = row.chars().collect();
+            cells[1..cells.len() - 1]
+                .iter()
+                .collect::<String>()
+                .trim_end()
+                .to_string()
         };
-        let line = format_status_line(&ctx, width);
-        assert!(line.width() <= width, "{line:?} overflows {width}");
-        line.spans.iter().map(|s| s.content.as_ref()).collect()
+        rows[1..rows.len() - 1].iter().map(inside).collect()
     }
 
     fn app_with_status(info: crate::types::AgentStatusInfo) -> crate::app::App {
@@ -666,7 +784,7 @@ mod tests {
     }
 
     #[test]
-    fn a_waiting_card_shows_the_question_next_to_its_badge() {
+    fn a_waiting_card_says_question_and_shows_it_on_the_row_below() {
         let app = app_with_status(crate::types::AgentStatusInfo {
             status: AgentStatus::WaitingInput,
             activity: Some("AskUserQuestion".to_string()),
@@ -674,16 +792,27 @@ mod tests {
             ..Default::default()
         });
 
-        assert_eq!(
-            status_line(&app, 60),
-            "▶ ◈ Which colour do you prefer, red or blue? ? question"
-        );
-        // A narrow card cuts the question, never the badge.
-        assert_eq!(status_line(&app, 34), "▶ ◈ Which colour do ... ? question");
+        let rows = card_rows(&app, 50, 6);
+        assert_eq!(rows[1], "▶ ◈ question");
+        assert_eq!(rows[2], "    Which colour do you prefer, red or blue?");
     }
 
     #[test]
-    fn a_permission_prompt_shows_the_command_to_approve() {
+    fn a_card_without_a_free_row_keeps_only_the_status() {
+        let app = app_with_status(crate::types::AgentStatusInfo {
+            status: AgentStatus::WaitingInput,
+            activity: Some("AskUserQuestion".to_string()),
+            prompt: Some("Which colour do you prefer, red or blue?".to_string()),
+            ..Default::default()
+        });
+
+        let rows = card_rows(&app, 50, 4);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1], "▶ ◈ question");
+    }
+
+    #[test]
+    fn a_permission_prompt_names_the_tool_and_shows_the_command_below() {
         let app = app_with_status(crate::types::AgentStatusInfo {
             status: AgentStatus::WaitingPermission,
             activity: Some("Bash".to_string()),
@@ -691,24 +820,77 @@ mod tests {
             ..Default::default()
         });
 
-        assert_eq!(status_line(&app, 60), "▶ ◈ Bash: rm -rf build ⚑ approve");
+        let rows = card_rows(&app, 50, 6);
+        assert_eq!(rows[1], "▶ ◈ approve Bash");
+        assert_eq!(rows[2], "    rm -rf build");
     }
 
     #[test]
-    fn an_unread_reply_shows_its_text_until_the_session_is_seen() {
+    fn an_unread_question_shows_asked_with_its_age_until_the_session_is_seen() {
         let mut app = app_with_status(crate::types::AgentStatusInfo {
             status: AgentStatus::Idle,
             reply: Some("Should I open a PR?".to_string()),
             replied_at: Some(100_000),
             ..Default::default()
         });
+        app.project_mut().live.polled_at = 100 + 12 * 60;
         let seen = |at| std::collections::HashMap::from([("bork-bork-1".to_string(), at)]);
 
         app.project_mut().apply_sessions_seen(&seen(50));
-        assert_eq!(status_line(&app, 60), "▶ ◉ Should I open a PR?");
+        let rows = card_rows(&app, 50, 6);
+        assert_eq!(rows[1], "▶ ◉ asked 12m ago");
+        assert_eq!(rows[2], "    Should I open a PR?");
 
         app.project_mut().apply_sessions_seen(&seen(150));
-        assert_eq!(status_line(&app, 60), "▶ ○ idle");
+        let rows = card_rows(&app, 50, 6);
+        assert_eq!(rows[1], "▶ ○ idle");
+        assert_eq!(rows[2], "");
+    }
+
+    #[test]
+    fn an_unread_reply_without_a_question_shows_no_text() {
+        let mut app = app_with_status(crate::types::AgentStatusInfo {
+            status: AgentStatus::Idle,
+            replied_at: Some(100_000),
+            ..Default::default()
+        });
+        app.project_mut().live.polled_at = 100 + 12 * 60;
+        let seen = std::collections::HashMap::from([("bork-bork-1".to_string(), 50)]);
+        app.project_mut().apply_sessions_seen(&seen);
+
+        let rows = card_rows(&app, 50, 6);
+        assert_eq!(rows[1], "▶ ◉ replied 12m ago");
+        assert_eq!(rows[2], "");
+    }
+
+    #[test]
+    fn a_busy_agent_gone_quiet_stays_busy_with_how_long() {
+        let mut app = app_with_status(crate::types::AgentStatusInfo {
+            status: AgentStatus::Busy,
+            activity: Some("Bash".to_string()),
+            updated_at: 100_000,
+            ..Default::default()
+        });
+        app.project_mut().live.polled_at = 100 + 2 * 3600;
+
+        assert_eq!(status_line(&app, 60), "▶ ● busy · quiet 2h");
+    }
+
+    #[test]
+    fn a_live_session_that_never_reported_shows_no_status() {
+        let mut app = app_with_status(Default::default());
+        let live = &mut app.project_mut().live;
+        live.agent_statuses.clear();
+        live.session_created.insert("bork-bork-1".to_string(), 10);
+
+        assert_eq!(status_line(&app, 60), "▶ ○ no status");
+    }
+
+    #[test]
+    fn short_duration_uses_the_largest_whole_unit() {
+        assert_eq!(short_duration(45 * 60), "45m");
+        assert_eq!(short_duration(2 * 3600 + 1800), "2h");
+        assert_eq!(short_duration(3 * 86_400), "3d");
     }
 
     #[test]

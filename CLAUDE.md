@@ -285,7 +285,7 @@ XDG_CONFIG_HOME=/tmp/bork-sandbox/xdg <worktree>/target/debug/bork issue create 
 
 ## Agent status
 
-- The Claude and Codex hooks only run `bork agent-hook <agent>` (`external/agent_hook.rs`). `status_for` maps a hook payload to the status file's `AgentStatusInfo`: `prompt` is what a waiting agent asks, `reply`/`replied_at` the last line of a finished turn. Change status logic there, not in the hook command in `hooks.rs`. The hook never prints and never fails.
+- The Claude and Codex hooks only run `bork agent-hook <agent>` (`external/agent_hook.rs`). `status_for` maps a hook payload to the status file's `AgentStatusInfo`: `prompt` is what a waiting agent asks, `replied_at` when a turn finished with a reply and `reply` the last question in it, if any. The card (`ui/card.rs` `agent_line`) keeps the status line a short status and puts that text on the row below when one is free. Change status logic there, not in the hook command in `hooks.rs`. The hook never prints and never fails.
 - A waiting status always carries an `activity` (the tool or notification kind): `resolved_agent_status` treats a waiting status without one as left by old hooks.
 - Unread reply (`Project::unread_reply`): the agent is Idle and `replied_at` is later than the session was last looked at (`LiveState::session_seen`, from the session poll: now while a client is attached, else tmux's last attach, kept in memory and only moving forward). It is not an `Attention` and stays out of the needs-you count and filter. Rex reports no last look, so nothing is unread there.
 

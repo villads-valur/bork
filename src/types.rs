@@ -255,7 +255,7 @@ impl AgentStatus {
             Self::WaitingInput | Self::WaitingPermission | Self::WaitingApproval => "◈",
             Self::Error => "✗",
             Self::Exited => "◌",
-            Self::Unknown => "?",
+            Self::Unknown => "○",
         }
     }
 }
@@ -271,7 +271,7 @@ impl fmt::Display for AgentStatus {
             Self::WaitingApproval => write!(f, "needs approval"),
             Self::Error => write!(f, "error"),
             Self::Exited => write!(f, "agent exited"),
-            Self::Unknown => write!(f, "unknown"),
+            Self::Unknown => write!(f, "no status"),
         }
     }
 }

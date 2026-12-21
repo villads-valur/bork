@@ -95,10 +95,10 @@ fn status_for(
         // You answered, approved or denied: the agent is working again.
         "PostToolUse" => Some(status(AgentStatus::Busy, None)),
         "Stop" => {
-            let reply = text("last_assistant_message").and_then(reply_line);
+            let message = text("last_assistant_message").filter(|m| !m.trim().is_empty());
             Some(AgentStatusInfo {
-                replied_at: reply.is_some().then_some(now_ms),
-                reply,
+                replied_at: message.is_some().then_some(now_ms),
+                reply: message.and_then(asked_question),
                 ..status(AgentStatus::Idle, None)
             })
         }
@@ -168,14 +168,17 @@ fn permission_subject(input: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The line of a finished turn worth showing on a card: its last question,
-/// since that is what waits on you, else its first line.
-fn reply_line(message: &str) -> Option<String> {
-    let lines = || message.lines().map(str::trim).filter(|l| !l.is_empty());
-    let line = lines()
-        .rfind(|line| line.ends_with('?'))
-        .or_else(|| lines().next())?;
-    one_line(line, MAX_TEXT_CHARS)
+/// The last question a finished turn asks, since that is what waits on
+/// you. A reply without one is a summary, which the card doesn't show.
+fn asked_question(message: &str) -> Option<String> {
+    let emphasis = |c: char| matches!(c, '*' | '_' | '`');
+    let line = message
+        .lines()
+        .map(|line| line.trim().trim_matches(emphasis))
+        .rfind(|line| line.ends_with('?'))?;
+    // Keep the question mark when the line is cut.
+    let question = one_line(line.trim_end_matches('?'), MAX_TEXT_CHARS - 1)?;
+    Some(format!("{question}?"))
 }
 
 /// `text` on one line, without control characters, at most `max` characters.
@@ -308,11 +311,25 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_without_a_question_shows_its_first_line() {
+    fn a_reply_without_a_question_records_when_but_no_text() {
+        let status = claude(json!({
+            "hook_event_name": "Stop",
+            "last_assistant_message": "Fixed the flaky test.\nIt raced on the socket.",
+        }))
+        .unwrap();
+        assert_eq!(status.reply, None);
+        assert_eq!(status.replied_at, Some(NOW));
+    }
+
+    #[test]
+    fn a_question_is_found_under_markdown_emphasis_and_keeps_its_mark_when_cut() {
         assert_eq!(
-            reply_line("\n  Fixed the flaky test.  \nIt raced on the socket.").as_deref(),
-            Some("Fixed the flaky test.")
+            asked_question("Done.\n\n**Want me to push it?**").as_deref(),
+            Some("Want me to push it?")
         );
+        let long = asked_question(&format!("{}?", "why ".repeat(100))).unwrap();
+        assert_eq!(long.chars().count(), MAX_TEXT_CHARS);
+        assert!(long.ends_with('?'));
     }
 
     #[test]
