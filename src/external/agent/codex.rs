@@ -49,6 +49,10 @@ impl AgentProvider for Codex {
                 "{} && codex resume '{}'{}",
                 ctx.env_prefix, escaped_sid, ctx.trailing
             );
+            if ctx.brief_on_resume {
+                let cmd = format!("{cmd} {}{}", ctx.prompt_subst, ctx.prompt_cleanup);
+                return (cmd, Some(sid.to_string()), Some(ctx.build_prompt()));
+            }
             (cmd, Some(sid.to_string()), None)
         } else {
             let cmd = format!(

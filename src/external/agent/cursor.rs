@@ -172,6 +172,7 @@ mod tests {
             prompt_subst: "\"$(cat '/prompt')\"",
             prompt_cleanup: "; rm -f '/prompt'",
             current_session,
+            brief_on_resume: false,
             build_prompt: &|| {
                 assert!(current_session.is_none(), "resume must not build a prompt");
                 "First message".to_string()

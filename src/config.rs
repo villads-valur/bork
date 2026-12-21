@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::os::unix::io::AsRawFd;
@@ -10,6 +10,7 @@ use std::time::SystemTime;
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 
+use crate::event_hooks::HookEvent;
 use crate::global_config::global_config_dir;
 use crate::toml_lite::{self, Table, Value};
 use crate::types::{parse_agent_kind, parse_value_enum, AgentKind, AgentMode, DeletedIssue, Issue};
@@ -61,6 +62,14 @@ pub struct AppConfig {
     /// [`AppConfig::launch_args_for`] to resolve mode-specific args.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub agent_launch: HashMap<AgentKind, AgentLaunchConfig>,
+    /// Shell commands from `[hooks]`, run when a card on the focused board
+    /// changes (see `event_hooks`). Each event is set or overridden on its
+    /// own, so a project can add one hook and keep the global others.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub hooks: BTreeMap<HookEvent, String>,
+    /// `hooks.*` keys that name no event, such as a typo, for the error log.
+    #[serde(skip)]
+    pub unknown_hook_keys: Vec<String>,
 }
 
 /// User-controlled invocation args for a single agent, with optional
@@ -111,7 +120,7 @@ pub const DEFAULT_BASE_BRANCH: &str = "main";
 /// honest without turning the poller into a fetch loop.
 pub const DEFAULT_BASE_FETCH_INTERVAL_SECS: u64 = 900;
 
-pub const DEFAULT_PROMPT_FALLBACK: &str = "The source code is in main/. Use `bork issue start \"Title\" --project <name-or-path> --prompt \"Details...\"` to spin off new issues with their own worktrees and agents.";
+pub const DEFAULT_PROMPT_FALLBACK: &str = "The source code is in main/. Use `bork issue start \"Title\" --project <name-or-path> --prompt \"Details...\"` to spin off new issues with their own agents.";
 
 pub const DEFAULT_STACK_REVIEW_PROMPT: &str = "Review this PR stack in dependency order. Read all members for context, focusing your review on the PRs where your review is requested. Check each PR against its own base, and check for bugs introduced by interactions between stack members. Report actionable findings against the relevant PR, with severity and file/line references. Do not submit reviews or modify code unless explicitly asked.";
 
@@ -123,7 +132,8 @@ Break the goal into discrete issues and spawn each one with `bork issue start \"
 Issues you spawn are automatically linked back to you (pass `--link <your-issue-id>` explicitly if a spawned issue ends up unlinked), so you can review just your sub-issues with `bork issue list --linked <your-issue-id> --json`. \
 Monitor progress with `bork issue list --json` and `bork issue show <id> --json`. \
 Inspect a running agent's output with `tmux capture-pane -p -t <project>-<issue-id>`, and if an agent is heading in the wrong direction, nudge it with `tmux send-keys -t <project>-<issue-id> 'your message' Enter`. \
-Do not create a worktree for yourself; the issues you spawn get their own worktrees.";
+Do not create a worktree for yourself; the issues you spawn create their own when they have code to change. \
+Pass `--base <branch>` only when an issue has to start on an existing branch.";
 
 impl AppConfig {
     /// The built-in defaults for a project at `project_root`. This is the
@@ -152,6 +162,8 @@ impl AppConfig {
             auto_prune_check_interval: DEFAULT_AUTO_PRUNE_CHECK_INTERVAL,
             keep_deleted_days: DEFAULT_KEEP_DELETED_DAYS,
             agent_launch: HashMap::new(),
+            hooks: BTreeMap::new(),
+            unknown_hook_keys: Vec::new(),
         }
     }
 }
@@ -248,13 +260,23 @@ pub fn global_config_path() -> PathBuf {
 /// `"rex"` or `"auto"`. Machine-wide only, since it depends on the terminal
 /// app, not the project.
 pub fn multiplexer_setting() -> Option<String> {
-    let contents = fs::read_to_string(global_config_path()).ok()?;
-    multiplexer_from(&contents)
+    global_setting("multiplexer")
 }
 
-fn multiplexer_from(contents: &str) -> Option<String> {
+/// `theme` from the global config file: `"classic"` (the default) or
+/// `"august"`. Machine-wide only, like `multiplexer`.
+pub fn theme_setting() -> Option<String> {
+    global_setting("theme")
+}
+
+fn global_setting(key: &str) -> Option<String> {
+    let contents = fs::read_to_string(global_config_path()).ok()?;
+    setting_from(&contents, key)
+}
+
+fn setting_from(contents: &str, key: &str) -> Option<String> {
     let table = toml_lite::parse(contents);
-    Some(table.get("multiplexer")?.as_str()?.trim().to_string())
+    Some(table.get(key)?.as_str()?.trim().to_string())
 }
 
 /// Path of the legacy `agents.toml` file. Kept only so we can warn the user
@@ -302,6 +324,8 @@ enum Field {
     Agents(Slot<Option<Vec<AgentKind>>>),
     /// `tmux`, `rex` or `auto`. Not an `AppConfig` field.
     Multiplexer,
+    /// `classic` or `august`. Not an `AppConfig` field.
+    Theme,
 }
 
 /// One setting of `config.toml`. [`CONFIG_KEYS`] lists them all, and that
@@ -381,7 +405,7 @@ impl ConfigKey {
                 });
                 slot.store(config, agents.map(Some))
             }
-            Field::Multiplexer => {}
+            Field::Multiplexer | Field::Theme => {}
         }
     }
 
@@ -407,6 +431,7 @@ impl ConfigKey {
                 .map(|agents| toml_lite::quote_list(&agent_names(agents)))
                 .unwrap_or_default(),
             Field::Multiplexer => multiplexer_setting().unwrap_or_else(|| "tmux".to_string()),
+            Field::Theme => theme_setting().unwrap_or_else(|| "classic".to_string()),
         }
     }
 
@@ -450,6 +475,13 @@ impl ConfigKey {
             Field::Multiplexer => match input {
                 "tmux" | "rex" | "auto" => Ok(toml_lite::quote(input)),
                 _ => anyhow::bail!("unknown multiplexer '{input}' (expected tmux, rex, or auto)"),
+            },
+            Field::Theme => match crate::ui::theme::by_name(input) {
+                Some(_) => Ok(toml_lite::quote(input)),
+                None => anyhow::bail!(
+                    "unknown theme '{input}' (expected one of {})",
+                    crate::ui::theme::THEMES.map(|(name, _)| name).join(", ")
+                ),
             },
         }
     }
@@ -514,6 +546,7 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     ConfigKey::new("keep_deleted_days", Field::U64(slot!(keep_deleted_days))),
     ConfigKey::new("debug", Field::Bool(slot!(debug))),
     ConfigKey::new("multiplexer", Field::Multiplexer).global_only(),
+    ConfigKey::new("theme", Field::Theme).global_only(),
 ];
 
 /// Look a key up by its name or one of its aliases.
@@ -550,6 +583,7 @@ fn config_from_tables(global: &Table, project: &Table, project_root: &Path) -> A
             }
         }
         apply_agent_launch(&mut config.agent_launch, table);
+        apply_hooks(&mut config, table);
     }
     config
 }
@@ -578,6 +612,26 @@ fn read_table(path: &Path) -> Table {
         eprintln!("bork: warning: {}: {warning}", path.display());
     }
     table
+}
+
+/// Lay one file's `hooks.<event>` keys over the hooks from the layer below.
+/// An empty command is kept, so a project can turn off a hook set in the
+/// global file; it is never run. Keys naming no event are kept aside.
+fn apply_hooks(config: &mut AppConfig, table: &Table) {
+    for (key, value) in table {
+        let Some(name) = key.strip_prefix("hooks.") else {
+            continue;
+        };
+        let Ok(event) = parse_value_enum::<HookEvent>(name) else {
+            if !config.unknown_hook_keys.contains(key) {
+                config.unknown_hook_keys.push(key.clone());
+            }
+            continue;
+        };
+        if let Some(command) = value.as_str() {
+            config.hooks.insert(event, command.to_string());
+        }
+    }
 }
 
 /// Lay one file's `agent.<name>.args` and `agent.<name>.mode.<mode>.args`
@@ -747,6 +801,18 @@ pub fn try_with_state_lock<T>(
 /// it. The lock is held until the returned file is dropped.
 pub fn lock_exclusive(path: &Path) -> std::io::Result<fs::File> {
     flock_file(path, libc::LOCK_EX)
+}
+
+/// The project's lock for creating a worktree, held until the returned file
+/// is dropped. `None` when it can't be taken, which never blocks the caller.
+pub fn lock_worktree_creation(project_root: &Path) -> Option<fs::File> {
+    lock_exclusive(&config_dir(project_root).join("worktree.lock")).ok()
+}
+
+/// Written after each full fetch a worktree creation runs. Its age says
+/// whether the next one can skip the fetch.
+pub fn worktree_fetch_marker(project_root: &Path) -> PathBuf {
+    config_dir(project_root).join("worktree-fetched")
 }
 
 fn flock_file(path: &Path, operation: libc::c_int) -> std::io::Result<fs::File> {
@@ -969,12 +1035,37 @@ mod tests {
     }
 
     #[test]
-    fn multiplexer_setting_reads_the_top_level_key() {
+    fn global_settings_read_their_top_level_key() {
+        let contents = "multiplexer = \"auto\"\ntheme = \"august\"\n";
+
         assert_eq!(
-            multiplexer_from("multiplexer = \"auto\"\n").as_deref(),
+            setting_from(contents, "multiplexer").as_deref(),
             Some("auto")
         );
-        assert_eq!(multiplexer_from("debug = true\n"), None);
+        assert_eq!(setting_from(contents, "theme").as_deref(), Some("august"));
+        assert_eq!(setting_from("debug = true\n", "theme"), None);
+    }
+
+    #[test]
+    fn merge_hooks_per_event_so_a_project_overrides_or_clears_one() {
+        let cfg = merge_to_app(
+            "[hooks]\npr_merged = \"global-merged\"\ncard_moved = \"global-moved\"\nchecks_failed = \"global-failed\"\nnot_an_event = \"x\"\n",
+            "[hooks]\npr_merged = \"project-merged\"\ncard_moved = \"\"\n",
+        );
+        let hooks: Vec<(HookEvent, &str)> = cfg
+            .hooks
+            .iter()
+            .map(|(event, command)| (*event, command.as_str()))
+            .collect();
+        assert_eq!(
+            hooks,
+            vec![
+                (HookEvent::PrMerged, "project-merged"),
+                (HookEvent::ChecksFailed, "global-failed"),
+                (HookEvent::CardMoved, ""),
+            ]
+        );
+        assert_eq!(cfg.unknown_hook_keys, vec!["hooks.not_an_event"]);
     }
 
     fn merge_to_app(global: &str, project: &str) -> AppConfig {
@@ -1081,6 +1172,20 @@ mod tests {
         let err = set_config_value(dir.path(), false, multiplexer, "rex").unwrap_err();
         assert!(err.to_string().contains("--global"), "{err}");
         assert!(!config_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn theme_takes_only_known_themes_and_is_global() {
+        let theme = key("theme");
+        for value in ["classic", "august"] {
+            assert_eq!(theme.literal(value).unwrap(), format!("\"{value}\""));
+        }
+        let err = theme.literal("loud").unwrap_err();
+        assert!(err.to_string().contains("classic, august"), "{err}");
+
+        let dir = temp_project();
+        let err = set_config_value(dir.path(), false, theme, "august").unwrap_err();
+        assert!(err.to_string().contains("--global"), "{err}");
     }
 
     #[test]

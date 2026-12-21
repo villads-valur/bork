@@ -24,6 +24,7 @@ const BUSY_UNKNOWN_AFTER_SECS: u64 = 30 * 60;
 
 use crate::attention::Attention;
 use crate::config::{AppConfig, AppState, DEFAULT_REVIEW_PROMPT};
+use crate::event_hooks::HookSnapshots;
 use crate::external::git::PollClass;
 use crate::external::linear::{LinearIssue, LinearPollResult, LinearProject};
 use crate::prune::{PruneAction, PruneCandidate};
@@ -193,6 +194,9 @@ pub struct LiveState {
     pub base_sync: Option<crate::external::git::BaseSync>,
     pub git_poll_done: bool,
     pub pr_poll_done: bool,
+    /// The PR worker finished a poll cycle since startup, so PR states are
+    /// GitHub's now and not the cache from the last session.
+    pub pr_poll_fresh: bool,
     pub pr_loading_more: bool,
     pub pr_refreshing: bool,
     pub gh_missing: bool,
@@ -261,6 +265,8 @@ pub struct Project {
     pub marked_issues: HashSet<String>,
     /// Which cards the board shows. Applied in `issues_in_column`.
     pub filter: BoardFilter,
+    /// How each card looked at the last hook check, see `collect_hook_runs`.
+    pub hook_snapshots: HookSnapshots,
     pub github_available: bool,
     pub live: LiveState,
     save: SaveState,
@@ -338,6 +344,7 @@ impl Project {
             cursor: BoardCursor::default(),
             marked_issues: HashSet::new(),
             filter: BoardFilter::default(),
+            hook_snapshots: HookSnapshots::default(),
             github_available: false,
             live: LiveState::default(),
             save: SaveState::Saved,
@@ -1162,15 +1169,8 @@ impl Project {
         if live.exited_sessions.contains(&session_name) {
             return AgentStatus::Exited;
         }
-        // A status written before the session existed was left by an
-        // earlier session with the same name.
-        let created = live.session_created.get(&session_name).copied();
-        let reported = live
-            .agent_statuses
-            .get(&session_name)
-            .filter(|info| created.is_none_or(|created| info.updated_at / 1000 >= created));
 
-        if let Some(info) = reported {
+        if let Some(info) = self.reported_status(&session_name) {
             // Claude hooks older than bork 0ad6424 wrote these after you'd
             // already answered (and on every idle reminder), without an
             // activity. Agents keep the hooks they started with, so such
@@ -1182,10 +1182,7 @@ impl Project {
             if legacy_waiting {
                 return AgentStatus::Idle;
             }
-            // Busy with no hook since: the agent may be on a long run, or
-            // its turn ended without a stop event. Don't guess which.
-            let silent_for = live.polled_at.saturating_sub(info.updated_at / 1000);
-            if info.status == AgentStatus::Busy && silent_for >= BUSY_UNKNOWN_AFTER_SECS {
+            if self.quiet_busy_secs(&session_name, info).is_some() {
                 return AgentStatus::Unknown;
             }
             return info.status;
@@ -1194,10 +1191,34 @@ impl Project {
         // A live session that hasn't reported. Where the session's age is
         // known and the agent has status hooks, that is unknown, not idle.
         let reports = crate::external::agent::provider(issue.agent_kind).reports_status();
-        if created.is_some() && reports {
+        if live.session_created.contains_key(&session_name) && reports {
             return AgentStatus::Unknown;
         }
         AgentStatus::Idle
+    }
+
+    /// What the session's agent last reported. A status written before the
+    /// session existed was left by an earlier session with the same name.
+    fn reported_status(&self, session_name: &str) -> Option<&AgentStatusInfo> {
+        let created = self.live.session_created.get(session_name).copied();
+        self.live
+            .agent_statuses
+            .get(session_name)
+            .filter(|info| created.is_none_or(|created| info.updated_at / 1000 >= created))
+    }
+
+    /// How long a Busy agent has gone without a hook, once that is too long
+    /// to take its word for it: it may be on a long run, or its turn ended
+    /// without a stop event. Only where the session poll gives session
+    /// facts: Rex reports a status once, when it changes, so a long turn is
+    /// silent there.
+    fn quiet_busy_secs(&self, session_name: &str, info: &AgentStatusInfo) -> Option<u64> {
+        if info.status != AgentStatus::Busy || !self.live.session_created.contains_key(session_name)
+        {
+            return None;
+        }
+        let quiet = self.live.polled_at.saturating_sub(info.updated_at / 1000);
+        (quiet >= BUSY_UNKNOWN_AFTER_SECS).then_some(quiet)
     }
 
     /// How many seconds ago the card's agent last said it was busy, when
@@ -1207,9 +1228,8 @@ impl Project {
             return None;
         }
         let session_name = issue.session_name(&self.config.project_name);
-        let info = self.live.agent_statuses.get(&session_name)?;
-        (info.status == AgentStatus::Busy)
-            .then(|| self.live.polled_at.saturating_sub(info.updated_at / 1000))
+        let info = self.reported_status(&session_name)?;
+        self.quiet_busy_secs(&session_name, info)
     }
 
     pub fn resolved_activity<'a>(&'a self, issue: &'a Issue) -> Option<&'a str> {
@@ -1426,7 +1446,7 @@ impl Project {
 
     /// Only the owner's own open, non-draft PRs. A review-requested card
     /// waiting for its first review is the board's ordinary workload.
-    fn pr_attention(&self, issue: &Issue) -> Option<Attention> {
+    pub(crate) fn pr_attention(&self, issue: &Issue) -> Option<Attention> {
         let pr = self.pr_for(issue)?;
         let mine = self.live.user_prs.iter().any(|own| own.number == pr.number);
         if pr.state != PrState::Open || pr.is_draft || !mine {
@@ -1525,7 +1545,7 @@ impl Project {
 
     /// Like `unresolved_comments`, but leaves out threads where you spoke
     /// last (`PrStatus::threads_awaiting_you`).
-    fn comments_awaiting_you(&self, issue: &Issue) -> u32 {
+    pub fn comments_awaiting_you(&self, issue: &Issue) -> u32 {
         self.comment_count(issue, PrStatus::threads_awaiting_you)
     }
 
@@ -2712,10 +2732,6 @@ fn merge_deleted_issues(
     merged
 }
 
-fn crossed_orchestrator_boundary(issue: &Issue, base: &Issue) -> bool {
-    (issue.kind == IssueKind::Orchestrator) != (base.kind == IssueKind::Orchestrator)
-}
-
 /// 3-way field merge: for each field, if file diverged from base but memory didn't,
 /// take the file value. If both diverged, memory wins.
 fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
@@ -2749,7 +2765,8 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
         linked_issues: _,
         parked_after_pr_close: _,
         rolled_up: _,
-        // Merged entry-wise, interleaved with the kind/orchestrator logic below.
+        kind_brief_pending: _,
+        // Merged entry-wise below.
         sessions: _,
         // Legacy fields are zeroed on both sides by migrate_legacy_fields at
         // load (types.rs), so they never diverge and need no merge.
@@ -2762,9 +2779,6 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
         pr_imported: _,
         pr_import_source: _,
     } = memory;
-
-    // Must be captured before merge_field!(kind) overwrites memory.kind.
-    let memory_crossed_boundary = crossed_orchestrator_boundary(memory, base);
 
     macro_rules! merge_field {
         ($field:ident) => {
@@ -2799,37 +2813,21 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
     merge_field!(parked_after_pr_close);
     merge_field!(rolled_up);
 
+    merge_field!(kind_brief_pending);
+
     // `sessions` merges entry-wise: per-agent entries are independent, so a
     // concurrent write to one agent's session (e.g. `bork issue start` from a
     // spawned agent) must not clobber another agent's entry held in memory.
-    // Exception: a memory-side crossing of the orchestrator boundary cleared
-    // the whole map, and that clear must win over concurrent file-side
-    // inserts — resuming any pre-conversion session would skip the new
-    // kind's prompt.
-    if !memory_crossed_boundary {
-        for agent in AgentKind::ALL {
-            if memory.sessions.get(&agent) == base.sessions.get(&agent)
-                && file.sessions.get(&agent) != base.sessions.get(&agent)
-            {
-                match file.sessions.get(&agent) {
-                    Some(sid) => memory.sessions.insert(agent, sid.clone()),
-                    None => memory.sessions.remove(&agent),
-                };
-            }
+    // A kind change keeps the sessions, so it needs no special case here.
+    for agent in AgentKind::ALL {
+        if memory.sessions.get(&agent) == base.sessions.get(&agent)
+            && file.sessions.get(&agent) != base.sessions.get(&agent)
+        {
+            match file.sessions.get(&agent) {
+                Some(sid) => memory.sessions.insert(agent, sid.clone()),
+                None => memory.sessions.remove(&agent),
+            };
         }
-    }
-
-    // A file-side crossing of the orchestrator boundary clears sessions
-    // atomically with the kind (`set_kind`). When that kind change won the
-    // merge, its session clear must win too — otherwise a concurrent
-    // memory-side session write survives and resumes the pre-conversion
-    // conversation on the next launch.
-    let file_crossed_boundary = crossed_orchestrator_boundary(file, base);
-    // Skip when memory crossed too: its own set_kind already cleared the
-    // pre-conversion sessions, and anything it recorded since (e.g. the new
-    // orchestrator's session) is newer than the file's empty map.
-    if file_crossed_boundary && !memory_crossed_boundary && memory.kind == file.kind {
-        memory.sessions = file.sessions.clone();
     }
 
     // Kind and projects merge separately, so a kind change on one side and a
@@ -2931,6 +2929,8 @@ pub struct App {
     /// Header warning derived from `backup` and the clock; refreshed by
     /// `refresh_backup_warning` so rendering stays pure.
     pub backup_warning: Option<String>,
+    /// How the board looks.
+    pub theme: &'static dyn crate::ui::theme::Theme,
 }
 
 impl App {
@@ -2960,6 +2960,7 @@ impl App {
             backup: Default::default(),
             backup_manual_pending: false,
             backup_warning: None,
+            theme: &crate::ui::theme::Classic,
             backup_local_only: Vec::new(),
             backup_status_warning: None,
         }
@@ -3921,6 +3922,8 @@ mod tests {
     };
     use crate::types::{AgentKind, IssueKind, MergeQueueState, PrState, PrStatus};
 
+    mod event_hooks;
+
     #[test]
     fn background_project_uses_its_own_agent_allowlist() {
         let mut app = test_app(Vec::new());
@@ -3982,8 +3985,9 @@ mod tests {
             serde_json::from_str::<Issue>(&legacy).unwrap().github_stack,
             None
         );
-        let _ = memory.set_kind(IssueKind::Orchestrator);
-        assert_eq!(memory.github_stack, None);
+        // A stack is a PR link, so becoming an orchestrator keeps it.
+        let _ = memory.set_kind(IssueKind::Orchestrator, true);
+        assert_eq!(memory.github_stack, Some(42));
     }
 
     /// The cards `column` shows while searching for `query`.
@@ -7685,6 +7689,31 @@ mod tests {
     }
 
     #[test]
+    fn a_busy_status_left_by_an_earlier_session_is_not_a_quiet_agent() {
+        let mut app = app_with_session(Some((AgentStatus::Busy, 900)));
+        app.project_mut()
+            .apply_session_facts(&poll_at(900 + 3 * 3600, false));
+        let issue = app.project().issues[0].clone();
+
+        assert_eq!(status_of(&app), AgentStatus::Unknown);
+        assert_eq!(app.project().agent_quiet_for(&issue), None);
+    }
+
+    #[test]
+    fn a_long_turn_stays_busy_where_the_session_poll_has_no_session_facts() {
+        // Rex reports a status when it changes, not on every tool call.
+        let mut app = app_with_session(Some((AgentStatus::Busy, 2000)));
+        let rex_poll = crate::external::mux::SessionPoll {
+            names: HashSet::from([SESSION.to_string()]),
+            at: 2000 + 3 * 3600,
+            ..Default::default()
+        };
+        app.project_mut().apply_session_facts(&rex_poll);
+
+        assert_eq!(status_of(&app), AgentStatus::Busy);
+    }
+
+    #[test]
     fn a_status_reported_by_this_session_is_shown() {
         let mut app = app_with_session(Some((AgentStatus::WaitingPermission, 1000)));
         assert!(!app.project_mut().apply_session_facts(&poll_at(1100, false)));
@@ -9873,23 +9902,26 @@ mod tests {
     }
 
     #[test]
-    fn merge_memory_side_conversion_rejects_file_session_insert() {
-        // TUI converts to orchestrator (clears sessions) while an external
-        // `bork issue start` writes a brand-new session entry to disk. The
-        // in-memory clear is part of the conversion and must win.
+    fn merge_memory_side_conversion_adopts_a_file_session_insert() {
+        // TUI converts to orchestrator while an external launch records a
+        // session. The conversion keeps sessions, so the new one merges in.
         let base = test_issue_titled("a", "Original", Column::Todo);
         let mut memory = base.clone();
-        let _ = memory.set_kind(IssueKind::Orchestrator);
+        let _ = memory.set_kind(IssueKind::Orchestrator, true);
         let mut file = base.clone();
         file.sessions
             .insert(AgentKind::OpenCode, "ses_external".to_string());
 
         merge_issue_fields(&mut memory, &base, &file);
         assert_eq!(memory.kind, IssueKind::Orchestrator);
-        assert!(
-            memory.sessions.is_empty(),
-            "conversion's clear must not adopt concurrent file-side sessions"
+        assert_eq!(
+            memory
+                .sessions
+                .get(&AgentKind::OpenCode)
+                .map(String::as_str),
+            Some("ses_external")
         );
+        assert!(memory.kind_brief_pending);
     }
 
     #[test]
@@ -9906,38 +9938,16 @@ mod tests {
     }
 
     #[test]
-    fn merge_orchestrator_conversion_clears_memory_sessions() {
-        // File side converted to orchestrator (set_kind cleared sessions);
-        // a concurrent memory-side session write must not survive the merge.
+    fn merge_file_side_conversion_keeps_a_memory_session_and_the_owed_brief() {
+        // The CLI converted the issue to an orchestrator while the TUI
+        // recorded a session: the session stays and the brief is still owed.
         let base = test_issue_titled("a", "Original", Column::Todo);
         let mut memory = base.clone();
         memory
             .sessions
-            .insert(AgentKind::OpenCode, "ses_stale".to_string());
+            .insert(AgentKind::OpenCode, "ses_running".to_string());
         let mut file = base.clone();
-        file.kind = IssueKind::Orchestrator;
-
-        merge_issue_fields(&mut memory, &base, &file);
-        assert_eq!(memory.kind, IssueKind::Orchestrator);
-        assert!(
-            memory.sessions.is_empty(),
-            "conversion's session clear wins over the concurrent write"
-        );
-    }
-
-    #[test]
-    fn merge_double_crossing_keeps_memory_post_conversion_session() {
-        // Both sides converted to orchestrator; memory then launched it and
-        // recorded the new orchestrator's session. The file's empty map is
-        // older than that write and must not wipe it.
-        let base = test_issue_titled("a", "Original", Column::Todo);
-        let mut memory = base.clone();
-        let _ = memory.set_kind(IssueKind::Orchestrator);
-        memory
-            .sessions
-            .insert(AgentKind::OpenCode, "ses_orch".to_string());
-        let mut file = base.clone();
-        let _ = file.set_kind(IssueKind::Orchestrator);
+        let _ = file.set_kind(IssueKind::Orchestrator, true);
 
         merge_issue_fields(&mut memory, &base, &file);
         assert_eq!(memory.kind, IssueKind::Orchestrator);
@@ -9946,9 +9956,9 @@ mod tests {
                 .sessions
                 .get(&AgentKind::OpenCode)
                 .map(String::as_str),
-            Some("ses_orch"),
-            "memory's post-conversion session survives a concurrent file-side conversion"
+            Some("ses_running")
         );
+        assert!(memory.kind_brief_pending);
     }
 
     #[test]
@@ -10997,7 +11007,7 @@ mod tests {
         let mut memory = base.clone();
         memory.rolled_up = true;
         let mut file = base.clone();
-        let _ = file.set_kind(IssueKind::Agentic);
+        let _ = file.set_kind(IssueKind::Agentic, true);
 
         merge_issue_fields(&mut memory, &base, &file);
 

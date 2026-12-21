@@ -20,7 +20,7 @@
 
 ## Overview
 
-Bork is a terminal UI for managing multiple AI coding sessions. It gives you a 4-column kanban board where each issue maps to a git worktree and a tmux session running [OpenCode](https://opencode.ai), [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://developers.openai.com/codex), or [Pi](https://pi.dev). Switch between sessions with a keypress, see agent status at a glance, and keep your work organized. Register multiple projects and view them side-by-side in stacked swimlanes.
+Bork is a terminal UI for managing multiple AI coding sessions. It gives you a 4-column kanban board where each issue maps to a tmux session (plus a git worktree once it has code to change) running [OpenCode](https://opencode.ai), [Claude Code](https://docs.anthropic.com/en/docs/claude-code), [Codex](https://developers.openai.com/codex), or [Pi](https://pi.dev). Switch between sessions with a keypress, see agent status at a glance, and keep your work organized. Register multiple projects and view them side-by-side in stacked swimlanes.
 
 ## Quickstart
 
@@ -138,7 +138,7 @@ bork --help
 | `bork project remove [path]` | Unregister a project |
 | `bork issue list` | List all issues (`--json` for structured output) |
 | `bork issue create <title>` | Create a new issue |
-| `bork issue start <title>` | Create an issue, create a worktree, and start its agent |
+| `bork issue start <title>` | Create an issue and start its agent (`--worktree` to create its worktree first) |
 | `bork issue show <id>` | Show issue details |
 | `bork issue update <id>` | Update issue fields |
 | `bork issue move <id> <column>` | Move an issue to a column |
@@ -211,7 +211,7 @@ Bork exposes its kanban board through the command line so you (or your AI agents
 
 ```bash
 bork issue create "Fix auth bug" --agent claude --prompt "Check the login flow"
-bork issue start "Add search" --prompt "Implement search in a separate worktree"
+bork issue start "Add search" --prompt "Implement search"
 bork issue start "Add API route" --project my-api --prompt "Implement this in my-api"
 bork issue list --column in-progress
 bork issue list --json                    # machine-readable output
@@ -227,7 +227,7 @@ bork issue restore bork-3
 
 **Create options:** `--column` (todo, in-progress, code-review, done), `--agent` (opencode, claude, codex, pi), `--mode` (plan, build, yolo), `--prompt`, `--model`, `--kind` (agentic, todo, orchestrator).
 
-**Start options:** `--prompt`, `--agent` (opencode, claude, codex), `--mode` (plan, build, yolo), `--model`, `--slug`, `--no-worktree`, `--project` (registered project name or path). `bork issue start` creates a worktree with a slug generated from the title. If a `setup_script` is configured, it runs inside the worktree before the agent starts.
+**Start options:** `--prompt`, `--agent` (opencode, claude, codex), `--mode` (plan, build, yolo), `--model`, `--worktree`, `--slug`, `--base`, `--project` (registered project name or path). An issue starts without a worktree, since many only read code and the checkout of a large repo takes minutes: its agent reads `main/` and runs `bork worktree <issue-id> <slug>` when it has code to change. `--worktree` creates it before the agent starts, with a slug generated from the title, and `--slug` or `--base <branch>` imply it. A `setup_script` runs inside the worktree, before the agent starts or at the end of `bork worktree`. It never runs for a review card, whose worktree holds someone else's PR. A new worktree starts from the freshly fetched remote branch that `main/` tracks, unless `main/` has commits the remote lacks.
 
 **Model per issue:** `--model <name>` on `create`, `start` and `update` is saved on the issue and passed to the agent as `--model <name>` on every launch and resume, e.g. `bork issue start "Review PR 42" --agent claude --model sonnet`. It replaces any `--model`/`-m` in `[agent.<name>].args`. Model names are agent-specific, so changing an issue's agent clears it. OpenCode's TUI has no `--model` flag, so `--model` on an opencode issue is an error. `bork issue update <id> --model ""` clears it.
 
@@ -358,7 +358,7 @@ Bork uses a single config schema in two layered locations. Project values overri
 
 `<project>` is the container directory containing `main/` and your issue worktrees. If `XDG_CONFIG_HOME` is set, the global file lives at `$XDG_CONFIG_HOME/bork/config.toml` instead.
 
-Jump to [default agent and mode](#default-agent-and-mode), [available agents](#choose-which-agents-a-project-can-use), [default launch flags](#default-flags-for-agent-launches), or [worktree scripts](#worktree-setup--teardown-scripts).
+Jump to [default agent and mode](#default-agent-and-mode), [available agents](#choose-which-agents-a-project-can-use), [default launch flags](#default-flags-for-agent-launches), [worktree scripts](#worktree-setup--teardown-scripts), or [event hooks](#event-hooks).
 
 ### Common Configuration Examples
 
@@ -490,6 +490,20 @@ bork config set agent_kind claude --global    # write to ~/.config/bork/config.t
 
 A running TUI picks up project config changes within ~2 seconds. Restart bork after changing global defaults or the agent picker list.
 
+### Themes
+
+The board comes in two looks. Pick one in the global config, since it's about your terminal rather than the project:
+
+```toml
+# ~/.config/bork/config.toml
+theme = "august"   # "classic" (default) or "august"
+```
+
+Or run `bork config set theme august --global`, then restart bork. Any other value means classic.
+
+- **classic**: fixed-height boxed cards in boxed columns, with the agent status, PR rows and footer on every card.
+- **august**: each card is as tall as what it has to say. A stopped or idle card is just its heading and title; a busy one adds what its agent is doing. A running session shows as a green `▶` before the heading, which is the card's Linear ticket, followed by the dimmed board id, when it has one. The PR summary (`#12 CI failed +40/-3`, `3 PRs · 1 merged`) sits in the bottom border with the link and comment counts, and a stack or multi-PR card gets a row for each PR with a problem. A card that needs you gets a bar on its left edge: red when something broke, green when it's ready to merge, yellow otherwise. Columns are a title on a rule, with space between cards and columns.
+
 ### Rex Terminal (experimental)
 
 bork can host agent sessions in [Rex](https://www.superlogical.com/rex) instead of tmux. Set it in the global config only, since it depends on the terminal app rather than the project:
@@ -521,6 +535,42 @@ teardown_script = "docker compose down"
 ```
 
 Both keys accept a single shell command line and can live in either config layer. Scripts should be idempotent — setup may run again if a session is recreated for an existing worktree.
+
+### Event Hooks
+
+Hooks run a shell command when a card on the focused board changes. Set them in a `[hooks]` section in either config layer. Each event is set on its own, so a project can override one global hook and keep the others, and an empty command turns a global hook off for that project.
+
+```toml
+[hooks]
+checks_failed     = 'terminal-notifier -message "Checks failing on $BORK_ISSUE_TITLE" -open "$BORK_PR_URL"'
+pr_merged         = 'terminal-notifier -message "$BORK_ISSUE_TITLE merged"'
+agent_finished    = 'if [ "$BORK_RUN_SECS" -gt 600 ]; then say "$BORK_ISSUE_ID is done"; fi'
+```
+
+| Event | Runs when |
+|-------|-----------|
+| `pr_opened` | the card gets its first PR |
+| `pr_ready` | the card's PR is open and ready for review: opened as one, or a draft marked ready |
+| `pr_merged` | the card's PR merges |
+| `checks_failed` | checks on your own open PR start failing (again after they passed) |
+| `changes_requested` | a reviewer requests changes on your own open PR |
+| `pr_conflicting` | your own open PR (draft or not) starts conflicting with its base branch, even while checks fail or changes are requested |
+| `needs_you` | the card has a new reason to need you (once per reason until the card changes column or stops needing you) |
+| `card_moved` | the card changes column, by any means |
+| `agent_finished` | the card's agent goes idle after a run |
+| `review_requested` | a review card lands in Code Review: imported for a new request while bork runs, or brought back when you're asked again |
+
+Every hook gets `BORK_EVENT`, `BORK_ISSUE_ID`, `BORK_ISSUE_TITLE`, `BORK_PROJECT`, `BORK_PROJECT_ROOT`, `BORK_AGENT_SESSION` (the card's agent session name) and `BORK_COLUMN`, plus `BORK_WORKTREE`, `BORK_BRANCH`, `BORK_PR_NUMBER` and `BORK_PR_URL` when the card has them. `card_moved` adds `BORK_FROM_COLUMN`, `needs_you` adds `BORK_REASON` and `agent_finished` adds `BORK_RUN_SECS`.
+
+`BORK_ISSUE_ID` is the same variable agent sessions get, so `bork` commands in a hook act as the card: `bork integration attach-pr` defaults to it, and `bork issue start` links the new card to it.
+
+To try a hook without waiting for the change, run it by hand for a card. It runs in the foreground with its output shown, prints the variables it got, and looks the card's PR up on GitHub. `--env` adds the variables only the change itself provides:
+
+```bash
+bork hooks fire agent_finished bork-12 --env BORK_RUN_SECS=600
+```
+
+Hooks run in the card's worktree, or the project root when it has none. They only run while the TUI is open, and only for the focused project. Changes made while bork was closed, or while the project was out of focus, are not replayed. Hooks run one at a time on a background thread, so a slow hook delays the ones queued after it; their variables describe the card when the change was seen. Each hook is killed after 60 seconds, and quitting bork kills the running one and drops the rest. Output is discarded; a failed hook is logged to `.bork/errors.log` with the last line it wrote to stderr. A `hooks.*` key that names no event, such as a typo, is noted there too.
 
 ### Backups
 
@@ -581,7 +631,7 @@ The new/edit issue dialog hides the Agent field when only one agent is available
 Cursor notes:
 
 - Requires `cursor-agent` >= 2026.09.02 (`cursor-agent update`). Older builds fail at launch on the flags below.
-- `--trust` is passed in every mode. Each issue gets a fresh worktree, and the first run in an untrusted directory otherwise blocks on Cursor's Workspace Trust prompt.
+- `--trust` is passed in every mode. Issues work in fresh worktrees, and the first run in an untrusted directory otherwise blocks on Cursor's Workspace Trust prompt.
 - Plan runs with `--mode plan`, so it is enforced by Cursor, not just a prompt instruction. Build passes only `--trust`.
 - `-f` is passed only in Yolo. It auto-approves every command, so bork doesn't use it to get past the trust prompt, which would make Build behave like Yolo.
 - Don't put `-c` or `--cloud` in `agent.cursor.args`. Cloud agents run on Cursor's machines, not in the tmux pane, so bork can't see or track the session.
@@ -832,7 +882,7 @@ myproject/                   # Container directory (bork's working directory)
     └── src/
 ```
 
-Each issue gets its own git worktree. Tmux sessions are named `bork-{issue-id}` with a single window running the AI agent.
+Each issue gets its own git worktree once it has code to change (its agent creates it with `bork worktree`). Tmux sessions are named `bork-{issue-id}` with a single window running the AI agent.
 
 ## Built With
 

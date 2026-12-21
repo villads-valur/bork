@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::Duration;
 
 use anyhow::{bail, Context};
 
@@ -11,7 +12,8 @@ use crate::config;
 use crate::external::{git_stdout, run};
 use crate::types::{Column, Issue, IssueKind};
 
-/// Create a git worktree and register it with bork's state.json.
+/// Create a git worktree and register it with bork's state.json, then run
+/// the project's setup script in it.
 pub fn run_worktree(
     issue_id: &str,
     slug: Option<&str>,
@@ -26,6 +28,29 @@ pub fn run_worktree(
         result.worktree_dir, result.branch_name
     );
 
+    run_setup_in_new_worktree(&config, issue_id)
+}
+
+/// A launch runs the setup script for a worktree that exists when the agent
+/// starts. One the running agent creates later gets it here, since no launch
+/// follows.
+fn run_setup_in_new_worktree(config: &config::AppConfig, issue_id: &str) -> anyhow::Result<()> {
+    let state = config::load_state(&config.project_root);
+    let Ok(issue) = crate::ops::find_issue(&state.issues, issue_id) else {
+        return Ok(());
+    };
+    let ran = crate::external::agent::run_setup_if_due(issue, config).map_err(|error| {
+        anyhow::anyhow!(
+            "the worktree was created, but its setup script failed ({error}). \
+             Fix it and run the script yourself, or it runs again when the issue's agent is next launched."
+        )
+    })?;
+    if ran {
+        crate::ops::with_issue(&config.project_root, issue_id, |issue| {
+            issue.setup_ran = true;
+            Ok(())
+        })?;
+    }
     Ok(())
 }
 
@@ -65,21 +90,97 @@ pub fn slugify_title(title: &str) -> String {
 /// Best-effort `git fetch origin` so new branches (and `--base origin/xyz`)
 /// resolve against fresh remote refs. Failure (offline, no remote) is
 /// non-fatal and must never block worktree creation.
-fn fetch_origin(main_dir: &Path) -> bool {
-    git_stdout(main_dir, &["fetch", "origin", "--quiet"]).is_ok()
+fn fetch_origin(main_dir: &Path, project_root: &Path) -> bool {
+    let last_fetch = config::worktree_fetch_marker(project_root);
+    if fetched_recently(&last_fetch) {
+        return true;
+    }
+    let origin_fetched = git_stdout(main_dir, &["fetch", "origin", "--quiet"]).is_ok();
+    // In a fork, main/ tracks another remote than origin. The default start
+    // point is main/'s upstream, so that remote has to be fresh too.
+    let tracked_fetched = match tracked_remote(main_dir) {
+        Some(remote) if remote != "origin" => {
+            git_stdout(main_dir, &["fetch", &remote, "--quiet"]).is_ok()
+        }
+        _ => origin_fetched,
+    };
+    if origin_fetched && tracked_fetched {
+        let _ = std::fs::write(&last_fetch, "");
+    }
+    tracked_fetched
 }
 
-/// Count commits the current branch is behind its upstream. Returns the
-/// upstream name and count, or `None` if there is no upstream or git fails.
-fn commits_behind_upstream(main_dir: &Path) -> Option<(String, u32)> {
+/// The remote main/'s current branch tracks, if any.
+fn tracked_remote(main_dir: &Path) -> Option<String> {
+    let branch = git_stdout(main_dir, &["symbolic-ref", "--short", "HEAD"]).ok()?;
+    git_stdout(
+        main_dir,
+        &["config", "--get", &format!("branch.{branch}.remote")],
+    )
+    .ok()
+    .filter(|remote| !remote.is_empty() && remote != ".")
+}
+
+/// A fetch this recent is fresh enough to branch from.
+const FETCH_FRESH_FOR: Duration = Duration::from_secs(60);
+
+/// Whether `fetch_origin` ran a full fetch within `FETCH_FRESH_FOR`. Callers
+/// queued on the creation lock would otherwise each repeat the fetch the one
+/// ahead just ran. Not git's `FETCH_HEAD`: any fetch writes that, including
+/// the board's fetch of a single branch, which doesn't bring in new branches.
+fn fetched_recently(last_fetch: &Path) -> bool {
+    std::fs::metadata(last_fetch)
+        .and_then(|file| file.modified())
+        .ok()
+        .and_then(|fetched_at| fetched_at.elapsed().ok())
+        .is_some_and(|age| age < FETCH_FRESH_FOR)
+}
+
+/// How far main/'s branch is ahead of and behind its upstream.
+struct UpstreamGap {
+    upstream: String,
+    ahead: u32,
+    behind: u32,
+}
+
+/// `None` if main/'s branch has no upstream or git fails.
+fn upstream_gap(main_dir: &Path) -> Option<UpstreamGap> {
     let upstream = git_stdout(main_dir, &["rev-parse", "--abbrev-ref", "@{upstream}"])
         .ok()
         .filter(|name| !name.is_empty())?;
-    let behind = git_stdout(main_dir, &["rev-list", "HEAD..@{upstream}", "--count"])
-        .ok()?
-        .parse()
-        .ok()?;
-    Some((upstream, behind))
+    let counts = git_stdout(
+        main_dir,
+        &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
+    )
+    .ok()?;
+    let mut counts = counts.split_whitespace().map(str::parse::<u32>);
+    let ahead = counts.next()?.ok()?;
+    let behind = counts.next()?.ok()?;
+    Some(UpstreamGap {
+        upstream,
+        ahead,
+        behind,
+    })
+}
+
+/// The freshly fetched upstream, when main/ is only behind it, so a new
+/// branch doesn't begin on stale code. `None` means start from main/'s HEAD:
+/// no upstream, main/ is up to date, or it holds commits the upstream lacks.
+fn fresh_start_point(main_dir: &Path) -> Option<String> {
+    let gap = upstream_gap(main_dir).filter(|gap| gap.behind > 0)?;
+    if gap.ahead > 0 {
+        println!(
+            "Warning: main has {} commit(s) that {} lacks and is {} behind it. \
+             New branch will be based on the local HEAD.",
+            gap.ahead, gap.upstream, gap.behind
+        );
+        return None;
+    }
+    println!(
+        "main is {} commit(s) behind {}. New branch will be based on {}.",
+        gap.behind, gap.upstream, gap.upstream
+    );
+    Some(gap.upstream)
 }
 
 /// The project's `main/` checkout, or an error saying how to get one. A
@@ -103,6 +204,20 @@ fn require_main_repo(project_root: &Path) -> anyhow::Result<PathBuf> {
     );
 }
 
+/// Git options that write a new worktree's files with one worker per core.
+/// Git checks files out one at a time by default, which takes minutes in a
+/// repo with 100k+ files. A `checkout.workers` the user set is left alone.
+fn parallel_checkout_args(user_set_workers: bool) -> Vec<&'static str> {
+    if user_set_workers {
+        return Vec::new();
+    }
+    vec!["-c", "checkout.workers=0"]
+}
+
+fn user_set_checkout_workers(main_dir: &Path) -> bool {
+    git_stdout(main_dir, &["config", "--get", "checkout.workers"]).is_ok()
+}
+
 pub fn create_worktree_in(
     config: &config::AppConfig,
     issue_id: &str,
@@ -123,6 +238,10 @@ pub fn create_worktree_in(
 
     let main_dir = require_main_repo(&config.project_root)?;
 
+    // One at a time per project: a burst of `bork worktree` calls would
+    // otherwise run that many fetches and many-core checkouts at once.
+    let creation_lock = config::lock_worktree_creation(&config.project_root);
+
     let worktree_dir = match slug {
         Some(s) => format!("{}-{}", issue_id, s),
         None => issue_id.to_string(),
@@ -135,19 +254,17 @@ pub fn create_worktree_in(
     }
 
     // Refresh remote refs before branching so the new worktree isn't based on
-    // a stale view of the remote. Only warn about being behind when branching
-    // off main/'s HEAD (the default); a custom --base picks its own start.
-    if fetch_origin(&main_dir) && base_branch.is_none() {
-        let behind_upstream = commits_behind_upstream(&main_dir).filter(|(_, count)| *count > 0);
-        if let Some((upstream, behind)) = behind_upstream {
-            println!(
-                "Warning: main is {} commit(s) behind {}. \
-                 New branch will be based on the local HEAD. \
-                 Run 'git pull' in main/ to sync first.",
-                behind, upstream
-            );
-        }
-    }
+    // a stale view of the remote.
+    let fetched = fetch_origin(&main_dir, &config.project_root);
+    // The upstream is only where the branch starts, so it isn't tracked: the
+    // branch is pushed under its own name.
+    let start_point: Vec<String> = match base_branch {
+        Some(base) => vec![base.to_string()],
+        None if fetched => fresh_start_point(&main_dir)
+            .map(|upstream| vec!["--no-track".to_string(), upstream])
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
 
     let branch_name = match slug {
         Some(s) => format!("{}/{}", issue_id, s),
@@ -155,13 +272,9 @@ pub fn create_worktree_in(
     };
 
     let worktree_path = format!("../{}", worktree_dir);
-    let mut args = vec!["worktree", "add", &worktree_path, "-b", &branch_name];
-    // When a base branch is given, pass it as the start-point so the new branch
-    // is created from it. Without one, git branches off main/'s current HEAD
-    // (the main/master branch by bork convention).
-    if let Some(base) = base_branch {
-        args.push(base);
-    }
+    let mut args = parallel_checkout_args(user_set_checkout_workers(&main_dir));
+    args.extend(["worktree", "add", &worktree_path, "-b", &branch_name]);
+    args.extend(start_point.iter().map(String::as_str));
 
     // `run::status`, not `git_stdout`: git's own output is shown to the user.
     run::status(
@@ -170,6 +283,7 @@ pub fn create_worktree_in(
             .current_dir(&main_dir),
     )
     .map_err(|error| error.into_anyhow("git worktree add failed"))?;
+    drop(creation_lock);
 
     // On the state as it is now, not the copy loaded before the fetch and
     // `git worktree add`, so writes made meanwhile aren't lost. `find_issue`
@@ -485,7 +599,7 @@ fn delete_tree(path: &Path) -> std::io::Result<()> {
 }
 
 /// The same check `git worktree remove` makes.
-fn uncommitted_changes(worktree_path: &Path) -> Result<bool, String> {
+pub(crate) fn uncommitted_changes(worktree_path: &Path) -> Result<bool, String> {
     git_stdout(
         worktree_path,
         &["status", "--porcelain", "--ignore-submodules=none"],
@@ -572,6 +686,17 @@ mod tests {
             .current_dir(dir)
             .output()
             .unwrap()
+    }
+
+    /// Publish main/'s branch, then add `AHEAD.md` to origin from a second
+    /// clone, so main/ is one commit behind once it fetches.
+    fn put_origin_one_commit_ahead(tmp: &Path, main_dir: &Path) {
+        git_in(main_dir, &["push", "-u", "origin", "HEAD"]);
+        let other = clone_bare_to_other(tmp);
+        fs::write(other.join("AHEAD.md"), "ahead").unwrap();
+        git_in(&other, &["add", "."]);
+        git_in(&other, &["commit", "-m", "ahead of local main"]);
+        git_in(&other, &["push", "origin", "HEAD"]);
     }
 
     /// Clone the test project's bare repo into `{tmp}/other` and return its path.
@@ -818,6 +943,25 @@ mod tests {
     }
 
     #[test]
+    fn a_new_worktree_is_checked_out_in_parallel() {
+        assert_eq!(parallel_checkout_args(false), ["-c", "checkout.workers=0"]);
+    }
+
+    #[test]
+    fn a_checkout_workers_setting_of_the_users_is_kept() {
+        let (tmp, project, cfg) = setup_test_project();
+        let main_dir = project.join("main");
+        git_in(&main_dir, &["config", "checkout.workers", "1"]);
+
+        assert!(user_set_checkout_workers(&main_dir));
+        assert!(parallel_checkout_args(true).is_empty());
+        create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
+        assert!(project.join("bork-1-fix-bug/README.md").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
     fn test_remove_worktree_removes_dir() {
         let (tmp, project, cfg) = setup_test_project();
 
@@ -832,26 +976,174 @@ mod tests {
     }
 
     #[test]
-    fn test_worktree_succeeds_when_main_is_behind_origin() {
+    fn a_new_worktree_starts_from_origin_when_main_is_behind_it() {
         let (tmp, project, cfg) = setup_test_project();
         let main_dir = project.join("main");
 
-        // Publish main's branch, then advance origin from a second clone so
-        // main/ is one commit behind after the fetch.
-        git_in(&main_dir, &["push", "-u", "origin", "HEAD"]);
-        let other = clone_bare_to_other(&tmp);
+        put_origin_one_commit_ahead(&tmp, &main_dir);
+
+        let result = create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None);
+        assert!(result.is_ok(), "create failed: {:?}", result.err());
+        assert!(project.join("bork-1-fix-bug/AHEAD.md").exists());
+        let tracked = git_in(
+            &project.join("bork-1-fix-bug"),
+            &["rev-parse", "--abbrev-ref", "@{upstream}"],
+        );
+        assert!(
+            !tracked.status.success(),
+            "the new branch tracks an upstream"
+        );
+        assert!(!main_dir.join("AHEAD.md").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_new_worktree_in_a_fork_starts_from_the_remote_main_tracks() {
+        let (tmp, project, cfg) = setup_test_project();
+        let main_dir = project.join("main");
+
+        // origin is the fork. main/ tracks a second remote, which moves on.
+        let upstream = tmp.join("upstream.git");
+        git_in(&tmp, &["init", "--bare", upstream.to_str().unwrap()]);
+        git_in(
+            &main_dir,
+            &["remote", "add", "upstream", upstream.to_str().unwrap()],
+        );
+        git_in(&main_dir, &["push", "-u", "upstream", "HEAD"]);
+        let other = tmp.join("other");
+        git_in(
+            &tmp,
+            &["clone", upstream.to_str().unwrap(), other.to_str().unwrap()],
+        );
         fs::write(other.join("AHEAD.md"), "ahead").unwrap();
         git_in(&other, &["add", "."]);
         git_in(&other, &["commit", "-m", "ahead of local main"]);
         git_in(&other, &["push", "origin", "HEAD"]);
 
-        // Behind-state must only warn, never block worktree creation.
-        let result = create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None);
-        assert!(result.is_ok(), "create failed: {:?}", result.err());
-        assert!(project.join("bork-1-fix-bug").exists());
-        // Default base is still local HEAD, not origin: remote-only file absent.
+        create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
+
+        assert!(project.join("bork-1-fix-bug/AHEAD.md").exists());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_fetch_from_the_last_minute_is_not_repeated() {
+        let (tmp, project, cfg) = setup_test_project();
+        let main_dir = project.join("main");
+        git_in(&main_dir, &["push", "-u", "origin", "HEAD"]);
+        create_worktree_in(&cfg, "bork-1", Some("first"), None, None).unwrap();
+
+        // Origin moves on right after that fetch.
+        put_origin_one_commit_ahead(&tmp, &main_dir);
+        create_worktree_in(&cfg, "bork-1", Some("second"), None, None).unwrap();
+        assert!(!project.join("bork-1-second/AHEAD.md").exists());
+
+        // Once the last fetch is over a minute old, the next worktree fetches.
+        let last_fetch = fs::File::options()
+            .write(true)
+            .open(config::worktree_fetch_marker(&project))
+            .unwrap();
+        last_fetch
+            .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
+            .unwrap();
+        create_worktree_in(&cfg, "bork-1", Some("third"), None, None).unwrap();
+        assert!(project.join("bork-1-third/AHEAD.md").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_single_branch_fetch_by_the_board_does_not_count_as_a_recent_fetch() {
+        let (tmp, project, cfg) = setup_test_project();
+        let main_dir = project.join("main");
+        git_in(&main_dir, &["push", "-u", "origin", "HEAD"]);
+
+        let other = clone_bare_to_other(&tmp);
+        git_in(&other, &["checkout", "-b", "feature-remote"]);
+        fs::write(other.join("REMOTE_MARKER.md"), "marker").unwrap();
+        git_in(&other, &["add", "."]);
+        git_in(&other, &["commit", "-m", "remote marker"]);
+        git_in(&other, &["push", "origin", "feature-remote"]);
+
+        // What the board's git poller runs: it updates FETCH_HEAD without
+        // bringing in the new branch.
+        let branch = git_in(&main_dir, &["symbolic-ref", "--short", "HEAD"]);
+        let branch = String::from_utf8_lossy(&branch.stdout).trim().to_string();
+        git_in(&main_dir, &["fetch", "--quiet", "origin", &branch]);
+
+        create_worktree_in(
+            &cfg,
+            "bork-1",
+            Some("fix-bug"),
+            None,
+            Some("origin/feature-remote"),
+        )
+        .unwrap();
+        assert!(project.join("bork-1-fix-bug/REMOTE_MARKER.md").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_new_worktree_keeps_commits_main_has_not_pushed() {
+        let (tmp, project, cfg) = setup_test_project();
+        let main_dir = project.join("main");
+
+        put_origin_one_commit_ahead(&tmp, &main_dir);
+        fs::write(main_dir.join("LOCAL.md"), "local").unwrap();
+        git_in(&main_dir, &["add", "."]);
+        git_in(&main_dir, &["commit", "-m", "not pushed"]);
+
+        create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
+
+        assert!(project.join("bork-1-fix-bug/LOCAL.md").exists());
         assert!(!project.join("bork-1-fix-bug/AHEAD.md").exists());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn bork_worktree_runs_the_setup_script_once_in_the_new_worktree() {
+        let (tmp, project, mut cfg) = setup_test_project();
+        cfg.setup_script = Some("echo ran >> .setup-log".to_string());
+        create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
+
+        run_setup_in_new_worktree(&cfg, "bork-1").unwrap();
+
+        let log = fs::read_to_string(project.join("bork-1-fix-bug/.setup-log")).unwrap();
+        assert_eq!(log, "ran\n");
+        let state = config::load_state(&project);
+        assert!(state.issues[0].setup_ran);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_failing_setup_script_is_reported_and_left_due() {
+        let (tmp, project, mut cfg) = setup_test_project();
+        cfg.setup_script = Some("exit 7".to_string());
+        create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
+
+        let err = run_setup_in_new_worktree(&cfg, "bork-1")
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("was created"), "{err}");
+        assert!(err.contains("status 7"), "{err}");
+        assert!(!config::load_state(&project).issues[0].setup_ran);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_worktree_without_a_setup_script_is_not_marked_set_up() {
+        let (tmp, project, cfg) = setup_test_project();
+        create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
+
+        run_setup_in_new_worktree(&cfg, "bork-1").unwrap();
+
+        assert!(!config::load_state(&project).issues[0].setup_ran);
         let _ = fs::remove_dir_all(&tmp);
     }
 

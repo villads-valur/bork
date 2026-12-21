@@ -470,6 +470,10 @@ pub fn update_issue(
     issue_id: &str,
     opts: UpdateOptions,
 ) -> anyhow::Result<Issue> {
+    // git runs before the state lock is taken. Only becoming an orchestrator
+    // asks whether the worktree is still in use.
+    let worktree_clean =
+        opts.kind == Some(IssueKind::Orchestrator) && worktree_is_clean(project_root, issue_id);
     with_issue(project_root, issue_id, |issue| {
         if let Some(title) = opts.title {
             issue.title = title;
@@ -501,11 +505,11 @@ pub fn update_issue(
                 issue.prompt = Some(prompt);
             }
         }
+        // Keeps the session: `tell_agent_of_kind_change` briefs the agent.
         if let Some(kind) = opts.kind {
-            session_stale |= issue.set_kind(kind);
+            let _ = issue.set_kind(kind, worktree_clean);
         }
-        // After the agent and kind changes, so `--agent X --session S` attaches to
-        // X, and a kind change that clears the sessions doesn't drop S.
+        // After the agent change, so `--agent X --session S` attaches to X.
         if let Some(session_id) = opts.session {
             session_stale |= attach_session(issue, session_id, |agent, sid| {
                 agent::provider(agent).has_session(project_root, sid)
@@ -513,9 +517,8 @@ pub fn update_issue(
         }
 
         if session_stale {
-            // Kill any live session so it isn't re-attached with the old kind's
-            // prompt and cwd, the old agent's process, or a conversation other
-            // than the attached session. A failed cleanup aborts here, before
+            // Kill any live session so it isn't re-attached with the old agent's
+            // process, or a conversation other than the attached session. A failed cleanup aborts here, before
             // the state is saved, so it cannot leave an untracked old agent
             // running against saved changes. Only this update knows the
             // session is stale, so the kill has to hold the state lock.
@@ -524,6 +527,37 @@ pub fn update_issue(
         }
 
         Ok(issue.clone())
+    })
+}
+
+/// Whether the issue's worktree has no uncommitted changes. One that can't be
+/// checked counts as in use, so a kind change keeps it linked.
+fn worktree_is_clean(project_root: &Path, issue_id: &str) -> bool {
+    let state = config::load_state(project_root);
+    let Ok(issue) = find_issue(&state.issues, issue_id) else {
+        return false;
+    };
+    let Some(worktree) = issue.worktree.as_deref() else {
+        return true;
+    };
+    matches!(
+        crate::worktree::uncommitted_changes(&project_root.join(worktree)),
+        Ok(false)
+    )
+}
+
+/// After a kind change that crossed the orchestrator boundary: tell the
+/// issue's live session about its new role. Returns `false` when nothing is
+/// running; the issue then stays marked and its next launch resumes with
+/// the brief.
+pub fn tell_agent_of_kind_change(project_root: &Path, issue: &Issue) -> anyhow::Result<bool> {
+    let config = config::load_config_from(project_root);
+    if !agent::deliver_kind_brief(issue, &config)? {
+        return Ok(false);
+    }
+    with_issue(project_root, &issue.id, |stored| {
+        stored.kind_brief_pending = false;
+        Ok(true)
     })
 }
 
@@ -906,7 +940,9 @@ pub fn attach_linear(
 
 pub fn attach_pr(project_root: &Path, issue_id: &str, pr_number: u32) -> anyhow::Result<Issue> {
     with_issue(project_root, issue_id, |issue| {
-        if issue.kind == IssueKind::Orchestrator {
+        // An orchestrator converted with work left in its worktree keeps it,
+        // and that work can still end in a PR.
+        if issue.kind == IssueKind::Orchestrator && issue.worktree.is_none() {
             anyhow::bail!(
                 "Cannot attach a PR to '{}': orchestrator issues have no PR links",
                 issue.id
@@ -1704,7 +1740,7 @@ mod tests {
     }
 
     #[test]
-    fn update_kind_to_orchestrator_clears_stale_state() {
+    fn update_kind_to_orchestrator_keeps_the_session_and_unfinished_work() {
         let dir = setup_project();
         let root = dir.path();
 
@@ -1753,9 +1789,11 @@ mod tests {
         .unwrap();
 
         assert_eq!(updated.kind, IssueKind::Orchestrator);
-        assert!(updated.worktree.is_none());
-        assert!(updated.sessions.is_empty());
-        assert!(updated.github_pr_links.is_empty());
+        assert_eq!(updated.current_session_id(), Some("ses_abc"));
+        assert!(updated.kind_brief_pending);
+        // The PR means the worktree is still in use.
+        assert_eq!(updated.worktree.as_deref(), Some("test-1-convert-me"));
+        assert_eq!(updated.github_pr_links.len(), 1);
     }
 
     fn create_claude_with_model(root: &Path) -> Issue {
@@ -2323,6 +2361,31 @@ mod tests {
         );
         // The new agent has no session yet, so the next launch starts fresh.
         assert_eq!(updated.current_session_id(), None);
+    }
+
+    #[test]
+    fn attach_pr_accepts_an_orchestrator_that_kept_its_worktree() {
+        let dir = setup_project();
+        let root = dir.path();
+        create_issue(
+            root,
+            CreateOptions {
+                title: "Converted".into(),
+                column: None,
+                agent_kind: None,
+                agent_mode: None,
+                prompt: None,
+                model: None,
+                kind: Some(IssueKind::Orchestrator),
+            },
+        )
+        .unwrap();
+        let mut state = config::load_state(root);
+        state.issues[0].worktree = Some("test-1-converted".into());
+        config::save_state(&state, root).unwrap();
+
+        let issue = attach_pr(root, "test-1", 42).unwrap();
+        assert_eq!(issue.pr_numbers(), vec![42]);
     }
 
     #[test]

@@ -29,6 +29,36 @@ pub fn truncate(s: &str, max: usize) -> String {
     shortened
 }
 
+/// Keep the spans that fit in `max_width` columns, cutting the first one
+/// that doesn't when enough of it would still read, and dropping the rest.
+pub fn fit_spans(spans: Vec<Span<'static>>, max_width: usize) -> Vec<Span<'static>> {
+    let mut fitted = Vec::with_capacity(spans.len());
+    let mut used = 0;
+    for span in spans {
+        let width = span.width();
+        if used + width <= max_width {
+            used += width;
+            fitted.push(span);
+            continue;
+        }
+        let room = max_width - used;
+        if room >= 4 {
+            let text = truncate(&span.content, room);
+            fitted.push(Span::styled(text, span.style));
+        }
+        break;
+    }
+    fitted
+}
+
+/// A border label with a blank on each side, so it doesn't run into the
+/// border's line.
+pub fn padded(mut spans: Vec<Span<'static>>) -> Vec<Span<'static>> {
+    spans.insert(0, Span::raw(" "));
+    spans.push(Span::raw(" "));
+    spans
+}
+
 // All colors use ANSI 16 palette so they adapt to the user's terminal theme.
 // Never use Color::Rgb or Color::Indexed(16+) here.
 pub const ACCENT: Color = Color::Cyan;
@@ -81,9 +111,10 @@ pub fn search_highlight_style() -> Style {
     Style::default().fg(Color::Yellow)
 }
 
-/// Badge for a card that needs its owner: glyph and label, colour.
-pub fn attention_badge(attention: Attention) -> (&'static str, Color) {
-    match attention {
+/// Badge for a card that needs its owner: glyph and label, colour. `None`
+/// for a waiting agent, whose status already says what it waits for.
+pub fn attention_badge(attention: Attention) -> Option<(&'static str, Color)> {
+    Some(match attention {
         Attention::ReadyToMerge => ("\u{2713} merge", Color::Green),
         Attention::ChecksFailing => ("\u{2717} CI", Color::Red),
         Attention::ChangesRequested => ("\u{21a9} review", Color::Red),
@@ -95,10 +126,9 @@ pub fn attention_badge(attention: Attention) -> (&'static str, Color) {
         Attention::Queue(MergeQueueState::Testing) => ("\u{29d6} testing", Color::Blue),
         Attention::Queue(MergeQueueState::Failed) => ("\u{2717} queue failed", Color::Red),
         Attention::Queue(MergeQueueState::Cancelled) => ("\u{29d6} dequeued", Color::Yellow),
-        Attention::AgentQuestion => ("? question", Color::Yellow),
-        Attention::AgentApproval => ("\u{2691} approve", Color::Yellow),
+        Attention::AgentQuestion | Attention::AgentApproval => return None,
         Attention::AgentError => ("\u{2691} agent error", Color::Red),
-    }
+    })
 }
 
 pub fn agent_status_color(status: &AgentStatus) -> Color {
@@ -205,7 +235,7 @@ mod tests {
             MergeQueueState::Cancelled,
         ]
         .into_iter()
-        .map(|state| attention_badge(Attention::Queue(state)).0)
+        .map(|state| attention_badge(Attention::Queue(state)).unwrap().0)
         .collect();
         assert_eq!(labels.len(), 4);
     }

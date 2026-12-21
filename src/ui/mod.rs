@@ -1,5 +1,6 @@
 pub mod board;
 pub mod card;
+pub mod card_facts;
 pub mod debug_inspector;
 pub mod dialog;
 pub mod help;
@@ -11,6 +12,7 @@ pub mod sidebar;
 pub mod stack_details;
 pub mod status_bar;
 pub mod styles;
+pub mod theme;
 
 use ratatui::layout::{Constraint, Layout};
 use ratatui::Frame;

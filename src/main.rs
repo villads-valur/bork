@@ -6,6 +6,7 @@ mod clock;
 mod config;
 mod dialog_state;
 mod error;
+mod event_hooks;
 mod external;
 mod github_poll;
 mod global_config;
@@ -61,7 +62,10 @@ use crossterm::{
         disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, SetTitle,
     },
 };
-use ratatui::{backend::CrosstermBackend, Terminal};
+use ratatui::{
+    backend::{Backend, CrosstermBackend},
+    Terminal,
+};
 
 use app::{App, Project, ProjectId};
 use global_config::ReloadResult;
@@ -537,6 +541,7 @@ fn spawn_pr_poll_worker(
 
         if !agent_config::command_exists("gh") {
             cache.result.gh_missing = true;
+            cache.result.fresh = true;
             outbox.send(cache.result.clone());
         } else if !outbox.closed() {
             cache.result.gh_missing = false;
@@ -575,6 +580,11 @@ fn spawn_pr_poll_worker(
                     }
                 },
             );
+            let failed = cache.result.error.is_some() || cache.cooling_down(clock::unix_now());
+            if !cache.result.fresh && !failed && !outbox.closed() {
+                cache.result.fresh = true;
+                outbox.send(cache.snapshot(&snapshot));
+            }
         }
 
         interval
@@ -594,11 +604,13 @@ fn agents_start_here() -> String {
 Start here (for AI agents):
   bork issue list                List the kanban board (use --json to parse)
   bork issue create \"<title>\"    Add an issue to the board
-  bork issue start \"<title>\"     Create issue + worktree + agent in one step
-                                 (--no-worktree to skip it, --base <branch> to
-                                  pick the worktree's base; defaults to main)
-  bork worktree <id> <slug>      Create the git worktree for an issue
-                                 (--base <branch> to pick its base branch)
+  bork issue start \"<title>\"     Create issue + agent in one step. The agent
+                                 creates its worktree when it has code to change
+                                 (--worktree to create it up front, --base
+                                  <branch> to also pick its base)
+  bork worktree <id> <slug>      Create the git worktree for an issue and run
+                                 its setup script (--base <branch> to pick its
+                                 base branch)
   bork issue archive <id>        Kill session + teardown + remove worktree
                                  (--force to discard uncommitted changes)
   bork integration attach-pr <pr>
@@ -713,6 +725,12 @@ enum Command {
     Issue {
         #[command(subcommand)]
         command: IssueCommand,
+    },
+
+    /// Event hooks from the `[hooks]` config section
+    Hooks {
+        #[command(subcommand)]
+        command: HooksCommand,
     },
 
     /// Manage integrations (Linear, GitHub PRs)
@@ -905,7 +923,7 @@ enum IssueCommand {
         kind: Option<IssueKind>,
     },
 
-    /// Create an issue, create a worktree, and start its agent session
+    /// Create an issue and start its agent session
     Start {
         /// Issue title
         title: String,
@@ -927,15 +945,23 @@ enum IssueCommand {
         #[arg(long)]
         model: Option<String>,
 
-        /// Branch/worktree slug. Defaults to a slug generated from the title.
+        /// Create the issue's git worktree before launching the agent.
+        /// Without it the agent starts with none and creates one with
+        /// `bork worktree` when it has code to change.
+        #[arg(long)]
+        worktree: bool,
+
+        /// Branch/worktree slug, generated from the title by default.
+        /// Implies --worktree.
         #[arg(long)]
         slug: Option<String>,
 
-        /// Skip creating a git worktree before launching the agent
-        #[arg(long)]
+        /// No longer needed: starting without a worktree is the default
+        #[arg(long, hide = true, conflicts_with_all = ["worktree", "slug", "base"])]
         no_worktree: bool,
 
-        /// Branch to base the new worktree on (defaults to main/master)
+        /// Branch to base the worktree on (defaults to main/master).
+        /// Implies --worktree.
         #[arg(long)]
         base: Option<String>,
 
@@ -1185,6 +1211,9 @@ fn main() -> anyhow::Result<()> {
         ),
         Some(Command::Project { command }) => run_project_command(command),
         Some(Command::Issue { command }) => run_issue_command(command),
+        Some(Command::Hooks {
+            command: HooksCommand::Fire { event, id, env },
+        }) => event_hooks::fire_by_hand(&config::find_project_root(), event, &id, &env),
         Some(Command::Integration { command }) => run_integration_command(command),
         Some(Command::Config { command }) => run_config_command(command),
         Some(Command::Update { check }) => {
@@ -1629,6 +1658,23 @@ fn require_config_key(name: &str) -> anyhow::Result<&'static config::ConfigKey> 
     })
 }
 
+#[derive(Subcommand)]
+enum HooksCommand {
+    /// Run an event's hook for a card now, with the variables bork gives it
+    Fire {
+        /// Event to run the hook for
+        #[arg(value_enum, ignore_case = true)]
+        event: event_hooks::HookEvent,
+
+        /// Card to run it for (e.g. bork-3)
+        id: String,
+
+        /// Extra variable for the hook, e.g. --env BORK_RUN_SECS=600 (repeatable)
+        #[arg(long = "env", value_name = "KEY=VALUE")]
+        env: Vec<String>,
+    },
+}
+
 /// Purge deleted issues past `keep_deleted_days`. Best effort: a failure is a
 /// warning, since the command the user ran already succeeded.
 fn purge_expired_deleted(project_root: &Path) {
@@ -1717,8 +1763,9 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
             agent,
             mode,
             model,
+            worktree,
             slug,
-            no_worktree,
+            no_worktree: _,
             base,
             project,
             link,
@@ -1733,8 +1780,8 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
                     agent_kind: agent,
                     agent_mode: mode,
                     model,
+                    with_worktree: wants_worktree(worktree, slug.as_deref(), base.as_deref()),
                     slug,
-                    no_worktree,
                     base_branch: base,
                     link,
                     linear,
@@ -1763,6 +1810,7 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
             session,
         } => {
             let attaching = session.is_some();
+            let kind_given = kind.is_some();
             let issue = ops::update_issue(
                 &project_root,
                 &id,
@@ -1783,6 +1831,17 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
                     "Attached {} session {sid}; the next launch resumes it",
                     issue.agent_kind
                 );
+            }
+            if kind_given && issue.kind_brief_pending {
+                match ops::tell_agent_of_kind_change(&project_root, &issue) {
+                    Ok(true) => println!("Told the running agent about its new role"),
+                    Ok(false) => {
+                        println!("The agent is told about its new role on its next launch")
+                    }
+                    Err(e) => eprintln!(
+                        "warning: could not tell the running agent about its new role: {e}"
+                    ),
+                }
             }
             Ok(())
         }
@@ -1921,7 +1980,9 @@ struct StartIssueOptions {
     agent_mode: Option<AgentMode>,
     model: Option<String>,
     slug: Option<String>,
-    no_worktree: bool,
+    /// Create the worktree before the launch, instead of leaving it to the
+    /// agent.
+    with_worktree: bool,
     base_branch: Option<String>,
     /// Explicit issue id to link the new issue to. Falls back to `BORK_ISSUE_ID`
     /// (the spawning agent's issue) when None.
@@ -1936,6 +1997,14 @@ struct StartIssueReport {
     worktree_dir: Option<String>,
     session_name: String,
     linked_to: Option<String>,
+}
+
+/// Whether `bork issue start` creates the worktree itself. By default it
+/// doesn't: many issues only read code, and the checkout of a large repo
+/// holds up whoever is starting the issue. Naming a slug or a base branch
+/// only makes sense for a worktree, so either asks for one.
+fn wants_worktree(worktree: bool, slug: Option<&str>, base: Option<&str>) -> bool {
+    worktree || slug.is_some() || base.is_some()
 }
 
 fn resolve_start_project_root(project: Option<&str>) -> anyhow::Result<PathBuf> {
@@ -1996,7 +2065,7 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
         issue = ops::attach_linear(project_root, &issue.id, linear_link(identifier))?;
     }
 
-    let worktree_dir = if opts.no_worktree {
+    let worktree_dir = if !opts.with_worktree {
         None
     } else {
         let slug = opts
@@ -2803,6 +2872,17 @@ fn record_ui_panic(project_root: &Path, wrapper_error_path: Option<&Path>, messa
     config::append_error_log(project_root, &[line]);
 }
 
+fn record_board_exit_error(project_root: &Path, error: &anyhow::Error) {
+    let message = format!("{error:#}").replace('\n', " ");
+    config::append_error_log(project_root, &[format!("bork exited: {message}")]);
+}
+
+/// Not `Terminal::clear`: that waits 2 seconds for the terminal to report
+/// its cursor, and no reply is an error that ends the board.
+fn repaint_from_scratch<B: Backend>(terminal: &mut Terminal<B>) -> Result<(), B::Error> {
+    terminal.resize(terminal.size()?.into())
+}
+
 fn report_worker_panics(app: &mut App) -> bool {
     let panics = std::mem::take(
         &mut *WORKER_PANICS
@@ -2918,7 +2998,8 @@ fn run_board(config: config::AppConfig, state: config::AppState) -> anyhow::Resu
 
     // --- Panic hook ---
     let panic_lock_root = lock_root.clone();
-    let panic_project_root = config.project_root.clone();
+    let startup_project_root = config.project_root.clone();
+    let panic_project_root = startup_project_root.clone();
     let wrapper_error_path = (external::mux::backend() == external::mux::Backend::Tmux
         && external::tmux::runs_in_wrapper_session())
     .then(wrapper_exit_error_path);
@@ -2940,6 +3021,13 @@ fn run_board(config: config::AppConfig, state: config::AppState) -> anyhow::Resu
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new(config, state);
+    // Unset or unknown means the default look, as with `multiplexer`.
+    if let Some(theme) = config::theme_setting()
+        .as_deref()
+        .and_then(ui::theme::by_name)
+    {
+        app.theme = theme;
+    }
 
     // One-time warning if user still has the legacy agents.toml lying around.
     agent_config::warn_if_legacy_agents_file();
@@ -2953,6 +3041,9 @@ fn run_board(config: config::AppConfig, state: config::AppState) -> anyhow::Resu
     let mut tui = Tui::start(app, terminal, &lock_root);
     tui.run();
     let result = tui.shut_down();
+    if let Err(error) = &result {
+        record_board_exit_error(&startup_project_root, error);
+    }
 
     // Back to the normal screen before an error is printed.
     drop(session);
@@ -3016,6 +3107,8 @@ struct Tui {
     watched: WatchedFiles,
     /// Only a board running inside Rex has a Rex sidebar and tab to sync.
     rex_sync: Option<rex_sync::RexSync>,
+    /// Runs the `[hooks]` commands for card changes, one at a time.
+    hook_runner: event_hooks::HookRunner,
     /// A terminal error. It leaves through `shut_down`, like a quit.
     fatal: Option<anyhow::Error>,
 }
@@ -3057,6 +3150,7 @@ impl Tui {
             rex_sync: (external::mux::backend() == external::mux::Backend::Rex
                 && external::rex::current_block().is_some())
             .then(rex_sync::RexSync::default),
+            hook_runner: event_hooks::HookRunner::spawn(),
             fatal: None,
         }
     }
@@ -3259,6 +3353,9 @@ impl Tui {
         app.show_message(result.message, result.message_kind);
         if let Some(reset) = result.session_reset {
             handler::finish_session_reset(app, reset);
+        }
+        if let Some(key) = &result.kind_brief_delivered {
+            handler::finish_kind_brief(app, key);
         }
 
         if let Some((project_id, outcome)) = result.prune_outcome {
@@ -3595,6 +3692,7 @@ impl Tui {
         self.state_poll_counter += 1;
         if self.state_poll_counter >= STATE_POLL_TICKS {
             self.state_poll_counter = 0;
+            self.queue_due_hooks();
             self.poll_watched_files();
             self.poll_project_files();
         }
@@ -3602,6 +3700,14 @@ impl Tui {
         self.hint_at_prune();
 
         self.needs_redraw |= self.app.clear_expired_message();
+    }
+
+    /// Hands the `[hooks]` runs the focused board's changes call for to the
+    /// hook thread.
+    fn queue_due_hooks(&mut self) {
+        for run in event_hooks::due_runs(&mut self.app, clock::unix_now()) {
+            self.hook_runner.queue(run);
+        }
     }
 
     /// A hint when a project has a lot of worktrees on disk and hasn't been
@@ -3712,6 +3818,7 @@ impl Tui {
             SESSION_RESET_QUIT_WAIT,
         );
         finish_backup_before_quit(&mut self.terminal, &mut self.app);
+        self.hook_runner.stop();
         let saved = flush_before_exit(&mut self.app);
         external::rex::stop_watching_sessions();
         exit_report(self.fatal.take(), dropped_edits, saved)
@@ -3887,7 +3994,7 @@ fn show_agent_session(
         SetTitle(format!("bork: {}", display_name))
     )?;
     push_kitty_flags(terminal.backend_mut());
-    terminal.clear()?;
+    repaint_from_scratch(terminal)?;
 
     Ok(())
 }
@@ -3947,7 +4054,7 @@ fn open_external_editor(
         SetTitle(format!("bork: {}", display_name))
     )?;
     push_kitty_flags(terminal.backend_mut());
-    terminal.clear()?;
+    repaint_from_scratch(terminal)?;
 
     let result = match edited {
         Ok(()) => fs::read_to_string(&temp_path).ok(),
@@ -4064,6 +4171,57 @@ mod tests {
         assert_eq!(column, Some(Column::CodeReview));
         assert_eq!(mode, Some(AgentMode::Yolo));
         assert_eq!(kind, Some(IssueKind::Orchestrator));
+    }
+
+    fn parse_start(args: &[&str]) -> Result<Cli, clap::Error> {
+        parse_cli(&[&["issue", "start", "Title"], args].concat())
+    }
+
+    fn start_creates_worktree(args: &[&str]) -> bool {
+        let Some(Command::Issue {
+            command:
+                IssueCommand::Start {
+                    worktree,
+                    slug,
+                    base,
+                    ..
+                },
+        }) = parse_start(args).unwrap().command
+        else {
+            panic!("expected `issue start`");
+        };
+        wants_worktree(worktree, slug.as_deref(), base.as_deref())
+    }
+
+    #[test]
+    fn issue_start_leaves_the_worktree_to_the_agent_unless_asked() {
+        assert!(!start_creates_worktree(&[]));
+        assert!(!start_creates_worktree(&["--prompt", "Look into it"]));
+        assert!(start_creates_worktree(&["--worktree"]));
+        assert!(start_creates_worktree(&["--slug", "fix-bug"]));
+        assert!(start_creates_worktree(&["--base", "origin/release"]));
+    }
+
+    #[test]
+    fn issue_start_still_takes_the_old_no_worktree_flag() {
+        assert!(!start_creates_worktree(&["--no-worktree"]));
+        for asks in [&["--worktree"][..], &["--slug", "x"], &["--base", "main"]] {
+            let args = [&["--no-worktree"], asks].concat();
+            assert!(parse_start(&args).is_err(), "{asks:?} was accepted");
+        }
+    }
+
+    #[test]
+    fn hooks_fire_takes_any_event_by_name() {
+        let cli = parse_cli(&["hooks", "fire", "PR_Conflicting", "bork-1"]).unwrap();
+        let Some(Command::Hooks {
+            command: HooksCommand::Fire { event, .. },
+        }) = cli.command
+        else {
+            panic!("expected `hooks fire`");
+        };
+        assert_eq!(event, event_hooks::HookEvent::PrConflicting);
+        assert!(parse_cli(&["hooks", "fire", "pr_closed", "bork-1"]).is_err());
     }
 
     #[test]
@@ -4828,6 +4986,106 @@ mod tests {
             error.contains("bork crashed: panicked at src/ui/card.rs:1:1"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn the_error_a_board_exits_with_is_logged() {
+        let dir = tempfile::TempDir::new().unwrap();
+        fs::create_dir(dir.path().join(".bork")).unwrap();
+
+        record_board_exit_error(
+            dir.path(),
+            &anyhow::anyhow!("The cursor position could not be read\nCouldn't save the board"),
+        );
+
+        let log = fs::read_to_string(config::error_log_path(dir.path())).unwrap();
+        assert!(
+            log.contains(
+                "bork exited: The cursor position could not be read Couldn't save the board\n"
+            ),
+            "{log}"
+        );
+    }
+
+    use ratatui::{
+        backend::{ClearType, TestBackend, WindowSize},
+        buffer::Cell,
+        layout::{Position, Size},
+    };
+
+    struct NoCursorReply(TestBackend);
+
+    fn infallible<T>(result: Result<T, std::convert::Infallible>) -> io::Result<T> {
+        result.map_err(|never| match never {})
+    }
+
+    impl Backend for NoCursorReply {
+        type Error = io::Error;
+
+        fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            infallible(self.0.draw(content))
+        }
+
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn show_cursor(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn get_cursor_position(&mut self) -> io::Result<Position> {
+            Err(io::Error::other(
+                "The cursor position could not be read within a normal duration",
+            ))
+        }
+
+        fn set_cursor_position<P: Into<Position>>(&mut self, _position: P) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn clear(&mut self) -> io::Result<()> {
+            infallible(self.0.clear())
+        }
+
+        fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+            infallible(self.0.clear_region(clear_type))
+        }
+
+        fn size(&self) -> io::Result<Size> {
+            infallible(self.0.size())
+        }
+
+        fn window_size(&mut self) -> io::Result<WindowSize> {
+            infallible(self.0.window_size())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn repainting_works_on_a_terminal_that_never_reports_its_cursor() {
+        let mut terminal = Terminal::new(NoCursorReply(TestBackend::new(12, 1))).unwrap();
+        let draw_board = |terminal: &mut Terminal<NoCursorReply>| {
+            terminal
+                .draw(|frame| frame.render_widget("board", frame.area()))
+                .unwrap();
+        };
+        draw_board(&mut terminal);
+        let popup_draws_over_the_board = |terminal: &mut Terminal<NoCursorReply>| {
+            terminal.backend_mut().0.clear().unwrap();
+        };
+        popup_draws_over_the_board(&mut terminal);
+
+        repaint_from_scratch(&mut terminal).unwrap();
+        draw_board(&mut terminal);
+
+        terminal.backend().0.assert_buffer_lines(["board       "]);
     }
 
     #[test]

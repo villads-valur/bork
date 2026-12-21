@@ -4,10 +4,10 @@ use std::fmt;
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 
-/// Parse the CLI name of a `ValueEnum` (`Column`, `AgentMode`, `IssueKind`)
-/// outside a clap flag, e.g. a config value or a positional argument. Takes
-/// the same names and aliases as the flags, ignoring case and surrounding
-/// whitespace. The error lists the accepted names.
+/// Parse the CLI name of a `ValueEnum` (`Column`, `AgentMode`, `IssueKind`,
+/// `HookEvent`) outside a clap flag, e.g. a config value or a positional
+/// argument. Takes the same names and aliases as the flags, ignoring case and
+/// surrounding whitespace. The error lists the accepted names.
 pub fn parse_value_enum<T: ValueEnum>(value: &str) -> Result<T, String> {
     T::from_str(value.trim(), true).map_err(|_| {
         let names: Vec<String> = T::value_variants()
@@ -285,7 +285,8 @@ pub struct AgentStatusInfo {
     /// approved. One line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
-    /// One line of the message that ended the agent's last turn.
+    /// The last question in the message that ended the agent's last turn.
+    /// Hooks before the card redesign stored its first line instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
     /// When that turn ended, in milliseconds like `updated_at`.
@@ -445,6 +446,13 @@ pub struct Issue {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub parked_after_pr_close: bool,
 
+    /// The kind crossed the orchestrator boundary and the agent's conversation
+    /// was kept, but the agent hasn't been told about its new role yet (see
+    /// `agent::deliver_kind_brief`). Set by `set_kind`; cleared once a live
+    /// session was told, or by the next launch, which resumes with the brief.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub kind_brief_pending: bool,
+
     // --- Legacy singular fields (read-only, for migration from old state.json) ---
     #[serde(default, skip_serializing)]
     pub session_id: Option<String>,
@@ -521,6 +529,7 @@ impl Issue {
             linear_title: None,
             linked_issues: Vec::new(),
             parked_after_pr_close: false,
+            kind_brief_pending: false,
             rolled_up: false,
             session_id: None,
             linear_id: None,
@@ -637,9 +646,9 @@ impl Issue {
         previous.as_deref() != self.current_session_id()
     }
 
-    /// Whether a landed launch result's detected session id still applies to
-    /// this issue. A kind change while detection was polling means `set_kind`
-    /// invalidated everything the launch produced; an agent change means the
+    /// Whether a landed launch result still applies to this issue. A kind
+    /// change while the launch ran means the agent started with the old
+    /// kind's prompt and still needs the brief; an agent change means the
     /// switch's kill may have landed mid-detection, making the id suspect.
     pub fn accepts_launch_result(
         &self,
@@ -649,9 +658,11 @@ impl Issue {
         self.kind == launched_kind && self.agent_kind == launched_agent
     }
 
-    /// Store what a launch produced. A kind change during the launch detached
-    /// all of it (see `accepts_launch_result`); `setup_ran` ignores agent
-    /// changes since the setup script is agent-independent.
+    /// Store what a launch produced, unless the kind or agent changed while it
+    /// ran (see `accepts_launch_result`); `setup_ran` ignores agent changes
+    /// since the setup script is agent-independent. The launch started the
+    /// agent in its current role or resumed it with the brief, so none is
+    /// owed any more.
     pub fn record_launch(
         &mut self,
         launched_kind: IssueKind,
@@ -662,9 +673,11 @@ impl Issue {
         if setup_ran && self.kind == launched_kind {
             self.setup_ran = true;
         }
-        if let Some(sid) =
-            session_id.filter(|_| self.accepts_launch_result(launched_kind, launched_agent))
-        {
+        if !self.accepts_launch_result(launched_kind, launched_agent) {
+            return;
+        }
+        self.kind_brief_pending = false;
+        if let Some(sid) = session_id {
             self.sessions.insert(launched_agent, sid);
         }
     }
@@ -738,28 +751,28 @@ impl Issue {
     }
 
     /// Change the issue kind, clearing state the new kind invalidates.
-    /// Crossing the orchestrator boundary drops all agent sessions (resuming
-    /// any of them would skip the new kind's prompt); becoming an orchestrator
-    /// also drops the worktree and PR links since orchestrators run at the
-    /// project root and have no PR of their own; leaving it drops Linear
-    /// project links, which only orchestrators carry.
+    /// Crossing the orchestrator boundary keeps the agent sessions, so the
+    /// same conversation goes on in its new role, and marks the issue as
+    /// owing its agent a brief about that role (`kind_brief_pending`).
+    /// Becoming an orchestrator unlinks a worktree nothing is left in
+    /// (`worktree_clean`: no uncommitted changes, and the card has no PR);
+    /// one with work in it stays with its PR links. Leaving the kind drops
+    /// Linear project links and the roll-up, which only orchestrators carry.
     ///
     /// Returns `true` when the orchestrator boundary was crossed. Callers
-    /// should then kill any live tmux session, since re-attaching it would
-    /// silently resume the old agent with the previous kind's prompt.
+    /// should then tell a live session (`agent::deliver_kind_brief`).
     #[must_use]
-    pub fn set_kind(&mut self, kind: IssueKind) -> bool {
-        let resets_session = self.kind_change_resets_session(kind);
+    pub fn set_kind(&mut self, kind: IssueKind, worktree_clean: bool) -> bool {
+        let crossed = self.crosses_orchestrator_boundary(kind);
         self.kind = kind;
-        if !resets_session {
+        if !crossed {
             return false;
         }
-        self.sessions.clear();
+        self.kind_brief_pending = true;
         if kind == IssueKind::Orchestrator {
-            self.worktree = None;
-            self.github_pr_links.clear();
-            self.github_stack = None;
-            self.stack_review_import = None;
+            if worktree_clean && !self.has_pr() {
+                self.worktree = None;
+            }
         } else {
             self.linear_projects.clear();
             self.rolled_up = false;
@@ -782,11 +795,9 @@ impl Issue {
     }
 
     /// Whether changing to `kind` crosses the orchestrator boundary, i.e. the
-    /// issue's live session must be killed before committing the change (a
-    /// re-attached session would resume the old agent with the previous
-    /// kind's prompt and cwd). Single owner of the rule `set_kind` and its
-    /// callers act on.
-    pub fn kind_change_resets_session(&self, kind: IssueKind) -> bool {
+    /// agent's role changes and it has to be told. Single owner of the rule
+    /// `set_kind` and its callers act on.
+    pub fn crosses_orchestrator_boundary(&self, kind: IssueKind) -> bool {
         (self.kind == IssueKind::Orchestrator) != (kind == IssueKind::Orchestrator)
     }
 
@@ -1229,20 +1240,44 @@ mod tests {
     }
 
     #[test]
-    fn set_kind_to_orchestrator_clears_worktree_session_and_prs() {
+    fn becoming_an_orchestrator_keeps_the_session_and_owes_a_brief() {
         let mut issue = issue_with_session_state(IssueKind::Agentic);
-        assert!(issue.set_kind(IssueKind::Orchestrator));
+        assert!(issue.set_kind(IssueKind::Orchestrator, false));
         assert_eq!(issue.kind, IssueKind::Orchestrator);
-        assert!(issue.worktree.is_none());
-        assert!(issue.sessions.is_empty());
-        assert!(issue.github_pr_links.is_empty());
+        assert_eq!(issue.current_session_id(), Some("ses_abc"));
+        assert!(issue.kind_brief_pending);
     }
 
     #[test]
-    fn set_kind_from_orchestrator_clears_session_only() {
+    fn becoming_an_orchestrator_keeps_a_dirty_worktree_and_its_prs() {
+        let mut issue = issue_with_session_state(IssueKind::Agentic);
+        let _ = issue.set_kind(IssueKind::Orchestrator, false);
+        assert_eq!(issue.worktree, Some("bork-1-fix-bug".into()));
+        assert_eq!(issue.github_pr_links.len(), 1);
+    }
+
+    #[test]
+    fn becoming_an_orchestrator_keeps_a_clean_worktree_that_has_a_pr() {
+        let mut issue = issue_with_session_state(IssueKind::Agentic);
+        let _ = issue.set_kind(IssueKind::Orchestrator, true);
+        assert_eq!(issue.worktree, Some("bork-1-fix-bug".into()));
+        assert_eq!(issue.github_pr_links.len(), 1);
+    }
+
+    #[test]
+    fn becoming_an_orchestrator_unlinks_a_clean_worktree_without_a_pr() {
+        let mut issue = issue_with_session_state(IssueKind::Agentic);
+        issue.github_pr_links.clear();
+        let _ = issue.set_kind(IssueKind::Orchestrator, true);
+        assert!(issue.worktree.is_none());
+    }
+
+    #[test]
+    fn leaving_orchestrator_keeps_the_session_and_owes_a_brief() {
         let mut issue = issue_with_session_state(IssueKind::Orchestrator);
-        assert!(issue.set_kind(IssueKind::Agentic));
-        assert!(issue.sessions.is_empty());
+        assert!(issue.set_kind(IssueKind::Agentic, true));
+        assert_eq!(issue.current_session_id(), Some("ses_abc"));
+        assert!(issue.kind_brief_pending);
         assert_eq!(issue.worktree, Some("bork-1-fix-bug".into()));
         assert_eq!(issue.github_pr_links.len(), 1);
     }
@@ -1251,17 +1286,31 @@ mod tests {
     fn set_kind_from_orchestrator_clears_the_roll_up() {
         let mut issue = issue_with_session_state(IssueKind::Orchestrator);
         issue.rolled_up = true;
-        let _ = issue.set_kind(IssueKind::Agentic);
+        let _ = issue.set_kind(IssueKind::Agentic, false);
         assert!(!issue.rolled_up);
     }
 
     #[test]
     fn set_kind_between_agentic_and_todo_keeps_state() {
         let mut issue = issue_with_session_state(IssueKind::Agentic);
-        assert!(!issue.set_kind(IssueKind::NonAgentic));
+        assert!(!issue.set_kind(IssueKind::NonAgentic, true));
         assert_eq!(issue.worktree, Some("bork-1-fix-bug".into()));
         assert_eq!(issue.current_session_id(), Some("ses_abc"));
         assert_eq!(issue.github_pr_links.len(), 1);
+        assert!(!issue.kind_brief_pending);
+    }
+
+    #[test]
+    fn a_launch_settles_the_owed_brief_unless_the_kind_changed_meanwhile() {
+        let mut issue = issue_with_session_state(IssueKind::Agentic);
+        let agent = issue.agent_kind;
+        let _ = issue.set_kind(IssueKind::Orchestrator, false);
+
+        issue.record_launch(IssueKind::Agentic, agent, None, false);
+        assert!(issue.kind_brief_pending);
+
+        issue.record_launch(IssueKind::Orchestrator, agent, None, false);
+        assert!(!issue.kind_brief_pending);
     }
 
     #[test]
@@ -1321,7 +1370,7 @@ mod tests {
     #[test]
     fn set_kind_same_kind_is_noop() {
         let mut issue = issue_with_session_state(IssueKind::Orchestrator);
-        assert!(!issue.set_kind(IssueKind::Orchestrator));
+        assert!(!issue.set_kind(IssueKind::Orchestrator, true));
         assert_eq!(issue.worktree, Some("bork-1-fix-bug".into()));
         assert_eq!(issue.current_session_id(), Some("ses_abc"));
     }

@@ -49,6 +49,10 @@ pub struct LaunchReport {
     /// The one-time worktree setup ran, so the issue's `setup_ran` flag must
     /// be saved even if session-id detection failed.
     pub setup_ran: bool,
+    /// The kind the launch ran as, when the issue owed its agent a kind
+    /// brief: the launch started it in that role or resumed it with the
+    /// brief, so unless the kind changed again nothing is owed any more.
+    pub briefed_kind: Option<IssueKind>,
 }
 
 impl LaunchReport {
@@ -58,6 +62,7 @@ impl LaunchReport {
             session: None,
             forget_lost_session: None,
             setup_ran: false,
+            briefed_kind: None,
         }
     }
 }
@@ -88,6 +93,18 @@ pub struct ActionResult {
     pub force_archive_offers: Vec<(ProjectId, String, ForceRequired)>,
     pub lost_sessions: Option<LostSessions>,
     pub session_reset: Option<SessionReset>,
+    /// This issue's live session was told about its new kind.
+    pub kind_brief_delivered: Option<LaunchKey>,
+}
+
+/// An issue whose kind crossed the orchestrator boundary, for the thread
+/// that tells its live session (`send_kind_brief`).
+pub struct KindBrief {
+    key: LaunchKey,
+    issue: Issue,
+    config: crate::config::AppConfig,
+    /// The worktree the change unlinked, for the status bar.
+    unlinked_worktree: Option<String>,
 }
 
 pub struct LostSessions {
@@ -605,6 +622,10 @@ pub fn finish_launch(app: &mut App, report: LaunchReport, started: bool) -> Opti
     // when the id was never captured, and it must not run a second time.
     if report.setup_ran && !issue.setup_ran {
         issue.setup_ran = true;
+        changed = true;
+    }
+    if issue.kind_brief_pending && report.briefed_kind == Some(issue.kind) {
+        issue.kind_brief_pending = false;
         changed = true;
     }
     if let Some(launched) = report.session {
@@ -1473,14 +1494,14 @@ struct SessionChange {
     /// Sessions to forget that are still stored, so the message doesn't
     /// claim a reset a background change already made.
     forgotten: Vec<AgentKind>,
-    /// A live session would otherwise be re-attached with the old kind's
-    /// prompt and cwd, or the old agent's process.
+    /// A live session would otherwise be re-attached with the old agent's
+    /// process or a forgotten conversation. A kind change keeps it.
     kills_session: bool,
 }
 
 impl SessionChange {
     fn of(issue: &Issue, dialog: &DialogState) -> Self {
-        let crossed_orchestrator_boundary = issue.kind_change_resets_session(dialog.kind);
+        let crossed_orchestrator_boundary = issue.crosses_orchestrator_boundary(dialog.kind);
         let agent_changed = picker_moved(dialog) && dialog.agent_kind != issue.agent_kind;
         let forgotten: Vec<AgentKind> = dialog
             .forgotten_sessions
@@ -1494,9 +1515,7 @@ impl SessionChange {
             .iter()
             .any(|agent| issue.forgetting_kills_session(*agent));
         SessionChange {
-            kills_session: crossed_orchestrator_boundary
-                || agent_changed
-                || current_session_forgotten,
+            kills_session: agent_changed || current_session_forgotten,
             crossed_orchestrator_boundary,
             agent_changed,
             forgotten,
@@ -1528,7 +1547,9 @@ fn submit_edit(app: &mut App, action_tx: &mpsc::Sender<ActionResult>, edit: Issu
     };
     let issue = &project.issues[idx];
     if !SessionChange::of(issue, &edit.dialog).kills_session {
-        apply_edit(app, edit);
+        if let Some(brief) = apply_edit(app, edit) {
+            send_kind_brief(app, action_tx, brief);
+        }
         return;
     }
 
@@ -1573,6 +1594,9 @@ fn submit_edit(app: &mut App, action_tx: &mpsc::Sender<ActionResult>, edit: Issu
     });
 }
 
+/// Apply the edit a session kill was waiting for. The session is gone, so a
+/// kind change in the same edit has no live agent to tell: its brief goes
+/// out with the next launch.
 pub fn finish_session_reset(app: &mut App, reset: SessionReset) {
     app.session_resets.remove(&reset.key);
     let Some(edit) = reset.edit else {
@@ -1582,10 +1606,71 @@ pub fn finish_session_reset(app: &mut App, reset: SessionReset) {
     if let Some(project) = app.find_project_mut(&reset.key.project_id) {
         project.live.active_sessions.remove(&reset.session_name);
     }
-    apply_edit(app, *edit);
+    let _ = apply_edit(app, *edit);
 }
 
-fn apply_edit(app: &mut App, edit: IssueEdit) {
+/// Tell the issue's live session about its new kind, off the UI thread.
+/// Without a live session the issue keeps `kind_brief_pending` and the next
+/// launch resumes with the brief.
+fn send_kind_brief(app: &mut App, action_tx: &mpsc::Sender<ActionResult>, brief: KindBrief) {
+    app.begin_busy();
+    let tx = action_tx.clone();
+    thread::spawn(move || {
+        let KindBrief {
+            key,
+            issue,
+            config,
+            unlinked_worktree,
+        } = brief;
+        let unlinked = unlinked_worktree
+            .map(|wt| format!("; worktree {wt} unlinked, remove it manually"))
+            .unwrap_or_default();
+        let result = match agent::deliver_kind_brief(&issue, &config) {
+            Ok(true) => ActionResult {
+                message: format!(
+                    "Updated {} (agent kept and told about its new role{unlinked})",
+                    issue.id
+                ),
+                kind_brief_delivered: Some(key),
+                ..Default::default()
+            },
+            Ok(false) => ActionResult {
+                message: format!(
+                    "Updated {} (agent is told about its new role on the next launch{unlinked})",
+                    issue.id
+                ),
+                ..Default::default()
+            },
+            Err(e) => ActionResult {
+                message: format!(
+                    "Could not tell the agent of {} about its new role: {e}",
+                    issue.id
+                ),
+                message_kind: MessageKind::Warning,
+                ..Default::default()
+            },
+        };
+        let _ = tx.send(result);
+    });
+}
+
+/// The live session heard about the kind change, so no brief is owed.
+pub fn finish_kind_brief(app: &mut App, key: &LaunchKey) {
+    let Some(project) = app.find_project_mut(&key.project_id) else {
+        return;
+    };
+    let Ok(issue) = crate::ops::find_issue_mut(&mut project.issues, &key.issue_id) else {
+        return;
+    };
+    if issue.kind_brief_pending {
+        issue.kind_brief_pending = false;
+        project.mark_dirty();
+    }
+}
+
+/// Apply a saved edit. Returns the brief to send when the edit changed the
+/// kind across the orchestrator boundary.
+fn apply_edit(app: &mut App, edit: IssueEdit) -> Option<KindBrief> {
     let IssueEdit {
         project_id,
         dialog,
@@ -1594,14 +1679,19 @@ fn apply_edit(app: &mut App, edit: IssueEdit) {
     } = &edit;
     let Some(project) = app.find_project_mut(project_id) else {
         app.set_warning("Project no longer available");
-        return;
+        return None;
     };
     let Some(idx) = edited_issue_index(project, &edit) else {
         app.set_warning("Issue no longer exists");
-        return;
+        return None;
     };
+    // A worktree the git poller hasn't reported on (a Done card's) counts as
+    // in use, so it stays linked.
+    let worktree_clean = project
+        .worktree_status_for(&project.issues[idx])
+        .is_some_and(|status| status.is_clean());
     let issue = &mut project.issues[idx];
-    let detached_worktree = issue.worktree.clone();
+    let worktree_before = issue.worktree.clone();
     let change = SessionChange::of(issue, dialog);
 
     issue.title = title.clone();
@@ -1610,7 +1700,7 @@ fn apply_edit(app: &mut App, edit: IssueEdit) {
         let _ = issue.set_agent_kind(dialog.agent_kind);
     }
     issue.agent_mode = dialog.agent_mode;
-    let _ = issue.set_kind(dialog.kind);
+    let _ = issue.set_kind(dialog.kind, worktree_clean);
 
     apply_linear_fields(issue, dialog);
     apply_linear_project_fields(issue, dialog);
@@ -1620,16 +1710,20 @@ fn apply_edit(app: &mut App, edit: IssueEdit) {
     }
 
     let updated_id = issue.id.clone();
+    let unlinked_worktree = worktree_before.filter(|_| issue.worktree.is_none());
+    let brief = change.crossed_orchestrator_boundary.then(|| KindBrief {
+        key: LaunchKey::new(project_id, &issue.id),
+        issue: issue.clone(),
+        config: project.config.clone(),
+        unlinked_worktree: unlinked_worktree.clone(),
+    });
     project.mark_dirty();
 
-    if change.crossed_orchestrator_boundary {
-        match detached_worktree.filter(|_| dialog.kind == IssueKind::Orchestrator) {
-            Some(wt) => app.set_message(format!(
-                "Updated {} (session reset; worktree {} detached, remove it manually)",
-                updated_id, wt
-            )),
-            None => app.set_message(format!("Updated {} (session reset)", updated_id)),
-        }
+    if let Some(wt) = unlinked_worktree {
+        app.set_message(format!(
+            "Updated {} (worktree {} unlinked, remove it manually)",
+            updated_id, wt
+        ));
     } else if change.agent_changed && change.forgotten.contains(&dialog.agent_kind) {
         app.set_message(format!(
             "Updated {} (switched to {}, starts a new session)",
@@ -1648,6 +1742,7 @@ fn apply_edit(app: &mut App, edit: IssueEdit) {
     } else {
         app.set_message(format!("Updated {}", updated_id));
     }
+    brief
 }
 
 /// Open the edit dialog for `issue` right away, and look up which of its
@@ -1811,11 +1906,7 @@ fn apply_linear_project_fields(issue: &mut Issue, dialog: &crate::app::DialogSta
 }
 
 fn apply_pr_fields(issue: &mut Issue, dialog: &crate::app::DialogState) {
-    issue.github_stack = if dialog.kind == IssueKind::Orchestrator {
-        None
-    } else {
-        dialog.github_stack
-    };
+    issue.github_stack = dialog.github_stack;
     if issue
         .stack_review_import
         .as_ref()
@@ -1823,8 +1914,7 @@ fn apply_pr_fields(issue: &mut Issue, dialog: &crate::app::DialogState) {
     {
         issue.stack_review_import = None;
     }
-    // Orchestrators have no PR field; drop any links left from a kind change.
-    if dialog.kind == IssueKind::Orchestrator || dialog.github_pr_cleared {
+    if dialog.github_pr_cleared {
         issue.github_pr_links.clear();
     } else if !dialog.github_prs.is_empty() {
         issue.github_pr_links = dialog.github_prs.clone();
@@ -3155,6 +3245,7 @@ fn launch_result(key: LaunchKey, issue: Issue, outcome: agent::LaunchOutcome) ->
             }),
             forget_lost_session,
             setup_ran: outcome.setup_ran,
+            briefed_kind: issue.kind_brief_pending.then_some(issue.kind),
         }),
         ..Default::default()
     }
@@ -3188,6 +3279,8 @@ pub fn terminate_to_result(
 mod tests {
     use std::path::PathBuf;
     use std::sync::mpsc;
+
+    use crate::types::WorktreeStatus;
 
     use super::*;
     use crate::app::{App, DialogField, InputMode};
@@ -3827,9 +3920,9 @@ mod tests {
             agent_status: crate::types::AgentStatus::Idle,
             activity: None,
             git_status: None,
-            pr: None,
-            project: app.project(),
             ports: None,
+            search_query: "",
+            facts: crate::ui::card_facts::CardFacts::gather(app.project(), issue, None),
         };
         let mut terminal =
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
@@ -3998,9 +4091,9 @@ mod tests {
                 agent_status: AgentStatus::Idle,
                 activity: None,
                 git_status: None,
-                pr: None,
-                project: app.project(),
                 ports: None,
+                search_query: "",
+                facts: crate::ui::card_facts::CardFacts::gather(app.project(), &issue, None),
             };
             let mut terminal =
                 ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 7)).unwrap();
@@ -4083,9 +4176,9 @@ mod tests {
                     agent_status: AgentStatus::Idle,
                     activity: None,
                     git_status: None,
-                    pr: None,
-                    project,
                     ports: None,
+                    search_query: "",
+                    facts: crate::ui::card_facts::CardFacts::gather(project, &issue, None),
                 };
                 let mut terminal =
                     ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 7)).unwrap();
@@ -4300,7 +4393,23 @@ mod tests {
             }),
             forget_lost_session: None,
             setup_ran: true,
+            briefed_kind: None,
         }
+    }
+
+    #[test]
+    fn a_finished_launch_settles_the_owed_kind_brief() {
+        let mut app = test_app();
+        let mut issue = test_issue("bork-1", Column::InProgress);
+        let _ = issue.set_kind(IssueKind::Orchestrator, true);
+        app.project_mut().issues.push(issue);
+        let key = begin_open_launch(&mut app, "bork-1");
+        let mut report = LaunchReport::failed(key);
+        report.briefed_kind = Some(IssueKind::Orchestrator);
+
+        finish_launch(&mut app, report, true);
+
+        assert!(!app.project().issues[0].kind_brief_pending);
     }
 
     #[test]
@@ -4753,7 +4862,7 @@ mod tests {
         app.tools.linear = true;
         app.project_mut().live.linear_error = Some("linear api failed: no API key".into());
         let mut issue = test_issue_titled("bork-1", "Orchestrate", Column::Todo);
-        let _ = issue.set_kind(IssueKind::Orchestrator);
+        let _ = issue.set_kind(IssueKind::Orchestrator, true);
         app.project_mut().issues.push(issue);
 
         let ctx = app.action_context();
@@ -4782,7 +4891,7 @@ mod tests {
             status_name: "Started".into(),
         }];
         let mut issue = test_issue_titled("bork-1", "Orchestrate", Column::Todo);
-        let _ = issue.set_kind(IssueKind::Orchestrator);
+        let _ = issue.set_kind(IssueKind::Orchestrator, true);
         app.project_mut().issues.push(issue);
 
         let ctx = app.action_context();
@@ -4888,6 +4997,95 @@ mod tests {
         let dialog = app.dialog_mut().unwrap();
         dialog.focused = DialogField::Agent;
         ctx
+    }
+
+    /// Save the open edit dialog as `kind` and return the result of the
+    /// thread that tells the agent.
+    fn save_dialog_with_kind(app: &mut App, ctx: &ActionContext, kind: IssueKind) -> ActionResult {
+        app.dialog_mut().unwrap().kind = kind;
+        let (action_tx, action_rx) = mpsc::channel();
+        let ch = ActionChannels {
+            action_tx: &action_tx,
+            ..test_channels()
+        };
+        handle_action(app, Action::DialogSubmit, ctx, &ch);
+        action_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the brief thread reports back")
+    }
+
+    fn app_editing_issue_with_worktree() -> (App, ActionContext) {
+        let mut app = test_app();
+        let mut issue = issue_with_two_sessions();
+        issue.worktree = Some("bork-1-wip".to_string());
+        app.project_mut().issues.push(issue);
+        let ctx = app.action_context();
+        let issue = app.project().issues[0].clone();
+        app.open_edit_dialog(&issue, 0, &ctx);
+        (app, ctx)
+    }
+
+    #[test]
+    fn converting_to_an_orchestrator_keeps_the_session_and_owes_a_brief() {
+        let (mut app, ctx) = app_editing_issue_with_worktree();
+
+        let result = save_dialog_with_kind(&mut app, &ctx, IssueKind::Orchestrator);
+
+        let issue = &app.project().issues[0];
+        assert_eq!(issue.kind, IssueKind::Orchestrator);
+        assert_eq!(issue.current_session_id(), Some("ses_old"));
+        assert!(app.session_resets.is_empty(), "no session kill was started");
+        // No session is live in the test tmux server, so the brief waits
+        // for the next launch.
+        assert!(result.kind_brief_delivered.is_none());
+        assert!(issue.kind_brief_pending);
+        // The git poller never reported on the worktree, so it stays.
+        assert_eq!(issue.worktree.as_deref(), Some("bork-1-wip"));
+    }
+
+    #[test]
+    fn converting_to_an_orchestrator_unlinks_a_clean_worktree() {
+        let (mut app, ctx) = app_editing_issue_with_worktree();
+        app.project_mut()
+            .live
+            .worktree_statuses
+            .insert("bork-1-wip".to_string(), WorktreeStatus::default());
+
+        save_dialog_with_kind(&mut app, &ctx, IssueKind::Orchestrator);
+
+        assert!(app.project().issues[0].worktree.is_none());
+    }
+
+    #[test]
+    fn converting_to_an_orchestrator_keeps_a_worktree_with_uncommitted_changes() {
+        let (mut app, ctx) = app_editing_issue_with_worktree();
+        app.project_mut().live.worktree_statuses.insert(
+            "bork-1-wip".to_string(),
+            WorktreeStatus {
+                staged: 0,
+                unstaged: 2,
+            },
+        );
+
+        save_dialog_with_kind(&mut app, &ctx, IssueKind::Orchestrator);
+
+        assert_eq!(
+            app.project().issues[0].worktree.as_deref(),
+            Some("bork-1-wip")
+        );
+    }
+
+    #[test]
+    fn a_delivered_brief_is_no_longer_owed() {
+        let mut app = test_app();
+        let mut issue = issue_with_two_sessions();
+        let _ = issue.set_kind(IssueKind::Orchestrator, true);
+        app.project_mut().issues.push(issue);
+        let key = LaunchKey::new(&app.project().id(), "bork-1");
+
+        finish_kind_brief(&mut app, &key);
+
+        assert!(!app.project().issues[0].kind_brief_pending);
     }
 
     fn issue_with_two_sessions() -> Issue {
@@ -7628,5 +7826,452 @@ mod tests {
         act(&mut app, Action::PruneConfirm);
         assert!(app.prune_dialog().is_none());
         assert_eq!(app.input_mode(), InputMode::Normal);
+    }
+
+    /// `issue`'s card in the August theme, `width` columns wide and as tall as
+    /// the theme makes it, after `tweak` adjusts what it is drawn from.
+    fn august_card<'a>(
+        app: &'a App,
+        issue: &'a Issue,
+        width: u16,
+        tweak: impl FnOnce(&mut crate::ui::card::CardContext<'a>),
+    ) -> ratatui::buffer::Buffer {
+        use crate::ui::theme::{August, Theme};
+        let mut context = crate::ui::card::CardContext {
+            issue,
+            selected: false,
+            marked: false,
+            session_alive: false,
+            agent_status: crate::types::AgentStatus::Stopped,
+            activity: None,
+            git_status: None,
+            ports: None,
+            search_query: "",
+            facts: crate::ui::card_facts::CardFacts::gather(app.project(), issue, None),
+        };
+        tweak(&mut context);
+        let size = crate::app::CardSize::Full;
+        let height = August.card_height(&context, size);
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| August.render_card(frame, &context, frame.area(), size))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    fn buffer_rows(buffer: &ratatui::buffer::Buffer) -> Vec<String> {
+        let area = buffer.area;
+        (0..area.height)
+            .map(|y| (0..area.width).map(|x| buffer[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    fn single_pr_issue() -> Issue {
+        Issue {
+            github_pr_links: vec![LinkedGithubPr {
+                number: 1,
+                imported: false,
+                import_source: None,
+            }],
+            ..test_issue("bork-1", Column::InProgress)
+        }
+    }
+
+    #[test]
+    fn august_card_with_no_news_is_just_its_title() {
+        let app = test_app();
+        let issue = test_issue("bork-1", Column::Todo);
+        for status in [
+            crate::types::AgentStatus::Stopped,
+            crate::types::AgentStatus::Idle,
+        ] {
+            let rows = buffer_rows(&august_card(&app, &issue, 50, |ctx| {
+                ctx.agent_status = status;
+            }));
+
+            assert_eq!(rows.len(), 3, "{rows:?}");
+            assert!(rows[1].contains("Test issue bork-1"), "{rows:?}");
+        }
+    }
+
+    #[test]
+    fn august_card_says_what_a_busy_agent_is_doing() {
+        let app = test_app();
+        let issue = test_issue("bork-1", Column::InProgress);
+
+        let rows = buffer_rows(&august_card(&app, &issue, 50, |ctx| {
+            ctx.agent_status = crate::types::AgentStatus::Busy;
+            ctx.activity = Some("Running cargo test");
+        }));
+
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(rows[2].contains("● Running cargo test"), "{}", rows[2]);
+    }
+
+    #[test]
+    fn august_card_shows_what_a_waiting_agent_asks_on_its_own_row() {
+        let app = test_app();
+        let issue = test_issue("bork-1", Column::InProgress);
+        let waiting = |ctx: &mut crate::ui::card::CardContext| {
+            ctx.agent_status = crate::types::AgentStatus::WaitingInput;
+            ctx.facts.attention = Some(crate::attention::Attention::AgentQuestion);
+            ctx.facts.agent.prompt = Some("Which colour do you prefer, red or blue?");
+        };
+
+        let rows = buffer_rows(&august_card(&app, &issue, 60, waiting));
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert!(rows[2].contains("◈ question"), "{}", rows[2]);
+        assert!(!rows[2].contains("? question"), "{}", rows[2]);
+        assert!(
+            rows[3].contains("  Which colour do you prefer, red or blue?"),
+            "{}",
+            rows[3]
+        );
+
+        let rows = buffer_rows(&august_card(&app, &issue, 30, waiting));
+        assert!(
+            rows[3].contains("  Which colour do you p..."),
+            "{}",
+            rows[3]
+        );
+    }
+
+    #[test]
+    fn august_card_shows_an_unread_reply_and_a_quiet_busy_status() {
+        let app = test_app();
+        let issue = test_issue("bork-1", Column::InProgress);
+        let unread = |question| {
+            move |ctx: &mut crate::ui::card::CardContext| {
+                ctx.agent_status = crate::types::AgentStatus::Idle;
+                ctx.facts.agent.unread_reply = Some(crate::app::UnreadReply {
+                    age_secs: Some(12 * 60),
+                    question,
+                });
+            }
+        };
+
+        let rows = buffer_rows(&august_card(&app, &issue, 50, unread(None)));
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(rows[2].contains("◉ replied 12m ago"), "{}", rows[2]);
+
+        let asked = unread(Some("Should I open a PR?"));
+        let rows = buffer_rows(&august_card(&app, &issue, 50, asked));
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert!(rows[2].contains("◉ asked 12m ago"), "{}", rows[2]);
+        assert!(rows[3].contains("  Should I open a PR?"), "{}", rows[3]);
+
+        let rows = buffer_rows(&august_card(&app, &issue, 50, |ctx| {
+            ctx.agent_status = crate::types::AgentStatus::Unknown;
+            ctx.facts.agent.quiet_for = Some(2 * 3600);
+        }));
+        assert!(rows[2].contains("● busy · quiet 2h"), "{}", rows[2]);
+    }
+    #[test]
+    fn august_card_marks_a_running_session_before_its_heading() {
+        let app = test_app();
+        let issue = test_issue("bork-1", Column::InProgress);
+        for alive in [false, true] {
+            let rows = buffer_rows(&august_card(&app, &issue, 30, |ctx| {
+                ctx.session_alive = alive;
+            }));
+
+            assert_eq!(rows[0].contains("▶ bork-1"), alive, "{}", rows[0]);
+        }
+    }
+
+    #[test]
+    fn august_card_is_headed_by_its_linear_ticket_then_its_dimmed_id() {
+        let app = test_app();
+        let issue = Issue {
+            linear_links: vec![LinkedLinear {
+                id: "id".into(),
+                identifier: "ENG-123".into(),
+                url: String::new(),
+                imported: false,
+            }],
+            ..test_issue("bork-1", Column::Todo)
+        };
+
+        let buffer = august_card(&app, &issue, 40, |_| {});
+        let rows = buffer_rows(&buffer);
+
+        assert!(rows[0].contains(" ENG-123 bork-1 "), "{}", rows[0]);
+        let id_x = rows[0].chars().position(|c| c == 'b').unwrap() as u16;
+        assert_eq!(
+            buffer[(id_x, 0)].style().fg,
+            crate::ui::styles::dim_style().fg
+        );
+
+        // On a narrow card the ticket keeps the room.
+        let rows = buffer_rows(&august_card(&app, &issue, 14, |_| {}));
+        assert!(rows[0].contains(" ENG-123 "), "{}", rows[0]);
+        assert!(!rows[0].contains("bork"), "{}", rows[0]);
+    }
+
+    #[test]
+    fn august_card_puts_a_single_pr_in_its_bottom_border_in_words() {
+        let mut app = stack_test_app(1);
+        let pr = app
+            .project_mut()
+            .live
+            .pr_statuses_by_number
+            .get_mut(&1)
+            .unwrap();
+        pr.checks = Some(crate::types::ChecksStatus::Failure);
+        pr.additions = 12;
+        pr.deletions = 3;
+
+        let rows = buffer_rows(&august_card(&app, &single_pr_issue(), 50, |_| {}));
+
+        assert_eq!(rows.len(), 3, "{rows:?}");
+        assert!(rows[2].contains("#1 CI failed +12/-3"), "{}", rows[2]);
+    }
+
+    #[test]
+    fn august_card_reports_a_failed_queue_run_as_the_queue_not_ci() {
+        let mut app = stack_test_app(1);
+        let pr = app
+            .project_mut()
+            .live
+            .pr_statuses_by_number
+            .get_mut(&1)
+            .unwrap();
+        // Trunk's own failed check is in the rollup while the queue holds it.
+        pr.checks = Some(crate::types::ChecksStatus::Failure);
+        pr.merge_queue = Some(crate::types::MergeQueueState::Failed);
+
+        let rows = buffer_rows(&august_card(&app, &single_pr_issue(), 50, |_| {}));
+
+        let bottom = rows.last().unwrap();
+        assert!(bottom.contains("#1 queue failed"), "{bottom}");
+        assert!(!bottom.contains("CI failed"), "{bottom}");
+    }
+
+    #[test]
+    fn august_card_drops_uncommitted_changes_first_and_a_pruned_worktree_last() {
+        let app = test_app();
+        let issue = test_issue("bork-1", Column::InProgress);
+        let changes = crate::types::WorktreeStatus {
+            staged: 1,
+            unstaged: 2,
+        };
+        let ports = vec![3000];
+        let indicators = |width| {
+            let rows = buffer_rows(&august_card(&app, &issue, width, |ctx| {
+                ctx.git_status = Some(&changes);
+                ctx.ports = Some(&ports);
+                ctx.facts.pruned = Some("pruned 3d ago".into());
+            }));
+            rows.last().unwrap().clone()
+        };
+
+        let wide = indicators(80);
+        let at = |text: &str| wide.find(text).unwrap_or_else(|| panic!("{text}: {wide}"));
+        assert!(
+            at("3 uncommitted") < at("🔌") && at("🔌") < at("pruned 3d ago"),
+            "{wide}"
+        );
+        let narrow = indicators(40);
+        assert!(narrow.contains("pruned 3d ago"), "{narrow}");
+        assert!(!narrow.contains("uncommitted"), "{narrow}");
+    }
+
+    #[test]
+    fn august_card_counts_the_issues_a_rolled_up_card_hides() {
+        let app = test_app();
+        let issue = test_issue("bork-1", Column::InProgress);
+
+        let rows = buffer_rows(&august_card(&app, &issue, 50, |ctx| {
+            ctx.facts.roll_up = Some((3, 1));
+        }));
+
+        let bottom = rows.last().unwrap();
+        assert!(bottom.contains("▸ 3 hidden, 1 need you"), "{bottom}");
+    }
+
+    #[test]
+    fn august_card_still_reads_on_a_17_column_board() {
+        let mut app = stack_test_app(1);
+        app.project_mut()
+            .live
+            .pr_statuses_by_number
+            .get_mut(&1)
+            .unwrap()
+            .checks = Some(crate::types::ChecksStatus::Failure);
+        let issue = Issue {
+            linear_links: vec![LinkedLinear {
+                id: "id".into(),
+                identifier: "ENG-123".into(),
+                url: String::new(),
+                imported: false,
+            }],
+            ..single_pr_issue()
+        };
+        let changes = crate::types::WorktreeStatus {
+            staged: 0,
+            unstaged: 4,
+        };
+
+        let rows = buffer_rows(&august_card(&app, &issue, 17, |ctx| {
+            ctx.git_status = Some(&changes);
+        }));
+
+        assert!(rows[0].contains("ENG-123"), "{rows:#?}");
+        assert!(rows[1].contains("Test issue"), "{rows:#?}");
+        let bottom = rows.last().unwrap();
+        assert!(bottom.contains("#1"), "{rows:#?}");
+        assert!(!bottom.contains("uncommitted"), "{rows:#?}");
+    }
+
+    #[test]
+    fn august_card_gives_each_stacked_pr_with_a_problem_its_own_row() {
+        let mut app = stack_test_app(3);
+        for number in [1, 2] {
+            app.project_mut()
+                .live
+                .pr_statuses_by_number
+                .get_mut(&number)
+                .unwrap()
+                .checks = Some(crate::types::ChecksStatus::Failure);
+        }
+        let issue = Issue {
+            github_stack: Some(42),
+            ..test_issue("bork-1", Column::InProgress)
+        };
+
+        let rows = buffer_rows(&august_card(&app, &issue, 50, |_| {}));
+
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert!(rows[2].contains("#1 CI failed"), "{}", rows[2]);
+        assert!(rows[3].contains("#2 CI failed"), "{}", rows[3]);
+        assert!(rows[4].contains("3 PRs"), "{}", rows[4]);
+    }
+
+    #[test]
+    fn august_card_that_needs_you_gets_a_bar_red_when_broken_and_green_when_ready() {
+        let mut app = stack_test_app(1);
+        let issue = single_pr_issue();
+        let untouched = buffer_rows(&august_card(&app, &issue, 40, |_| {}));
+        assert!(
+            untouched.iter().all(|row| !row.starts_with('▌')),
+            "{untouched:?}"
+        );
+
+        let own_pr = app.project().live.pr_statuses_by_number[&1].clone();
+        app.project_mut().live.user_prs = vec![own_pr];
+        for (checks, color) in [
+            (
+                crate::types::ChecksStatus::Success,
+                ratatui::style::Color::Green,
+            ),
+            (
+                crate::types::ChecksStatus::Failure,
+                ratatui::style::Color::Red,
+            ),
+        ] {
+            let live = &mut app.project_mut().live;
+            live.pr_statuses_by_number.get_mut(&1).unwrap().checks = Some(checks);
+            live.user_prs[0].checks = Some(checks);
+
+            let buffer = august_card(&app, &issue, 40, |_| {});
+
+            assert!(buffer_rows(&buffer).iter().all(|row| row.starts_with('▌')));
+            assert_eq!(buffer[(0, 1)].fg, color, "{checks:?}");
+        }
+    }
+
+    #[test]
+    fn august_card_shows_the_cursor_with_a_reversed_heading_and_dims_other_frames() {
+        use ratatui::style::Modifier;
+        let app = test_app();
+        let issue = test_issue("bork-1", Column::Todo);
+
+        let selected = august_card(&app, &issue, 30, |ctx| ctx.selected = true);
+        let unselected = august_card(&app, &issue, 30, |_| {});
+
+        let heading = (0..30).find(|&x| selected[(x, 0)].symbol() == "b").unwrap();
+        assert!(selected[(heading, 0)].modifier.contains(Modifier::REVERSED));
+        assert!(!selected[(0, 0)].modifier.contains(Modifier::DIM));
+        assert!(unselected[(0, 0)].modifier.contains(Modifier::DIM));
+        assert_eq!(unselected[(0, 0)].symbol(), "╭");
+    }
+
+    #[test]
+    fn august_board_puts_columns_on_a_rule_and_the_count_below_under_the_last_card() {
+        let mut app = test_app();
+        app.theme = &crate::ui::theme::August;
+        app.project_mut().issues = (1..=6)
+            .map(|n| test_issue(&format!("bork-{n}"), Column::Todo))
+            .collect();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 18)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app))
+            .unwrap();
+
+        let rows = buffer_rows(terminal.backend().buffer());
+
+        assert!(
+            rows.iter().any(|row| row.contains(" To Do 6 ─")),
+            "{rows:#?}"
+        );
+        let at = rows
+            .iter()
+            .position(|row| row.contains("↓ ") && row.contains(" more"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(rows[at - 1].contains('╰'), "{rows:#?}");
+        assert!(at + 2 < rows.len(), "pinned to the foot: {rows:#?}");
+    }
+
+    #[test]
+    fn august_board_puts_the_count_above_on_the_column_rule() {
+        let mut app = test_app();
+        app.theme = &crate::ui::theme::August;
+        app.project_mut().issues = (1..=6)
+            .map(|n| test_issue(&format!("bork-{n}"), Column::Todo))
+            .collect();
+        app.project_mut().cursor.rows[Column::Todo.index()] = 5;
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 18)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app))
+            .unwrap();
+
+        let rows = buffer_rows(terminal.backend().buffer());
+
+        let rule = rows
+            .iter()
+            .find(|row| row.contains(" To Do 6 ─"))
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert!(rule.contains("↑ ") && rule.contains(" more"), "{rows:#?}");
+        assert!(!rows.iter().any(|row| row.contains("↓ ")), "{rows:#?}");
+    }
+
+    #[test]
+    fn august_board_frames_the_placeholder_of_an_empty_selected_column() {
+        let mut app = test_app();
+        app.theme = &crate::ui::theme::August;
+        app.project_mut().issues.clear();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(100, 12)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::render(frame, &app))
+            .unwrap();
+
+        let rows = buffer_rows(terminal.backend().buffer());
+
+        let framed: Vec<_> = rows
+            .iter()
+            .filter(|row| row.contains("│ no issues"))
+            .collect();
+        assert_eq!(framed.len(), 1, "{rows:#?}");
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.matches("no issues").count())
+                .sum::<usize>(),
+            4,
+            "{rows:#?}"
+        );
     }
 }

@@ -252,6 +252,16 @@ impl DialogState {
         self.focused
     }
 
+    /// Orchestrators coordinate other issues and have no PR of their own,
+    /// except one converted from an issue that already had PRs: those stay
+    /// visible so they can be removed.
+    pub(crate) fn shows_github_pr(&self) -> bool {
+        self.github_available
+            && (self.kind != IssueKind::Orchestrator
+                || !self.github_prs.is_empty()
+                || self.github_stack.is_some())
+    }
+
     pub(crate) fn ordered_fields(&self) -> Vec<DialogField> {
         let mut fields = vec![DialogField::Kind];
         if self.linear_available {
@@ -261,8 +271,7 @@ impl DialogState {
         if self.linear_available && self.kind.links_linear_projects() {
             fields.push(DialogField::LinearProject);
         }
-        // Orchestrators coordinate other issues and have no PR of their own.
-        if self.github_available && self.kind != IssueKind::Orchestrator {
+        if self.shows_github_pr() {
             fields.push(DialogField::GithubPr);
         }
         if self.kind.is_agentic() {
