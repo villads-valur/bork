@@ -259,13 +259,23 @@ pub fn global_config_path() -> PathBuf {
 /// `"rex"` or `"auto"`. Machine-wide only, since it depends on the terminal
 /// app, not the project.
 pub fn multiplexer_setting() -> Option<String> {
-    let contents = fs::read_to_string(global_config_path()).ok()?;
-    multiplexer_from(&contents)
+    global_setting("multiplexer")
 }
 
-fn multiplexer_from(contents: &str) -> Option<String> {
+/// `theme` from the global config file: `"classic"` (the default) or
+/// `"august"`. Machine-wide only, like `multiplexer`.
+pub fn theme_setting() -> Option<String> {
+    global_setting("theme")
+}
+
+fn global_setting(key: &str) -> Option<String> {
+    let contents = fs::read_to_string(global_config_path()).ok()?;
+    setting_from(&contents, key)
+}
+
+fn setting_from(contents: &str, key: &str) -> Option<String> {
     let table = toml_lite::parse(contents);
-    Some(table.get("multiplexer")?.as_str()?.trim().to_string())
+    Some(table.get(key)?.as_str()?.trim().to_string())
 }
 
 /// Path of the legacy `agents.toml` file. Kept only so we can warn the user
@@ -313,6 +323,8 @@ enum Field {
     Agents(Slot<Option<Vec<AgentKind>>>),
     /// `tmux`, `rex` or `auto`. Not an `AppConfig` field.
     Multiplexer,
+    /// `classic` or `august`. Not an `AppConfig` field.
+    Theme,
 }
 
 /// One setting of `config.toml`. [`CONFIG_KEYS`] lists them all, and that
@@ -392,7 +404,7 @@ impl ConfigKey {
                 });
                 slot.store(config, agents.map(Some))
             }
-            Field::Multiplexer => {}
+            Field::Multiplexer | Field::Theme => {}
         }
     }
 
@@ -418,6 +430,7 @@ impl ConfigKey {
                 .map(|agents| toml_lite::quote_list(&agent_names(agents)))
                 .unwrap_or_default(),
             Field::Multiplexer => multiplexer_setting().unwrap_or_else(|| "tmux".to_string()),
+            Field::Theme => theme_setting().unwrap_or_else(|| "classic".to_string()),
         }
     }
 
@@ -461,6 +474,13 @@ impl ConfigKey {
             Field::Multiplexer => match input {
                 "tmux" | "rex" | "auto" => Ok(toml_lite::quote(input)),
                 _ => anyhow::bail!("unknown multiplexer '{input}' (expected tmux, rex, or auto)"),
+            },
+            Field::Theme => match crate::ui::theme::by_name(input) {
+                Some(_) => Ok(toml_lite::quote(input)),
+                None => anyhow::bail!(
+                    "unknown theme '{input}' (expected one of {})",
+                    crate::ui::theme::THEMES.map(|(name, _)| name).join(", ")
+                ),
             },
         }
     }
@@ -525,6 +545,7 @@ pub const CONFIG_KEYS: &[ConfigKey] = &[
     ConfigKey::new("keep_deleted_days", Field::U64(slot!(keep_deleted_days))),
     ConfigKey::new("debug", Field::Bool(slot!(debug))),
     ConfigKey::new("multiplexer", Field::Multiplexer).global_only(),
+    ConfigKey::new("theme", Field::Theme).global_only(),
 ];
 
 /// Look a key up by its name or one of its aliases.
@@ -1001,12 +1022,15 @@ mod tests {
     }
 
     #[test]
-    fn multiplexer_setting_reads_the_top_level_key() {
+    fn global_settings_read_their_top_level_key() {
+        let contents = "multiplexer = \"auto\"\ntheme = \"august\"\n";
+
         assert_eq!(
-            multiplexer_from("multiplexer = \"auto\"\n").as_deref(),
+            setting_from(contents, "multiplexer").as_deref(),
             Some("auto")
         );
-        assert_eq!(multiplexer_from("debug = true\n"), None);
+        assert_eq!(setting_from(contents, "theme").as_deref(), Some("august"));
+        assert_eq!(setting_from("debug = true\n", "theme"), None);
     }
 
     #[test]
@@ -1135,6 +1159,20 @@ mod tests {
         let err = set_config_value(dir.path(), false, multiplexer, "rex").unwrap_err();
         assert!(err.to_string().contains("--global"), "{err}");
         assert!(!config_path(dir.path()).exists());
+    }
+
+    #[test]
+    fn theme_takes_only_known_themes_and_is_global() {
+        let theme = key("theme");
+        for value in ["classic", "august"] {
+            assert_eq!(theme.literal(value).unwrap(), format!("\"{value}\""));
+        }
+        let err = theme.literal("loud").unwrap_err();
+        assert!(err.to_string().contains("classic, august"), "{err}");
+
+        let dir = temp_project();
+        let err = set_config_value(dir.path(), false, theme, "august").unwrap_err();
+        assert!(err.to_string().contains("--global"), "{err}");
     }
 
     #[test]
