@@ -138,7 +138,7 @@ bork --help
 | `bork project remove [path]` | Unregister a project |
 | `bork issue list` | List all issues (`--json` for structured output) |
 | `bork issue create <title>` | Create a new issue |
-| `bork issue start <title>` | Create an issue, create a worktree, and start its agent |
+| `bork issue start <title>` | Create an issue and start its agent (`--worktree` to create its worktree first) |
 | `bork issue show <id>` | Show issue details |
 | `bork issue update <id>` | Update issue fields |
 | `bork issue move <id> <column>` | Move an issue to a column |
@@ -211,7 +211,7 @@ Bork exposes its kanban board through the command line so you (or your AI agents
 
 ```bash
 bork issue create "Fix auth bug" --agent claude --prompt "Check the login flow"
-bork issue start "Add search" --prompt "Implement search in a separate worktree"
+bork issue start "Add search" --prompt "Implement search"
 bork issue start "Add API route" --project my-api --prompt "Implement this in my-api"
 bork issue list --column in-progress
 bork issue list --json                    # machine-readable output
@@ -227,7 +227,7 @@ bork issue restore bork-3
 
 **Create options:** `--column` (todo, in-progress, code-review, done), `--agent` (opencode, claude, codex, pi), `--mode` (plan, build, yolo), `--prompt`, `--model`, `--kind` (agentic, todo, orchestrator).
 
-**Start options:** `--prompt`, `--agent` (opencode, claude, codex), `--mode` (plan, build, yolo), `--model`, `--slug`, `--no-worktree`, `--project` (registered project name or path). `bork issue start` creates a worktree with a slug generated from the title. If a `setup_script` is configured, it runs inside the worktree before the agent starts. The command returns as soon as the issue's session exists: the worktree checkout and the setup script run in that session's pane, so a large repo doesn't hold up whoever started the issue. If either fails, the session is closed and the reason is written to `.bork/errors.log`.
+**Start options:** `--prompt`, `--agent` (opencode, claude, codex), `--mode` (plan, build, yolo), `--model`, `--worktree`, `--slug`, `--base`, `--project` (registered project name or path). An issue starts without a worktree, since many only read code and the checkout of a large repo takes minutes: its agent reads `main/` and runs `bork worktree <issue-id> <slug>` when it has code to change. `--worktree` creates it before the agent starts, with a slug generated from the title, and `--slug` or `--base <branch>` imply it. A `setup_script` runs inside the worktree, before the agent starts or at the end of `bork worktree`. A new worktree starts from the freshly fetched remote branch that `main/` tracks, unless `main/` has commits the remote lacks.
 
 **Model per issue:** `--model <name>` on `create`, `start` and `update` is saved on the issue and passed to the agent as `--model <name>` on every launch and resume, e.g. `bork issue start "Review PR 42" --agent claude --model sonnet`. It replaces any `--model`/`-m` in `[agent.<name>].args`. Model names are agent-specific, so changing an issue's agent clears it. OpenCode's TUI has no `--model` flag, so `--model` on an opencode issue is an error. `bork issue update <id> --model ""` clears it.
 

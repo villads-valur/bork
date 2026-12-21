@@ -17,8 +17,6 @@ pub(crate) mod claude;
 pub(crate) mod codex;
 mod cursor;
 mod handoff;
-
-pub use handoff::WorktreeRequest;
 pub(crate) mod opencode;
 pub(crate) mod pi;
 
@@ -237,25 +235,6 @@ pub struct LaunchOutcome {
 /// so bulk launches, which run one after another, can't pick up each
 /// other's ids.
 pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome, AppError> {
-    launch(issue, config, None)
-}
-
-/// [`launch_session`] for an issue that has no worktree yet: the pane
-/// creates it before the setup script and the agent, so the checkout of a
-/// large repo shows in the pane instead of blocking whoever started the issue.
-pub fn launch_session_creating_worktree(
-    issue: &Issue,
-    config: &AppConfig,
-    worktree: &WorktreeRequest,
-) -> Result<LaunchOutcome, AppError> {
-    launch(issue, config, Some(worktree))
-}
-
-fn launch(
-    issue: &Issue,
-    config: &AppConfig,
-    worktree: Option<&WorktreeRequest>,
-) -> Result<LaunchOutcome, AppError> {
     name_is_this_projects(&config.project_name, &config.project_root)?;
     let session_name = issue.session_name(&config.project_name);
     let cwd = &config.project_root;
@@ -276,9 +255,6 @@ fn launch(
 
     let status_dir = config::agent_status_dir(&config.project_root);
     let handoff = handoff::Handoff::prepare(&status_dir, issue)?;
-    if let Some(worktree) = worktree {
-        handoff.request_worktree(worktree)?;
-    }
     let launch_cmd = launch_command(&issue.id)?;
 
     // Snapshot resumes too: the launch command starts fresh when the stored
@@ -408,39 +384,15 @@ struct Prepared {
     replaced_lost_session: bool,
 }
 
-/// Create the worktree `bork issue start` left for the pane and attach it
-/// to this copy of the issue, so setup and the agent's prompt see it.
-/// `create_worktree_in` stores it on the saved issue.
-fn create_requested_worktree(
-    config: &AppConfig,
-    issue: &mut Issue,
-    request: Option<&WorktreeRequest>,
-) -> Result<(), AppError> {
-    let Some(request) = request else {
-        return Ok(());
-    };
-    let created = crate::worktree::create_worktree_in(
-        config,
-        &issue.id,
-        Some(&request.slug),
-        None,
-        request.base_branch.as_deref(),
-    )
-    .map_err(|e| AppError::Launch(format!("could not create the worktree: {e:#}")))?;
-    issue.attach_worktree(created.worktree_dir);
-    Ok(())
-}
-
-/// Body of `bork issue launch <id>`, run inside the agent pane: create the
-/// worktree when `bork issue start` asked for one, run the worktree setup
-/// script if it's due, build the agent command and exec it.
+/// Body of `bork issue launch <id>`, run inside the agent pane: run the
+/// worktree setup script if it's due, build the agent command and exec it.
 /// Reports back to a waiting `launch_session`; when run by hand, records the
 /// result in state.json itself. Only returns on failure.
 pub fn exec_launch(project_root: &Path, issue_id: &str) -> anyhow::Result<()> {
     let config = config::load_config_from(project_root);
     let status_dir = config::agent_status_dir(project_root);
 
-    let (claim, mut issue) = match handoff::Claim::take(&status_dir, issue_id) {
+    let (claim, issue) = match handoff::Claim::take(&status_dir, issue_id) {
         Some((claim, issue)) => (Some(claim), issue),
         None => {
             let state = config::load_state(project_root);
@@ -455,9 +407,7 @@ pub fn exec_launch(project_root: &Path, issue_id: &str) -> anyhow::Result<()> {
 
     // The agent runs through `/bin/sh -c`, so a missing binary would only
     // surface as the shell's "command not found" after reporting success.
-    let worktree = claim.as_ref().and_then(handoff::Claim::worktree_request);
     let prepared = match ensure_agent_installed(&issue, crate::agent_config::command_exists)
-        .and_then(|()| create_requested_worktree(&config, &mut issue, worktree.as_ref()))
         .and_then(|()| prepare_launch(&issue, &config, &status_dir))
     {
         Ok(prepared) => prepared,
@@ -649,11 +599,27 @@ fn setup_prefix(issue: &Issue, config: &AppConfig) -> Option<String> {
     }
     let worktree = issue.worktree.as_deref()?;
     let script = config.setup_script.as_deref()?;
-    Some(format!(
+    Some(setup_command(worktree, script))
+}
+
+fn setup_command(worktree: &str, script: &str) -> String {
+    format!(
         "(cd '{}' && {})",
         shell_escape_single_quotes(worktree),
         script
-    ))
+    )
+}
+
+/// Run the project's setup script in a worktree created outside a launch
+/// (`bork worktree`, usually typed by the issue's own agent), so the agent
+/// doesn't carry on in a checkout without its dependencies. Returns whether
+/// a script is configured and ran.
+pub fn run_worktree_setup(config: &AppConfig, worktree: &str) -> Result<bool, AppError> {
+    let Some(script) = config.setup_script.as_deref() else {
+        return Ok(false);
+    };
+    run_setup(&setup_command(worktree, script), &config.project_root)?;
+    Ok(true)
 }
 
 /// Path for an issue's staged prompt file, scoped to its session name so
@@ -707,6 +673,8 @@ fn issue_prompt(issue: &Issue, config: &AppConfig) -> String {
             prompt.push_str(worktree);
             prompt.push_str(". Do all work for this issue inside that directory.");
         }
+    } else if issue.kind == IssueKind::Agentic {
+        prompt.push_str(&no_worktree_yet(&issue.id));
     }
     let is_review = issue.primary_pr_import_source() == Some(PrImportSource::ReviewRequested);
     if issue.kind == IssueKind::Agentic && !is_review {
@@ -745,18 +713,21 @@ fn kind_brief(issue: &Issue, config: &AppConfig) -> String {
     } else {
         "a regular coding issue"
     };
-    let mut brief = format!(
+    format!(
         "bork changed this issue ({}) to {role}. Keep this conversation and what you learned in it, but from now on follow the instructions below. They replace the ones you started with.\n\n{}",
         issue.id,
         issue_prompt(issue, config)
-    );
-    if issue.kind != IssueKind::Orchestrator && issue.worktree.is_none() {
-        brief.push_str(&format!(
-            "\n\nYou have no worktree yet. Create one with `bork worktree {} <slug>` before changing code.",
-            issue.id
-        ));
-    }
-    brief
+    )
+}
+
+/// What an issue without a worktree is told. Issues start without one, since
+/// many only read code, and the checkout of a large repo takes minutes.
+fn no_worktree_yet(issue_id: &str) -> String {
+    format!(
+        "\n\nYou have no worktree yet. Read the code in main/, and never edit, commit or switch branches there. \
+         Before you change code or need another branch checked out, create a worktree with `bork worktree {issue_id} <slug>` \
+         (add `--base <branch>` to start from an existing branch) and do all the work inside it."
+    )
 }
 
 /// Where the brief for a live session is staged for the agent to read.
@@ -1790,6 +1761,17 @@ mod tests {
     }
 
     #[test]
+    fn fresh_prompt_without_a_worktree_says_how_to_create_one() {
+        let issue = test_issue(AgentKind::OpenCode, AgentMode::Build);
+        let (_, _, prompt) = agent_cmd(&issue, &test_config(), "bork-bork-1", "/tmp/status");
+        let prompt = prompt.unwrap();
+        assert!(prompt.contains("You have no worktree yet"));
+        assert!(prompt.contains("`bork worktree bork-1 <slug>`"));
+        assert!(prompt.contains("never edit, commit or switch branches there"));
+        assert!(!prompt.contains("Assigned worktree"));
+    }
+
+    #[test]
     fn agentic_prompt_asks_to_link_prs() {
         let issue = test_issue(AgentKind::OpenCode, AgentMode::Build);
         let config = test_config();
@@ -1823,6 +1805,7 @@ mod tests {
         assert!(prompt.contains("bork issue start"));
         assert!(prompt.contains("plans/bork-1/planning.md"));
         assert!(!prompt.contains("Assigned worktree"));
+        assert!(!prompt.contains("You have no worktree yet"));
         assert!(!prompt.contains("attach-pr"));
         // The regular default prompt is not used for orchestrators.
         assert!(!prompt.contains("The source code is in main/."));
@@ -2730,81 +2713,6 @@ mod tests {
         assert_eq!(prepared.session_id.as_deref(), Some("ses_1"));
         assert!(prepared.agent_cmd.contains("opencode --session 'ses_1'"));
         assert!(!prepared.replaced_lost_session);
-    }
-
-    /// A project whose `main/` is a git repo with one commit.
-    fn project_with_main_repo() -> (tempfile::TempDir, AppConfig) {
-        let dir = tempfile::tempdir().unwrap();
-        let main_dir = dir.path().join("main");
-        fs::create_dir_all(dir.path().join(".bork")).unwrap();
-        fs::create_dir_all(&main_dir).unwrap();
-        fs::write(main_dir.join("README.md"), "# test").unwrap();
-        for args in [
-            &["init", "--quiet"][..],
-            &["add", "."],
-            &["commit", "--quiet", "-m", "init"],
-        ] {
-            let done = Command::new("git")
-                .args(["-c", "user.email=test@test.com", "-c", "user.name=Test"])
-                .args(args)
-                .current_dir(&main_dir)
-                .output()
-                .unwrap();
-            assert!(done.status.success(), "git {args:?} failed");
-        }
-        let config = AppConfig {
-            project_root: dir.path().to_path_buf(),
-            ..test_config()
-        };
-        (dir, config)
-    }
-
-    #[test]
-    fn the_launch_creates_a_requested_worktree_and_attaches_it() {
-        let (dir, config) = project_with_main_repo();
-        let mut issue = crate::test_support::test_issue("bork-7", crate::types::Column::Todo);
-        issue.setup_ran = true;
-        let request = WorktreeRequest {
-            slug: "fix-bug".into(),
-            base_branch: None,
-        };
-
-        create_requested_worktree(&config, &mut issue, Some(&request)).unwrap();
-
-        assert!(dir.path().join("bork-7-fix-bug/README.md").exists());
-        assert_eq!(issue.worktree.as_deref(), Some("bork-7-fix-bug"));
-        // A fresh checkout: the setup script is due.
-        assert!(!issue.setup_ran);
-    }
-
-    #[test]
-    fn a_launch_without_a_worktree_request_creates_nothing() {
-        let (dir, config) = project_with_main_repo();
-        let mut issue = crate::test_support::test_issue("bork-7", crate::types::Column::Todo);
-
-        create_requested_worktree(&config, &mut issue, None).unwrap();
-
-        assert_eq!(issue.worktree, None);
-        assert!(!dir.path().join("bork-7").exists());
-    }
-
-    #[test]
-    fn a_worktree_that_cannot_be_created_fails_the_launch() {
-        let (dir, config) = project_with_main_repo();
-        fs::create_dir_all(dir.path().join("bork-7-fix-bug")).unwrap();
-        let mut issue = crate::test_support::test_issue("bork-7", crate::types::Column::Todo);
-        let request = WorktreeRequest {
-            slug: "fix-bug".into(),
-            base_branch: None,
-        };
-
-        let err = create_requested_worktree(&config, &mut issue, Some(&request))
-            .unwrap_err()
-            .to_string();
-
-        assert!(err.contains("could not create the worktree"), "{err}");
-        assert!(err.contains("already exists"), "{err}");
-        assert_eq!(issue.worktree, None);
     }
 
     #[test]

@@ -586,13 +586,16 @@ pub fn record_launch(
 }
 
 /// Store `bork issue start`'s launch result: move a Todo card to In Progress
-/// and record the session.
+/// and record the session. With `link_to`, also links the started issue to
+/// that one in the same write. Returns the linked issue's stored id, or None
+/// when `link_to` isn't an issue in this project.
 pub fn record_start(
     project_root: &Path,
     launched: &Issue,
     session_id: Option<String>,
     setup_ran: bool,
-) -> anyhow::Result<()> {
+    link_to: Option<&str>,
+) -> anyhow::Result<Option<String>> {
     with_state(project_root, |state| {
         if let Ok(saved) = find_issue_mut(&mut state.issues, &launched.id) {
             if saved.column == Column::Todo {
@@ -600,7 +603,10 @@ pub fn record_start(
             }
             saved.record_launch(launched.kind, launched.agent_kind, session_id, setup_ran);
         }
-        Ok(())
+        let linked_to = link_to
+            .and_then(|target| set_linked(&mut state.issues, &launched.id, target, true).ok())
+            .map(|(_, target_id)| target_id);
+        Ok(linked_to)
     })
 }
 
@@ -1305,7 +1311,7 @@ mod tests {
                 scope.spawn(move || {
                     start.wait();
                     let session = Some(format!("session-{}", issue.id));
-                    record_start(root, issue, session, false).unwrap();
+                    record_start(root, issue, session, false, None).unwrap();
                 });
             }
             for n in 0..CREATORS {
@@ -1467,26 +1473,21 @@ mod tests {
     }
 
     #[test]
-    fn record_start_moves_a_todo_card_to_in_progress_and_keeps_its_worktree() {
+    fn record_start_links_the_started_issue_in_the_same_write() {
         let dir = setup_project();
         let root = dir.path();
-        seed_issues(root, &["test-1"]);
-        // The copy the launch started from, taken before the pane created
-        // and attached the worktree.
-        let started = config::load_state(root).issues.remove(0);
-        with_issue(root, "test-1", |issue| {
-            issue.attach_worktree("test-1-fix".into());
-            Ok(())
-        })
-        .unwrap();
+        seed_issues(root, &["test-1", "test-2"]);
+        let started = config::load_state(root).issues.remove(1);
 
-        record_start(root, &started, Some("ses_1".into()), true).unwrap();
+        let linked = record_start(root, &started, None, false, Some("TEST-1")).unwrap();
+        assert_eq!(linked.as_deref(), Some("test-1"));
+        let missing = record_start(root, &started, None, false, Some("other-7")).unwrap();
+        assert_eq!(missing, None);
 
-        let saved = config::load_state(root).issues.remove(0);
-        assert_eq!(saved.column, Column::InProgress);
-        assert_eq!(saved.worktree.as_deref(), Some("test-1-fix"));
-        assert_eq!(saved.current_session_id(), Some("ses_1"));
-        assert!(saved.setup_ran);
+        let state = config::load_state(root);
+        assert_eq!(state.issues[0].linked_issues, ["test-2"]);
+        assert_eq!(state.issues[1].linked_issues, ["test-1"]);
+        assert_eq!(state.issues[1].column, Column::InProgress);
     }
 
     #[test]
