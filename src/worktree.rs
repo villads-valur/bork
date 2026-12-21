@@ -90,19 +90,24 @@ pub fn slugify_title(title: &str) -> String {
 /// Best-effort `git fetch origin` so new branches (and `--base origin/xyz`)
 /// resolve against fresh remote refs. Failure (offline, no remote) is
 /// non-fatal and must never block worktree creation.
-fn fetch_origin(main_dir: &Path) -> bool {
-    if fetched_recently(main_dir) {
+fn fetch_origin(main_dir: &Path, project_root: &Path) -> bool {
+    let last_fetch = config::worktree_fetch_marker(project_root);
+    if fetched_recently(&last_fetch) {
         return true;
     }
-    let fetched = git_stdout(main_dir, &["fetch", "origin", "--quiet"]).is_ok();
+    let origin_fetched = git_stdout(main_dir, &["fetch", "origin", "--quiet"]).is_ok();
     // In a fork, main/ tracks another remote than origin. The default start
     // point is main/'s upstream, so that remote has to be fresh too.
-    match tracked_remote(main_dir) {
+    let tracked_fetched = match tracked_remote(main_dir) {
         Some(remote) if remote != "origin" => {
             git_stdout(main_dir, &["fetch", &remote, "--quiet"]).is_ok()
         }
-        _ => fetched,
+        _ => origin_fetched,
+    };
+    if origin_fetched && tracked_fetched {
+        let _ = std::fs::write(&last_fetch, "");
     }
+    tracked_fetched
 }
 
 /// The remote main/'s current branch tracks, if any.
@@ -119,13 +124,12 @@ fn tracked_remote(main_dir: &Path) -> Option<String> {
 /// A fetch this recent is fresh enough to branch from.
 const FETCH_FRESH_FOR: Duration = Duration::from_secs(60);
 
-/// Whether main/ was fetched within `FETCH_FRESH_FOR`. Callers queued on the
-/// creation lock would otherwise each repeat the fetch the one ahead just ran.
-fn fetched_recently(main_dir: &Path) -> bool {
-    let Ok(fetch_head) = git_stdout(main_dir, &["rev-parse", "--git-path", "FETCH_HEAD"]) else {
-        return false;
-    };
-    std::fs::metadata(main_dir.join(fetch_head))
+/// Whether `fetch_origin` ran a full fetch within `FETCH_FRESH_FOR`. Callers
+/// queued on the creation lock would otherwise each repeat the fetch the one
+/// ahead just ran. Not git's `FETCH_HEAD`: any fetch writes that, including
+/// the board's fetch of a single branch, which doesn't bring in new branches.
+fn fetched_recently(last_fetch: &Path) -> bool {
+    std::fs::metadata(last_fetch)
         .and_then(|file| file.modified())
         .ok()
         .and_then(|fetched_at| fetched_at.elapsed().ok())
@@ -251,7 +255,7 @@ pub fn create_worktree_in(
 
     // Refresh remote refs before branching so the new worktree isn't based on
     // a stale view of the remote.
-    let fetched = fetch_origin(&main_dir);
+    let fetched = fetch_origin(&main_dir, &config.project_root);
     // The upstream is only where the branch starts, so it isn't tracked: the
     // branch is pushed under its own name.
     let start_point: Vec<String> = match base_branch {
@@ -1036,15 +1040,47 @@ mod tests {
         assert!(!project.join("bork-1-second/AHEAD.md").exists());
 
         // Once the last fetch is over a minute old, the next worktree fetches.
-        let fetch_head = fs::File::options()
+        let last_fetch = fs::File::options()
             .write(true)
-            .open(main_dir.join(".git/FETCH_HEAD"))
+            .open(config::worktree_fetch_marker(&project))
             .unwrap();
-        fetch_head
+        last_fetch
             .set_modified(std::time::SystemTime::now() - Duration::from_secs(120))
             .unwrap();
         create_worktree_in(&cfg, "bork-1", Some("third"), None, None).unwrap();
         assert!(project.join("bork-1-third/AHEAD.md").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_single_branch_fetch_by_the_board_does_not_count_as_a_recent_fetch() {
+        let (tmp, project, cfg) = setup_test_project();
+        let main_dir = project.join("main");
+        git_in(&main_dir, &["push", "-u", "origin", "HEAD"]);
+
+        let other = clone_bare_to_other(&tmp);
+        git_in(&other, &["checkout", "-b", "feature-remote"]);
+        fs::write(other.join("REMOTE_MARKER.md"), "marker").unwrap();
+        git_in(&other, &["add", "."]);
+        git_in(&other, &["commit", "-m", "remote marker"]);
+        git_in(&other, &["push", "origin", "feature-remote"]);
+
+        // What the board's git poller runs: it updates FETCH_HEAD without
+        // bringing in the new branch.
+        let branch = git_in(&main_dir, &["symbolic-ref", "--short", "HEAD"]);
+        let branch = String::from_utf8_lossy(&branch.stdout).trim().to_string();
+        git_in(&main_dir, &["fetch", "--quiet", "origin", &branch]);
+
+        create_worktree_in(
+            &cfg,
+            "bork-1",
+            Some("fix-bug"),
+            None,
+            Some("origin/feature-remote"),
+        )
+        .unwrap();
+        assert!(project.join("bork-1-fix-bug/REMOTE_MARKER.md").exists());
 
         let _ = fs::remove_dir_all(&tmp);
     }

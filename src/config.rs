@@ -809,6 +809,12 @@ pub fn lock_worktree_creation(project_root: &Path) -> Option<fs::File> {
     lock_exclusive(&config_dir(project_root).join("worktree.lock")).ok()
 }
 
+/// Written after each full fetch a worktree creation runs. Its age says
+/// whether the next one can skip the fetch.
+pub fn worktree_fetch_marker(project_root: &Path) -> PathBuf {
+    config_dir(project_root).join("worktree-fetched")
+}
+
 fn flock_file(path: &Path, operation: libc::c_int) -> std::io::Result<fs::File> {
     let file = fs::OpenOptions::new()
         .create(true)
