@@ -62,7 +62,10 @@ use crossterm::{
         disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen, SetTitle,
     },
 };
-use ratatui::{backend::CrosstermBackend, Terminal};
+use ratatui::{
+    backend::{Backend, CrosstermBackend},
+    Terminal,
+};
 
 use app::{App, Project, ProjectId};
 use global_config::ReloadResult;
@@ -2848,22 +2851,15 @@ fn record_ui_panic(project_root: &Path, wrapper_error_path: Option<&Path>, messa
     config::append_error_log(project_root, &[line]);
 }
 
-/// The error a board exits with is only printed in the terminal that
-/// started it, which is gone once that terminal is reused or closed.
 fn record_board_exit_error(project_root: &Path, error: &anyhow::Error) {
     let message = format!("{error:#}").replace('\n', " ");
     config::append_error_log(project_root, &[format!("bork exited: {message}")]);
 }
 
-/// Makes the next draw repaint the whole screen, after something else drew
-/// on it. Not `Terminal::clear`: that first asks the terminal where the
-/// cursor is, and no answer within 2 seconds is an error that ends the
-/// board.
-fn repaint_from_scratch<B: ratatui::backend::Backend>(
-    terminal: &mut Terminal<B>,
-) -> Result<(), B::Error> {
-    let size = terminal.size()?;
-    terminal.resize(ratatui::layout::Rect::new(0, 0, size.width, size.height))
+/// Not `Terminal::clear`: that waits 2 seconds for the terminal to report
+/// its cursor, and no reply is an error that ends the board.
+fn repaint_from_scratch<B: Backend>(terminal: &mut Terminal<B>) -> Result<(), B::Error> {
+    terminal.resize(terminal.size()?.into())
 }
 
 fn report_worker_panics(app: &mut App) -> bool {
@@ -4945,17 +4941,26 @@ mod tests {
         );
     }
 
-    /// A terminal that never answers the cursor position query.
-    struct NoCursorReply(ratatui::backend::TestBackend);
+    use ratatui::{
+        backend::{ClearType, TestBackend, WindowSize},
+        buffer::Cell,
+        layout::{Position, Size},
+    };
 
-    impl ratatui::backend::Backend for NoCursorReply {
+    struct NoCursorReply(TestBackend);
+
+    fn infallible<T>(result: Result<T, std::convert::Infallible>) -> io::Result<T> {
+        result.map_err(|never| match never {})
+    }
+
+    impl Backend for NoCursorReply {
         type Error = io::Error;
 
         fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
         where
-            I: Iterator<Item = (u16, u16, &'a ratatui::buffer::Cell)>,
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
         {
-            self.0.draw(content).map_err(|never| match never {})
+            infallible(self.0.draw(content))
         }
 
         fn hide_cursor(&mut self) -> io::Result<()> {
@@ -4966,35 +4971,30 @@ mod tests {
             Ok(())
         }
 
-        fn get_cursor_position(&mut self) -> io::Result<ratatui::layout::Position> {
+        fn get_cursor_position(&mut self) -> io::Result<Position> {
             Err(io::Error::other(
                 "The cursor position could not be read within a normal duration",
             ))
         }
 
-        fn set_cursor_position<P: Into<ratatui::layout::Position>>(
-            &mut self,
-            _position: P,
-        ) -> io::Result<()> {
+        fn set_cursor_position<P: Into<Position>>(&mut self, _position: P) -> io::Result<()> {
             Ok(())
         }
 
         fn clear(&mut self) -> io::Result<()> {
-            self.0.clear().map_err(|never| match never {})
+            infallible(self.0.clear())
         }
 
-        fn clear_region(&mut self, clear_type: ratatui::backend::ClearType) -> io::Result<()> {
-            self.0
-                .clear_region(clear_type)
-                .map_err(|never| match never {})
+        fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+            infallible(self.0.clear_region(clear_type))
         }
 
-        fn size(&self) -> io::Result<ratatui::layout::Size> {
-            self.0.size().map_err(|never| match never {})
+        fn size(&self) -> io::Result<Size> {
+            infallible(self.0.size())
         }
 
-        fn window_size(&mut self) -> io::Result<ratatui::backend::WindowSize> {
-            self.0.window_size().map_err(|never| match never {})
+        fn window_size(&mut self) -> io::Result<WindowSize> {
+            infallible(self.0.window_size())
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -5004,17 +5004,17 @@ mod tests {
 
     #[test]
     fn repainting_works_on_a_terminal_that_never_reports_its_cursor() {
-        let backend = NoCursorReply(ratatui::backend::TestBackend::new(12, 1));
-        let mut terminal = Terminal::new(backend).unwrap();
+        let mut terminal = Terminal::new(NoCursorReply(TestBackend::new(12, 1))).unwrap();
         let draw_board = |terminal: &mut Terminal<NoCursorReply>| {
             terminal
                 .draw(|frame| frame.render_widget("board", frame.area()))
                 .unwrap();
         };
         draw_board(&mut terminal);
-        // What a popup or an editor leaves behind: a screen that no longer
-        // shows what bork last drew.
-        ratatui::backend::Backend::clear(&mut terminal.backend_mut().0).unwrap();
+        let popup_draws_over_the_board = |terminal: &mut Terminal<NoCursorReply>| {
+            terminal.backend_mut().0.clear().unwrap();
+        };
+        popup_draws_over_the_board(&mut terminal);
 
         repaint_from_scratch(&mut terminal).unwrap();
         draw_board(&mut terminal);
