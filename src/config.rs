@@ -803,6 +803,12 @@ pub fn lock_exclusive(path: &Path) -> std::io::Result<fs::File> {
     flock_file(path, libc::LOCK_EX)
 }
 
+/// The project's lock for creating a worktree, held until the returned file
+/// is dropped. `None` when it can't be taken, which never blocks the caller.
+pub fn lock_worktree_creation(project_root: &Path) -> Option<fs::File> {
+    lock_exclusive(&config_dir(project_root).join("worktree.lock")).ok()
+}
+
 fn flock_file(path: &Path, operation: libc::c_int) -> std::io::Result<fs::File> {
     let file = fs::OpenOptions::new()
         .create(true)

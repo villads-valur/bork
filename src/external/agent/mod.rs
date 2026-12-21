@@ -454,10 +454,7 @@ fn prepare_launch(
 ) -> Result<Prepared, AppError> {
     let session_name = issue.session_name(&config.project_name);
 
-    let setup = setup_prefix(issue, config);
-    if let Some(prefix) = &setup {
-        run_setup(prefix, &config.project_root)?;
-    }
+    let setup_ran = run_setup_if_due(issue, config)?;
 
     // A stored session the agent no longer has (e.g. Claude cleaned up the
     // transcript) would fail to resume, so launch fresh instead.
@@ -489,7 +486,7 @@ fn prepare_launch(
     Ok(Prepared {
         agent_cmd,
         session_id,
-        setup_ran: setup.is_some(),
+        setup_ran,
         replaced_lost_session,
     })
 }
@@ -599,26 +596,21 @@ fn setup_prefix(issue: &Issue, config: &AppConfig) -> Option<String> {
     }
     let worktree = issue.worktree.as_deref()?;
     let script = config.setup_script.as_deref()?;
-    Some(setup_command(worktree, script))
-}
-
-fn setup_command(worktree: &str, script: &str) -> String {
-    format!(
+    Some(format!(
         "(cd '{}' && {})",
         shell_escape_single_quotes(worktree),
         script
-    )
+    ))
 }
 
-/// Run the project's setup script in a worktree created outside a launch
-/// (`bork worktree`, usually typed by the issue's own agent), so the agent
-/// doesn't carry on in a checkout without its dependencies. Returns whether
-/// a script is configured and ran.
-pub fn run_worktree_setup(config: &AppConfig, worktree: &str) -> Result<bool, AppError> {
-    let Some(script) = config.setup_script.as_deref() else {
+/// Run the setup script in the issue's worktree when it is due (see
+/// `setup_prefix`). Returns whether it ran, for the caller to record in
+/// `Issue::setup_ran`.
+pub fn run_setup_if_due(issue: &Issue, config: &AppConfig) -> Result<bool, AppError> {
+    let Some(prefix) = setup_prefix(issue, config) else {
         return Ok(false);
     };
-    run_setup(&setup_command(worktree, script), &config.project_root)?;
+    run_setup(&prefix, &config.project_root)?;
     Ok(true)
 }
 

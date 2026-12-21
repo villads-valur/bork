@@ -4153,12 +4153,11 @@ mod tests {
         assert_eq!(kind, Some(IssueKind::Orchestrator));
     }
 
-    /// Whether `bork issue start <args>` creates the worktree itself.
+    fn parse_start(args: &[&str]) -> Result<Cli, clap::Error> {
+        parse_cli(&[&["issue", "start", "Title"], args].concat())
+    }
+
     fn start_creates_worktree(args: &[&str]) -> bool {
-        let args: Vec<&str> = ["issue", "start", "Title"]
-            .into_iter()
-            .chain(args.iter().copied())
-            .collect();
         let Some(Command::Issue {
             command:
                 IssueCommand::Start {
@@ -4167,7 +4166,7 @@ mod tests {
                     base,
                     ..
                 },
-        }) = parse_cli(&args).unwrap().command
+        }) = parse_start(args).unwrap().command
         else {
             panic!("expected `issue start`");
         };
@@ -4186,13 +4185,9 @@ mod tests {
     #[test]
     fn issue_start_still_takes_the_old_no_worktree_flag() {
         assert!(!start_creates_worktree(&["--no-worktree"]));
-        // It can't be combined with a flag that asks for a worktree.
         for asks in [&["--worktree"][..], &["--slug", "x"], &["--base", "main"]] {
-            let args: Vec<&str> = ["issue", "start", "Title", "--no-worktree"]
-                .into_iter()
-                .chain(asks.iter().copied())
-                .collect();
-            assert!(parse_cli(&args).is_err(), "{asks:?} was accepted");
+            let args = [&["--no-worktree"], asks].concat();
+            assert!(parse_start(&args).is_err(), "{asks:?} was accepted");
         }
     }
 
