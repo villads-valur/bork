@@ -17,6 +17,23 @@ pub const BORK_ISSUE_ID_VAR: &str = "BORK_ISSUE_ID";
 /// write to.
 pub const BORK_STATUS_DIR_VAR: &str = "BORK_STATUS_DIR";
 
+/// Env var exported into every agent pane with the bork binary its status
+/// hooks run, so they don't depend on the agent's `PATH`.
+pub const BORK_BIN_VAR: &str = "BORK_BIN";
+
+/// The bork binary an agent's hooks should run: the one `BORK_BIN` already
+/// names, else this one.
+pub fn bork_bin() -> String {
+    std::env::var(BORK_BIN_VAR)
+        .ok()
+        .filter(|path| !path.is_empty())
+        .or_else(|| {
+            let exe = std::env::current_exe().ok()?;
+            Some(exe.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| "bork".to_string())
+}
+
 const SHELLS: &[&str] = &[
     "sh", "bash", "zsh", "fish", "dash", "ksh", "tcsh", "csh", "nu",
 ];
