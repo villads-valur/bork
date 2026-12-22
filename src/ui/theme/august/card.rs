@@ -12,13 +12,17 @@ use crate::app::CardSize;
 use crate::attention::Attention;
 use crate::types::{AgentStatus, Issue, IssueKind, MergeQueueState, PrState};
 use crate::ui::card::{
-    comments_badge, highlight_spans, kind_badge, link_badge, roll_up_spans, CardContext,
+    agent_detail_line, agent_line, comments_badge, highlight_spans, kind_badge, link_badge,
+    roll_up_spans, CardContext,
 };
 use crate::ui::card_facts::{CardFacts, CardPr, CardPrs, Need, PrProblem, PrProgress, PrTally};
 use crate::ui::styles;
 
 /// Rows a card spends on its frame.
 const FRAME_ROWS: u16 = 2;
+
+/// Columns the agent symbol takes before the status label: "◈ ".
+const STATUS_LABEL_INDENT: usize = 2;
 
 /// Least room a Linear chip is shown in, cut as needed.
 const MIN_CHIP_WIDTH: usize = 3;
@@ -31,7 +35,13 @@ pub fn card_height(ctx: &CardContext, card_size: CardSize) -> u16 {
     let problem_rows = pr_view(&facts.prs, facts.missing_pr_status, usize::MAX, card_size)
         .problems
         .len() as u16;
-    FRAME_ROWS + 1 + u16::from(has_status) + problem_rows + u16::from(has_footer_chips(ctx))
+    let has_detail = agent_detail_line(ctx, STATUS_LABEL_INDENT, usize::MAX).is_some();
+    FRAME_ROWS
+        + 1
+        + u16::from(has_status)
+        + u16::from(has_detail)
+        + problem_rows
+        + u16::from(has_footer_chips(ctx))
 }
 
 pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: CardSize) {
@@ -139,6 +149,7 @@ pub fn render_card(frame: &mut Frame, ctx: &CardContext, area: Rect, card_size: 
     if let Some(status) = status_spans(ctx, *review_request, *attention) {
         lines.push(Line::from(styles::fit_spans(status, max_width)));
     }
+    lines.extend(agent_detail_line(ctx, STATUS_LABEL_INDENT, max_width));
     lines.extend(pr_view(prs, *missing_pr_status, max_width, card_size).problems);
     if has_footer_chips(ctx) {
         lines.push(Line::from(footer_chips(ctx, max_width)));
@@ -184,31 +195,25 @@ fn status_spans(
     attention: Option<Attention>,
 ) -> Option<Vec<Span<'static>>> {
     let mut spans = Vec::new();
-    if ctx.issue.kind != IssueKind::NonAgentic && ctx.agent_status == AgentStatus::Busy {
-        let label = ctx
-            .activity
-            .filter(|activity| !activity.is_empty())
-            .unwrap_or("working");
+    let agent = &ctx.facts.agent;
+    let has_news = matches!(
+        ctx.agent_status,
+        AgentStatus::Busy
+            | AgentStatus::WaitingInput
+            | AgentStatus::WaitingPermission
+            | AgentStatus::WaitingApproval
+    ) || agent.unread_reply.is_some()
+        || agent.quiet_for.is_some();
+    if ctx.issue.kind != IssueKind::NonAgentic && has_news {
+        let line = agent_line(ctx);
+        let working = ctx.agent_status == AgentStatus::Busy
+            && ctx.activity.is_none_or(|activity| activity.is_empty());
+        let label = if working { "working" } else { &line.label };
         spans.push(Span::styled(
-            ctx.agent_status.symbol(),
-            Style::default().fg(styles::agent_status_color(&ctx.agent_status)),
+            line.symbol,
+            Style::default().fg(line.symbol_color),
         ));
-        spans.push(Span::styled(format!(" {label}"), styles::dim_style()));
-    } else if ctx.facts.agent.busy_is_stale {
-        spans.push(Span::styled(
-            ctx.agent_status.symbol(),
-            Style::default().fg(styles::agent_status_color(&ctx.agent_status)),
-        ));
-        spans.push(Span::styled(" busy?", styles::dim_style()));
-    } else if let Some(reply) = ctx.facts.agent.unread_reply {
-        spans.push(Span::styled(
-            styles::UNREAD_SYMBOL,
-            Style::default().fg(styles::UNREAD),
-        ));
-        spans.push(Span::styled(
-            format!(" {reply}"),
-            Style::default().fg(styles::TEXT),
-        ));
+        spans.push(Span::styled(format!(" {label}"), line.label_style));
     }
     if review_request {
         push_separated(
@@ -216,22 +221,16 @@ fn status_spans(
             Span::styled("review", Style::default().fg(Color::Yellow)),
         );
     }
-    if let Some(attention) = attention.filter(|attention| !shown_with_the_prs(*attention)) {
-        let (badge, color) = styles::attention_badge(attention);
+    let badge = attention
+        .filter(|attention| !shown_with_the_prs(*attention))
+        .and_then(styles::attention_badge);
+    if let Some((badge, color)) = badge {
         push_separated(
             &mut spans,
             Span::styled(
                 badge,
                 Style::default().fg(color).add_modifier(Modifier::BOLD),
             ),
-        );
-    }
-    // What a waiting agent asks goes last, so a narrow card cuts the
-    // question and never the badge.
-    if let Some(prompt) = ctx.facts.agent.prompt {
-        push_separated(
-            &mut spans,
-            Span::styled(prompt.to_string(), Style::default().fg(styles::TEXT)),
         );
     }
     (!spans.is_empty()).then_some(spans)

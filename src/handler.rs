@@ -7910,7 +7910,7 @@ mod tests {
     }
 
     #[test]
-    fn august_card_shows_what_a_waiting_agent_asks_after_its_badge() {
+    fn august_card_shows_what_a_waiting_agent_asks_on_its_own_row() {
         let app = test_app();
         let issue = test_issue("bork-1", Column::InProgress);
         let waiting = |ctx: &mut crate::ui::card::CardContext| {
@@ -7920,37 +7920,53 @@ mod tests {
         };
 
         let rows = buffer_rows(&august_card(&app, &issue, 60, waiting));
-        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert!(rows[2].contains("◈ question"), "{}", rows[2]);
+        assert!(!rows[2].contains("? question"), "{}", rows[2]);
         assert!(
-            rows[2].contains("? question · Which colour do you prefer, red or blue?"),
+            rows[3].contains("  Which colour do you prefer, red or blue?"),
             "{}",
-            rows[2]
+            rows[3]
         );
 
-        // A narrow card cuts the question, never the badge.
         let rows = buffer_rows(&august_card(&app, &issue, 30, waiting));
-        assert!(rows[2].contains("? question · Which"), "{}", rows[2]);
+        assert!(
+            rows[3].contains("  Which colour do you p..."),
+            "{}",
+            rows[3]
+        );
     }
 
     #[test]
-    fn august_card_shows_an_unread_reply_and_a_stale_busy_status() {
+    fn august_card_shows_an_unread_reply_and_a_quiet_busy_status() {
         let app = test_app();
         let issue = test_issue("bork-1", Column::InProgress);
+        let unread = |question| {
+            move |ctx: &mut crate::ui::card::CardContext| {
+                ctx.agent_status = crate::types::AgentStatus::Idle;
+                ctx.facts.agent.unread_reply = Some(crate::app::UnreadReply {
+                    age_secs: Some(12 * 60),
+                    question,
+                });
+            }
+        };
 
-        let rows = buffer_rows(&august_card(&app, &issue, 50, |ctx| {
-            ctx.agent_status = crate::types::AgentStatus::Idle;
-            ctx.facts.agent.unread_reply = Some("Should I open a PR?");
-        }));
+        let rows = buffer_rows(&august_card(&app, &issue, 50, unread(None)));
         assert_eq!(rows.len(), 4, "{rows:?}");
-        assert!(rows[2].contains("◉ Should I open a PR?"), "{}", rows[2]);
+        assert!(rows[2].contains("◉ replied 12m ago"), "{}", rows[2]);
+
+        let asked = unread(Some("Should I open a PR?"));
+        let rows = buffer_rows(&august_card(&app, &issue, 50, asked));
+        assert_eq!(rows.len(), 5, "{rows:?}");
+        assert!(rows[2].contains("◉ asked 12m ago"), "{}", rows[2]);
+        assert!(rows[3].contains("  Should I open a PR?"), "{}", rows[3]);
 
         let rows = buffer_rows(&august_card(&app, &issue, 50, |ctx| {
             ctx.agent_status = crate::types::AgentStatus::Unknown;
-            ctx.facts.agent.busy_is_stale = true;
+            ctx.facts.agent.quiet_for = Some(2 * 3600);
         }));
-        assert!(rows[2].contains("? busy?"), "{}", rows[2]);
+        assert!(rows[2].contains("● busy · quiet 2h"), "{}", rows[2]);
     }
-
     #[test]
     fn august_card_marks_a_running_session_before_its_heading() {
         let app = test_app();

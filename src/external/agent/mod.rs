@@ -7,7 +7,9 @@ use std::time::Duration;
 
 use crate::config::{self, AppConfig};
 use crate::error::AppError;
-use crate::external::process::{self, BORK_ISSUE_ID_VAR, BORK_SESSION_VAR, BORK_STATUS_DIR_VAR};
+use crate::external::process::{
+    self, BORK_BIN_VAR, BORK_ISSUE_ID_VAR, BORK_SESSION_VAR, BORK_STATUS_DIR_VAR,
+};
 use crate::external::{github, mux};
 use crate::types::{
     AgentKind, AgentMode, Issue, IssueKind, LinkedGithubPr, LinkedLinear, PrImportSource,
@@ -100,7 +102,7 @@ pub struct LaunchContext<'a> {
     pub issue: &'a Issue,
     /// The tmux launch cwd, also used when minting workspace-scoped chat ids.
     pub project_root: &'a Path,
-    /// `export BORK_SESSION=... BORK_STATUS_DIR=... BORK_ISSUE_ID=...`
+    /// `export BORK_SESSION=... BORK_STATUS_DIR=... BORK_ISSUE_ID=... BORK_BIN=...`
     pub env_prefix: &'a str,
     /// Trailing args (leading space when non-empty).
     pub trailing: &'a str,
@@ -273,6 +275,7 @@ pub fn launch_session(issue: &Issue, config: &AppConfig) -> Result<LaunchOutcome
             (BORK_SESSION_VAR, &session_name),
             (BORK_STATUS_DIR_VAR, status_dir_str),
             (BORK_ISSUE_ID_VAR, &issue.id),
+            (BORK_BIN_VAR, &process::bork_bin()),
         ],
     )?;
     let started = start_in_session(&session_name, &launch_cmd, &handoff);
@@ -778,10 +781,12 @@ fn build_agent_cmd(
     prompt_path_str: &str,
 ) -> (String, Option<String>, Option<String>) {
     let env_prefix = format!(
-        "export {BORK_SESSION_VAR}='{}' {BORK_STATUS_DIR_VAR}='{}' {BORK_ISSUE_ID_VAR}='{}'",
+        "export {BORK_SESSION_VAR}='{}' {BORK_STATUS_DIR_VAR}='{}' {BORK_ISSUE_ID_VAR}='{}' \
+         {BORK_BIN_VAR}='{}'",
         shell_escape_single_quotes(session_name),
         shell_escape_single_quotes(status_dir_str),
         shell_escape_single_quotes(&issue.id),
+        shell_escape_single_quotes(&process::bork_bin()),
     );
 
     // Lazy: a plain resume carries no prompt. Returned verbatim (no shell
@@ -2386,6 +2391,9 @@ mod tests {
         assert!(
             cmd.starts_with("export BORK_SESSION='my-session' BORK_STATUS_DIR='/path/to/status'")
         );
+        // The hooks run this bork, wherever the agent's PATH points.
+        let exports = cmd.split(';').next().unwrap();
+        assert!(exports.contains(" BORK_BIN='/"), "{exports}");
     }
 
     fn config_with_launch(

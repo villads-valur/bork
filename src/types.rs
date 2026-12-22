@@ -255,7 +255,7 @@ impl AgentStatus {
             Self::WaitingInput | Self::WaitingPermission | Self::WaitingApproval => "◈",
             Self::Error => "✗",
             Self::Exited => "◌",
-            Self::Unknown => "?",
+            Self::Unknown => "○",
         }
     }
 }
@@ -271,7 +271,7 @@ impl fmt::Display for AgentStatus {
             Self::WaitingApproval => write!(f, "needs approval"),
             Self::Error => write!(f, "error"),
             Self::Exited => write!(f, "agent exited"),
-            Self::Unknown => write!(f, "unknown"),
+            Self::Unknown => write!(f, "no status"),
         }
     }
 }
@@ -285,7 +285,8 @@ pub struct AgentStatusInfo {
     /// approved. One line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
-    /// One line of the message that ended the agent's last turn.
+    /// The question the agent's last turn ended on, if its last line was one.
+    /// Status files written by older hooks hold its first line instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
     /// When that turn ended, in milliseconds like `updated_at`.

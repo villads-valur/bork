@@ -5,7 +5,7 @@
 //! Themes destructure [`CardFacts`] without `..`, so a new fact fails to
 //! build until every theme decides what to do with it.
 
-use crate::app::Project;
+use crate::app::{Project, UnreadReply};
 use crate::attention::Attention;
 use crate::stack::StackChecks;
 use crate::types::{
@@ -38,10 +38,10 @@ pub struct CardFacts<'a> {
 pub struct AgentReport<'a> {
     /// What a waiting agent asks.
     pub prompt: Option<&'a str>,
-    /// The last line of a finished turn you haven't looked at.
-    pub unread_reply: Option<&'a str>,
-    /// It said busy long ago and nothing since.
-    pub busy_is_stale: bool,
+    /// A finished turn you haven't looked at.
+    pub unread_reply: Option<UnreadReply<'a>>,
+    /// Seconds since it said busy, when that is long ago with nothing since.
+    pub quiet_for: Option<u64>,
 }
 
 /// The card's PRs.
@@ -82,7 +82,7 @@ impl<'a> CardFacts<'a> {
             agent: AgentReport {
                 prompt: project.agent_prompt(issue),
                 unread_reply: project.unread_reply(issue),
-                busy_is_stale: project.agent_busy_is_stale(issue),
+                quiet_for: project.agent_quiet_for(issue),
             },
             prs: card_prs(project, issue, pr),
             missing_pr_status: (!live.github_loading()).then(|| live.missing_github_status()),
