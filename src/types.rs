@@ -285,7 +285,7 @@ pub struct AgentStatusInfo {
     /// approved. One line.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
-    /// The last question in the message that ended the agent's last turn.
+    /// The question the agent's last turn ended on, if its last line was one.
     /// Status files written by older hooks hold its first line instead.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,

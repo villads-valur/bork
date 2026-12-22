@@ -197,7 +197,7 @@ Bork ships with hooks that report agent status (Idle, Busy, Waiting, Error) back
 - **Claude Code**: Adds hooks to `settings.json`
 - **Codex**: Adds hooks to `~/.codex/hooks.json` and enables `features.codex_hooks = true` in `~/.codex/config.toml`. Codex may ask you to trust the hooks again after they change
 
-The Claude Code and Codex hooks run `bork agent-hook`, so `bork` must be on the agent's `PATH`. Run `bork install` again after updating bork to pick up changed hooks.
+The Claude Code and Codex hooks run `bork agent-hook` with the bork that launched the session (exported as `BORK_BIN`), falling back to `bork` on the agent's `PATH`. Run `bork install` again after updating bork to pick up changed hooks.
 - **Pi**: Installs a status extension to `~/.pi/agent/extensions/bork-status.ts`
 - **Cursor**: Installs nothing, on purpose. `cursor-agent` never fires a `stop` event, so there is no Idle signal, and hooks that only ever write Busy would leave every Cursor card stuck on Busy until it greys out as quiet. With no status file, bork shows a live Cursor session as Idle instead.
 
@@ -666,7 +666,7 @@ Each issue card shows the current agent status:
 | `🌿` | Worktree branch detected |
 | `🔌` | Dev server listening on a TCP port |
 
-A waiting card counts as needing you. When the card has a free row, the question or the command to approve is shown under the status. An unread reply stays marked until you open the session, and if it ends with a question (`asked`), that question is shown under the status too. It does not count as needing you, and the header shows it separately as `◉ N unread`. Unread replies need tmux and a Claude Code or Codex agent, and a restart of bork can mark a reply you read while attached as unread once.
+A waiting card counts as needing you. When the card has a free row, the question or the command to approve is shown under the status. An unread reply stays marked until you open the session, and if its last line is a question (`asked`), that question is shown under the status too. It does not count as needing you, and the header shows it separately as `◉ N unread`. Unread replies need tmux and a Claude Code or Codex agent, and a restart of bork can mark a reply you read while attached as unread once.
 
 Bork doesn't guess when it can't tell what an agent is doing. A status written before the session started is ignored, an agent that quit shows as exited whatever it last reported, and a long silence after Busy shows as a greyed-out busy with how long it has been quiet instead of flipping to Idle. None of these counts as needing you. These checks need tmux.
 

@@ -168,14 +168,16 @@ fn permission_subject(input: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
-/// The last question a finished turn asks, since that is what waits on
-/// you. A reply without one is a summary, which the card doesn't show.
+/// The question a finished turn ends on, since that is what waits on you.
+/// A reply that ends on anything else is a summary, which the card doesn't
+/// show, even when it asks something further up.
 fn asked_question(message: &str) -> Option<String> {
     let emphasis = |c: char| matches!(c, '*' | '_' | '`');
     let line = message
         .lines()
         .map(|line| line.trim().trim_matches(emphasis))
-        .rfind(|line| line.ends_with('?'))?;
+        .rfind(|line| !line.is_empty())
+        .filter(|line| line.ends_with('?'))?;
     // Keep the question mark when the line is cut.
     let question = one_line(line.trim_end_matches('?'), MAX_TEXT_CHARS - 1)?;
     Some(format!("{question}?"))
@@ -302,11 +304,22 @@ mod tests {
     fn a_finished_turn_records_its_reply_and_when() {
         let status = claude(json!({
             "hook_event_name": "Stop",
-            "last_assistant_message": "Done with the refactor.\n\nShould I open a PR?\n\nTests pass.",
+            "last_assistant_message": "Done with the refactor.\n\nTests pass.\n\nShould I open a PR?\n",
         }))
         .unwrap();
         assert_eq!(status.status, AgentStatus::Idle);
         assert_eq!(status.reply.as_deref(), Some("Should I open a PR?"));
+        assert_eq!(status.replied_at, Some(NOW));
+    }
+
+    #[test]
+    fn a_question_further_up_a_reply_is_not_what_it_ends_on() {
+        let status = claude(json!({
+            "hook_event_name": "Stop",
+            "last_assistant_message": "## Why did it fail?\n\nThe socket raced. Fixed now.",
+        }))
+        .unwrap();
+        assert_eq!(status.reply, None);
         assert_eq!(status.replied_at, Some(NOW));
     }
 
