@@ -201,7 +201,7 @@ The Claude Code and Codex hooks run `bork agent-hook` with the bork that launche
 - **Pi**: Installs a status extension to `~/.pi/agent/extensions/bork-status.ts`
 - **Cursor**: Installs nothing, on purpose. `cursor-agent` never fires a `stop` event, so there is no Idle signal, and hooks that only ever write Busy would leave every Cursor card stuck on Busy until it greys out as quiet. With no status file, bork shows a live Cursor session as Idle instead.
 
-`bork install` also writes the `worktree` and `bork-cli` skills to every registered project, at `.claude/skills/` (Claude Code) and `.agents/skills/` (the cross-agent standard read by Pi and others). `bork update` does the same, and `bork install --skills` does only that. Projects whose folder is missing are skipped. These two skills are always overwritten, so put your own instructions in `AGENTS.md` or a separate skill. When `multiplexer` is `rex` or `auto` and `rex` is on `PATH`, it adds the [Rex Ctrl+q binding and palette actions](#rex-terminal-experimental) to Rex's `init.lua` as well.
+`bork install` also writes the `worktree` and `bork-cli` skills to every registered project, at `.claude/skills/` (Claude Code) and `.agents/skills/` (the cross-agent standard read by Pi and others). So does `bork update`, and `bork install --skills` writes only the skills. Your edits to these two are overwritten, so put your own instructions in `AGENTS.md` or a separate skill. When `multiplexer` is `rex` or `auto` and `rex` is on `PATH`, it adds the [Rex Ctrl+q binding and palette actions](#rex-terminal-experimental) to Rex's `init.lua` as well.
 
 These are installed automatically by `bork init`. Use `bork install` / `bork uninstall` to manage them manually.
 

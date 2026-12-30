@@ -91,7 +91,7 @@ git -C main worktree list
 
 ## Finishing an issue
 
-When work is done and merged, move the issue to Done. This keeps its worktree:
+When the work is merged, move the issue to Done. This keeps its worktree:
 
 ```bash
 bork issue move {issue-id} done
@@ -99,7 +99,7 @@ bork issue move {issue-id} done
 
 ## Removing a worktree
 
-Only remove a worktree when the user asks for it. Archiving the issue kills its tmux session, runs the project's `teardown_script` (if configured) inside the worktree, removes the worktree, and moves the issue to Done:
+Only do this when the user asks. Archiving the issue kills its tmux session, runs the project's `teardown_script` (if configured) inside the worktree, removes the worktree, and moves the issue to Done:
 
 ```bash
 bork issue archive {issue-id}

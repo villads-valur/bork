@@ -117,15 +117,11 @@ const SKILLS: [(&str, &str); 2] = [
     ("bork-cli", include_str!("../../skills/bork-cli.md")),
 ];
 
-/// `.claude/skills/` is read by Claude Code; `.agents/skills/` is the
-/// cross-agent standard that Pi (and other harnesses) discover. Skills go to
-/// both so every supported agent picks them up.
+/// Claude Code reads `.claude/skills/`, Pi and others read `.agents/skills/`.
 const SKILL_ROOTS: [&str; 2] = [".claude/skills", ".agents/skills"];
 
 /// Write the bundled skills to one project. Returns whether anything changed.
-/// A copy that differs is overwritten, also when it was edited by hand: an
-/// edit can't be told apart from an older version, and keeping it would leave
-/// agents with outdated commands.
+/// Hand edits are overwritten, since they look the same as an older version.
 pub fn install_skills_in(project_root: &Path) -> anyhow::Result<bool> {
     let mut changed = false;
     for root in SKILL_ROOTS {
@@ -144,9 +140,8 @@ pub fn install_skills_in(project_root: &Path) -> anyhow::Result<bool> {
     Ok(changed)
 }
 
-/// Bring the bundled skills up to date in every registered project and the
-/// one bork runs in. A project that can't be written is reported and doesn't
-/// stop the others.
+/// Update the bundled skills in every registered project and the one bork
+/// runs in.
 pub fn refresh_skills() {
     let refresh = refresh_skills_from(&crate::config::find_project_root());
     for project in &refresh.updated {

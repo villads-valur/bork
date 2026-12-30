@@ -92,11 +92,11 @@ bork issue move bork-1 done
 bork issue move bork-1 todo
 ```
 
-Move an issue to `done` when its work is merged. That's the default way to finish one, and it keeps the worktree. It also sets a completion timestamp, which moving away from `done` clears.
+Move an issue to `done` when its work is merged. This keeps the worktree and sets a completion timestamp, which moving it back clears.
 
 ### Archive an issue
 
-Only use this when the user asks to remove the worktree. To finish an issue, move it to `done` instead. Archiving kills the agent's tmux session, runs the project's `teardown_script` (if configured) inside the worktree, removes the worktree, and moves the issue to Done.
+Only use this when the user asks to remove the worktree. It kills the agent's tmux session, runs the project's `teardown_script` (if configured) inside the worktree, removes the worktree, and moves the issue to Done.
 
 ```bash
 bork issue archive bork-1
@@ -213,7 +213,7 @@ Rebuilding a wiped laptop:
 2. The new agent creates its worktree when it has code to change, and works there
 3. Open a PR and link it straight away: `bork integration attach-pr bork-1 123`
 4. Move to review: `bork issue move bork-1 code-review`
-5. When merged, finish it: `bork issue move bork-1 done`. Only run `bork issue archive bork-1` when the user asks to remove the worktree
+5. When merged: `bork issue move bork-1 done`
 
 ## Column values
 

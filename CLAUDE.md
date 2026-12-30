@@ -124,7 +124,7 @@ src/
 │   ├── github.rs     # GitHub PR polling via gh api graphql (per-repo identity cache)
 │   ├── linear.rs     # Linear CLI integration (assigned issues and projects via graphql)
 │   ├── agent_hook.rs # `bork agent-hook <agent>`: what the Claude and Codex hooks run; turns a hook payload into the status file (status, prompt, reply)
-│   └── hooks.rs      # Shared hook install/uninstall helpers; install()/uninstall() iterate the registry; refresh_skills() writes `skills/` to every registered project (`bork install`, and `bork update` through the new binary)
+│   └── hooks.rs      # Shared hook install/uninstall helpers; install()/uninstall() iterate the registry. refresh_skills() writes `skills/` to every registered project
 └── ui/
     ├── mod.rs         # Root render, layout composition, swimlane splitting
     ├── board.rs       # 4-column kanban board with adaptive card sizes
