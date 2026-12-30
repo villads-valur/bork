@@ -276,7 +276,6 @@ pub fn create_worktree_in(
     args.extend(["worktree", "add", &worktree_path, "-b", &branch_name]);
     args.extend(start_point.iter().map(String::as_str));
 
-    // Not `git_stdout`: git's own output is shown to the user.
     run::shown_status(
         crate::external::git_command()
             .args(&args)

@@ -11,8 +11,10 @@
 //! don't fit and keep spawning themselves.
 
 use std::fmt;
+use std::fs::File;
 use std::io::{self, PipeReader, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::AsFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::process::{Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc;
 use std::thread;
@@ -118,15 +120,12 @@ pub fn status(command: &mut Command) -> Result<(), RunError> {
     check_status(command, status)
 }
 
-/// Like [`status`], for a command whose output is shown to the user (`git
-/// pull`): it runs through [`shown`].
 pub fn shown_status(command: &mut Command) -> Result<(), RunError> {
     let status = shown(command);
     check_status(command, status)
 }
 
-/// How long to wait for the rest of the output once a command has exited.
-/// Something it left running can hold its output open for good.
+/// Something a command left running can hold its output open for good.
 const LEFTOVER_OUTPUT_WAIT: Duration = Duration::from_secs(1);
 
 /// Run `command` with its output shown to the user, and return how it
@@ -166,7 +165,7 @@ pub fn shown(command: &mut Command) -> io::Result<ExitStatus> {
     Ok(status)
 }
 
-/// Copy `from` to `to` until it ends, and keep reading when `to` is closed.
+/// Not `io::copy`: it stops reading once `to` is closed.
 fn relay(mut from: PipeReader, mut to: impl Write + Send + 'static, done: mpsc::Sender<()>) {
     thread::spawn(move || {
         let _done = done;
@@ -186,17 +185,11 @@ fn relay(mut from: PipeReader, mut to: impl Write + Send + 'static, done: mpsc::
 
 /// Which pipe or socket `stream` is, or `None` when it's something whose
 /// reader can't go away (a terminal, a file).
-fn pipe_id(stream: &impl AsRawFd) -> Option<(libc::dev_t, libc::ino_t)> {
-    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `fstat` fills `stat` when it returns 0, and only then is it read.
-    let stat = unsafe {
-        if libc::fstat(stream.as_raw_fd(), stat.as_mut_ptr()) != 0 {
-            return None;
-        }
-        stat.assume_init()
-    };
-    let kind = stat.st_mode & libc::S_IFMT;
-    (kind == libc::S_IFIFO || kind == libc::S_IFSOCK).then_some((stat.st_dev, stat.st_ino))
+fn pipe_id(stream: &impl AsFd) -> Option<(u64, u64)> {
+    let file = File::from(stream.as_fd().try_clone_to_owned().ok()?);
+    let metadata = file.metadata().ok()?;
+    let kind = metadata.file_type();
+    (kind.is_fifo() || kind.is_socket()).then(|| (metadata.dev(), metadata.ino()))
 }
 
 fn check_status(command: &Command, status: io::Result<ExitStatus>) -> Result<(), RunError> {

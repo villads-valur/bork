@@ -5,7 +5,8 @@
 
 use std::fs;
 use std::io::{pipe, BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
 
 use serde_json::Value;
@@ -30,7 +31,7 @@ impl Sandbox {
         }
         let agent = sandbox.path("bin/claude");
         fs::write(&agent, "#!/bin/sh\nsleep 30\n").unwrap();
-        assert!(run(Command::new("chmod").arg("+x").arg(&agent)).success());
+        fs::set_permissions(&agent, fs::Permissions::from_mode(0o755)).unwrap();
 
         let main = sandbox.path("p/main");
         for args in [
@@ -149,25 +150,25 @@ fn issue_start_still_creates_the_worktree_and_launches_the_agent() {
 #[test]
 fn setup_and_teardown_scripts_run_to_the_end() {
     let sandbox = Sandbox::new();
-    let marker = |name: &str| sandbox.path(name).display().to_string();
+    let setup_done = sandbox.path("setup-done");
+    let teardown_done = sandbox.path("teardown-done");
     sandbox.config(&format!(
         "setup_script = \"echo one; echo two >&2; touch {}\"\n\
          teardown_script = \"echo one; echo two >&2; touch {}\"",
-        marker("setup-done"),
-        marker("teardown-done"),
+        setup_done.display(),
+        teardown_done.display(),
     ));
-    let exists = |name: &str| Path::new(&marker(name)).exists();
 
     assert!(sandbox
         .bork_unread(&["issue", "create", "Fix it", "--agent", "claude"])
         .success());
     assert!(sandbox.bork_unread(&["worktree", "p-1", "fix"]).success());
-    assert!(exists("setup-done"));
+    assert!(setup_done.exists());
     assert_eq!(sandbox.issue("p-1")["worktree"], "p-1-fix");
     assert_eq!(sandbox.issue("p-1")["setup_ran"], true);
 
     assert!(sandbox.bork_unread(&["issue", "archive", "p-1"]).success());
-    assert!(exists("teardown-done"));
+    assert!(teardown_done.exists());
     assert!(!sandbox.path("p/p-1-fix").exists());
     assert_eq!(sandbox.issue("p-1")["column"], "Done");
 }
@@ -212,13 +213,7 @@ fn output_that_is_read_arrives_whole_and_in_order() {
     let lines: Vec<String> = BufReader::new(reader).lines().map(Result::unwrap).collect();
 
     assert!(child.wait().unwrap().success());
-    let tail: Vec<&str> = lines
-        .iter()
-        .rev()
-        .take(4)
-        .rev()
-        .map(String::as_str)
-        .collect();
+    let tail = &lines[lines.len().saturating_sub(4)..];
     assert!(
         tail[0].starts_with("Created worktree: p-1-fix/"),
         "{lines:?}"
