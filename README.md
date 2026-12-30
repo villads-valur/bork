@@ -130,7 +130,7 @@ bork --help
 | `bork` | Launch the TUI kanban board |
 | `bork init <repo>` | Set up a new bork project from a git repo |
 | `bork import <file>` | Restore projects, boards and plans from a backup file |
-| `bork install` | Install agent status hooks |
+| `bork install` | Install agent status hooks, and bork's skills in every registered project (`--skills`: only the skills) |
 | `bork worktree <id> [slug]` | Create a git worktree for an issue |
 | `bork uninstall` | Remove agent status hooks |
 | `bork project list [--json]` | List all registered projects (`--json`: name, path and sidebar label) |
@@ -154,7 +154,7 @@ bork --help
 | `bork config list` | Show all resolved config values |
 | `bork config get <key>` | Print a resolved config value |
 | `bork config set <key> <value>` | Set a config value (`--global` for the global file) |
-| `bork update` | Pull latest from `main` and rebuild |
+| `bork update` | Pull latest from `main`, rebuild and update bork's skills in every registered project |
 | `bork update --check` | Check whether a new version is available without pulling |
 | `bork prune` | Prune stale worktrees (interactive; `--dry-run`, `--yes`, `--include`, `--exclude`) |
 
@@ -182,7 +182,7 @@ repo/                        # Container directory
 │   └── agent-status/
 ├── main/                    # Main branch worktree (the cloned repo)
 ├── opencode.jsonc           # OpenCode config
-└── .claude/skills/          # Agent skills for Claude Code
+└── .claude/skills/          # Agent skills for Claude Code (also in .agents/skills/ for other agents)
     ├── worktree/            # Worktree management skill
     └── bork-cli/            # CLI command reference skill
 ```
@@ -201,7 +201,7 @@ The Claude Code and Codex hooks run `bork agent-hook` with the bork that launche
 - **Pi**: Installs a status extension to `~/.pi/agent/extensions/bork-status.ts`
 - **Cursor**: Installs nothing, on purpose. `cursor-agent` never fires a `stop` event, so there is no Idle signal, and hooks that only ever write Busy would leave every Cursor card stuck on Busy until it greys out as quiet. With no status file, bork shows a live Cursor session as Idle instead.
 
-`bork install` also deploys the `worktree` and `bork-cli` skills into the project at `.claude/skills/` (Claude Code) and `.agents/skills/` (the cross-agent standard read by Pi and others). When `multiplexer` is `rex` or `auto` and `rex` is on `PATH`, it adds the [Rex Ctrl+q binding and palette actions](#rex-terminal-experimental) to Rex's `init.lua` as well.
+`bork install` also writes the `worktree` and `bork-cli` skills to every registered project, at `.claude/skills/` (Claude Code) and `.agents/skills/` (the cross-agent standard read by Pi and others). `bork update` does the same, and `bork install --skills` does only that. Projects whose folder is missing are skipped. These two skills are always overwritten, so put your own instructions in `AGENTS.md` or a separate skill. When `multiplexer` is `rex` or `auto` and `rex` is on `PATH`, it adds the [Rex Ctrl+q binding and palette actions](#rex-terminal-experimental) to Rex's `init.lua` as well.
 
 These are installed automatically by `bork init`. Use `bork install` / `bork uninstall` to manage them manually.
 
@@ -220,7 +220,8 @@ bork issue update bork-3 --title "Fix OAuth flow"
 bork issue show bork-3
 bork issue reset-session bork-3           # next launch starts a new agent session
 bork issue update bork-3 --session <id>   # next launch resumes an existing agent session
-bork issue archive bork-3                 # cleanup when work is merged
+bork issue move bork-3 done               # finish an issue, keeps its worktree
+bork issue archive bork-3                 # also removes the worktree
 bork issue delete bork-3                  # undo with u in the TUI, or:
 bork issue restore bork-3
 ```
@@ -256,7 +257,7 @@ All commands must be run from within a bork project directory (any directory con
 Bork checks for new versions in the background every 6 hours and shows a banner in the status bar when an update is available. Because the version check is keyed off the binary's git commit, you don't have to restart bork to keep it accurate.
 
 ```bash
-bork update           # pull latest main and rebuild (then restart bork)
+bork update           # pull latest main, rebuild and update the skills (then restart bork)
 bork update --check   # force a fresh check without pulling
 ```
 

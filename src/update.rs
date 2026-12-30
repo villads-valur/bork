@@ -7,6 +7,7 @@ use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 
 use crate::clock::unix_now;
+use crate::external::hooks;
 use crate::external::run;
 use crate::external::tmux::{self, BORK_TUI_SESSION};
 use crate::external::{gh_command, git_command, git_stdout, process};
@@ -335,6 +336,8 @@ pub fn run_update() -> anyhow::Result<()> {
             println!("origin/main:     {}", short_sha(&sha));
         }
         println!("Already up to date (v{current}).");
+        // The binary may have been rebuilt without `bork update`.
+        hooks::refresh_skills();
         return Ok(());
     }
 
@@ -368,6 +371,15 @@ pub fn run_update() -> anyhow::Result<()> {
         last_check: unix_now(),
         update_available: false,
     });
+
+    // The skills are embedded in the binary, so the new one has to write them.
+    println!();
+    if let Err(error) = run_step(
+        Command::new(repo.join("target/release/bork")).args(["install", "--skills"]),
+        "updating bork's skills",
+    ) {
+        eprintln!("Warning: {error}. Run `bork install --skills` to try again.");
+    }
 
     println!();
     println!("Updated to latest. Restart bork to use the new version.");

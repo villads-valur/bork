@@ -35,6 +35,11 @@ Managed with bork across git worktrees and tmux.
 - Linear-imported issue IDs: lowercase Linear identifier (e.g. `abc-123` for `ABC-123`)
 - Tmux sessions: `{project_name}-{issue-id}`
 
+## Finishing an Issue
+
+- When the work is merged, run `bork issue move <issue-id> done`. This keeps the worktree
+- Only run `bork issue archive <issue-id>` when the user asks to remove the worktree
+
 ## Pull Requests
 
 - After opening a PR, link it to your issue: `bork integration attach-pr <pr-number>` (inside an agent session the issue ID comes from `BORK_ISSUE_ID`; elsewhere pass it first, e.g. `bork integration attach-pr {project_name}-1 42`)
@@ -54,8 +59,8 @@ bork issue start "Subtask" --project {project_name} --prompt "Implement this as 
 bork issue start "Subtask" --project {project_name} --linear VIL-123 --prompt "..."  # Link a Linear ticket at start
 bork issue show {project_name}-1              # Show details
 bork issue update {project_name}-1 --title "New title" --column code-review
-bork issue move {project_name}-1 done         # Move to column
-bork issue archive {project_name}-1           # Kill session + teardown + remove worktree + Done
+bork issue move {project_name}-1 done         # Finish an issue (or move it to another column)
+bork issue archive {project_name}-1           # Only when asked: kill session + teardown + remove worktree + Done
 bork issue delete {project_name}-1            # Delete (restorable for 30 days)
 bork issue restore {project_name}-1           # Restore a deleted issue with its links
 bork issue list --deleted                     # Deleted issues that can be restored
