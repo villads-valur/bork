@@ -1412,8 +1412,12 @@ impl Project {
     /// Why a card needs its owner right now, or `None` when it can wait. A
     /// blocked agent outranks its PR: the agent has stopped until you answer.
     /// Derived on every read from data the pollers already carry, so there is
-    /// nothing to persist or invalidate.
+    /// nothing to persist or invalidate. Done cards never need you, even with
+    /// an open PR.
     pub fn attention_for(&self, issue: &Issue) -> Option<Attention> {
+        if issue.column == Column::Done {
+            return None;
+        }
         self.agent_attention(issue)
             .or_else(|| self.pr_attention(issue))
     }
@@ -4817,6 +4821,21 @@ mod tests {
 
         assert!(!app.project().filter.needs_you);
         assert_eq!(app.project().selected_issue().unwrap().id, "bork-1");
+    }
+
+    #[test]
+    fn done_cards_never_need_you() {
+        let mut app = test_app(vec![issue_linked_to_pr("bork-1", 7, None)]);
+        app.project_mut().live.user_prs = vec![test_pr(7, "feature")];
+        assert_eq!(app.project().attention_count(), 1);
+
+        app.project_mut().issues[0].column = Column::Done;
+        assert_eq!(attention_of(&app), None);
+        assert_eq!(app.project().attention_count(), 0);
+
+        set_agent_status(&mut app, "bork-bork-1", AgentStatus::WaitingPermission);
+        assert_eq!(attention_of(&app), None);
+        assert_eq!(app.project().attention_count(), 0);
     }
 
     #[test]
