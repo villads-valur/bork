@@ -89,9 +89,17 @@ When Linear is not used, issue IDs are regular bork IDs (e.g. `bork-14`).
 git -C main worktree list
 ```
 
+## Finishing an issue
+
+When the work is merged, move the issue to Done. This keeps its worktree:
+
+```bash
+bork issue move {issue-id} done
+```
+
 ## Removing a worktree
 
-When work is done and merged, archive the issue. This kills its tmux session, runs the project's `teardown_script` (if configured) inside the worktree, removes the worktree, and moves the issue to Done:
+Only do this when the user asks. Archiving the issue kills its tmux session, runs the project's `teardown_script` (if configured) inside the worktree, removes the worktree, and moves the issue to Done:
 
 ```bash
 bork issue archive {issue-id}
@@ -117,7 +125,7 @@ Use `bork issue` commands to manage issues without the TUI:
 bork issue start "Spin off work" --prompt "Details..."
 bork issue create "Fix the bug" --prompt "Details..."
 bork issue list
-bork issue move bork-1 in-progress
+bork issue move bork-1 done
 bork issue show bork-1
 ```
 

@@ -31,9 +31,9 @@ bork issue create "Add search" --prompt "Implement full-text search using the ex
 
 Options:
 - `--column`: todo (default), in-progress, code-review, done
-- `--agent`: opencode (default from project config), claude, codex, pi
-- `--mode`: plan (default), build, yolo
-- `--kind`: agentic (default), todo (non-agentic)
+- `--agent`: opencode, claude, codex, pi, cursor (defaults to the project config)
+- `--mode`: plan, build, yolo (claude and codex only). Defaults to the configured `default_mode`, else yolo for claude and codex and build for the others
+- `--kind`: agentic (default), todo (non-agentic), orchestrator (coordinates other issues)
 - `--prompt`: agent prompt text
 - `--model`: model passed to the agent's `--model` flag (e.g. `sonnet`). Errors for opencode, which has no such flag. Changing the agent clears it.
 
@@ -54,13 +54,14 @@ This creates an agentic issue, moves it to In Progress, and starts the configure
 
 Options:
 - `--prompt`: agent prompt text
-- `--agent`: opencode (default from project config), claude, codex
-- `--mode`: plan, build (default), yolo
+- `--agent`, `--mode`: same as for `bork issue create`
 - `--model`: model passed to the agent's `--model` flag (e.g. `sonnet`). Errors for opencode, which has no such flag. Changing the agent clears it.
 - `--worktree`: create the worktree before the agent starts
 - `--slug`: worktree/branch slug (generated from title by default). Implies `--worktree`
 - `--base`: branch to start the worktree from. Implies `--worktree`
 - `--project`: registered project name or path (defaults to current project)
+- `--linear`: Linear ticket to link before the agent starts
+- `--link`: issue to tie the new one to (defaults to the spawning issue inside an agent session)
 
 ### Show issue details
 
@@ -91,11 +92,11 @@ bork issue move bork-1 done
 bork issue move bork-1 todo
 ```
 
-Moving to `done` sets a completion timestamp. Moving away from `done` clears it.
+Move an issue to `done` when its work is merged. This keeps the worktree and sets a completion timestamp, which moving it back clears.
 
 ### Archive an issue
 
-Use this to clean up when an issue's work is merged. It kills the agent's tmux session, runs the project's `teardown_script` (if configured) inside the worktree, removes the worktree, and moves the issue to Done.
+Only use this when the user asks to remove the worktree. It kills the agent's tmux session, runs the project's `teardown_script` (if configured) inside the worktree, removes the worktree, and moves the issue to Done.
 
 ```bash
 bork issue archive bork-1
@@ -212,7 +213,7 @@ Rebuilding a wiped laptop:
 2. The new agent creates its worktree when it has code to change, and works there
 3. Open a PR and link it straight away: `bork integration attach-pr bork-1 123`
 4. Move to review: `bork issue move bork-1 code-review`
-5. When merged, clean up: `bork issue archive bork-1` (kills session, runs teardown, removes worktree, marks Done)
+5. When merged: `bork issue move bork-1 done`
 
 ## Column values
 

@@ -8,8 +8,6 @@ use anyhow::{bail, Context};
 use crate::toml_lite;
 use crate::types::AgentKind;
 
-pub const WORKTREE_SKILL: &str = include_str!("../skills/worktree.md");
-pub const BORK_CLI_SKILL: &str = include_str!("../skills/bork-cli.md");
 const AGENTS_MD_TEMPLATE: &str = include_str!("../templates/AGENTS.md");
 const CLAUDE_MD_TEMPLATE: &str = include_str!("../templates/CLAUDE.md");
 
@@ -218,21 +216,12 @@ pub fn run_init(
         fs::write(&claude_path, claude_content).context("Failed to write CLAUDE.md")?;
     }
 
-    // Scaffold worktree skill for Claude Code
-    let skill_dir = container.join(".claude/skills/worktree");
-    fs::create_dir_all(&skill_dir).context("Failed to create .claude/skills/worktree")?;
-    fs::write(skill_dir.join("SKILL.md"), WORKTREE_SKILL)
-        .context("Failed to write worktree SKILL.md")?;
-
-    // Scaffold CLI skill for Claude Code
-    let cli_skill_dir = container.join(".claude/skills/bork-cli");
-    fs::create_dir_all(&cli_skill_dir).context("Failed to create .claude/skills/bork-cli")?;
-    fs::write(cli_skill_dir.join("SKILL.md"), BORK_CLI_SKILL)
-        .context("Failed to write bork-cli SKILL.md")?;
+    crate::external::hooks::install_skills_in(&container)
+        .context("Failed to install bork's skills")?;
 
     // Install agent hooks
     println!("Installing agent hooks...");
-    if let Err(e) = crate::external::hooks::install() {
+    if let Err(e) = crate::external::hooks::install_global_hooks() {
         eprintln!("Warning: hook installation failed: {}", e);
         eprintln!("You can run 'bork install' later to set up hooks.");
     }

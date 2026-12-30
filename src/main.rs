@@ -611,7 +611,9 @@ Start here (for AI agents):
   bork worktree <id> <slug>      Create the git worktree for an issue and run
                                  its setup script (--base <branch> to pick its
                                  base branch)
-  bork issue archive <id>        Kill session + teardown + remove worktree
+  bork issue move <id> done      Finish an issue, keeping its worktree
+  bork issue archive <id>        Kill session + teardown + remove worktree,
+                                 only when the user asks for that
                                  (--force to discard uncommitted changes)
   bork integration attach-pr <pr>
                                  Link a PR you opened to your issue (run it
@@ -684,8 +686,13 @@ enum Command {
         agent: AgentKind,
     },
 
-    /// Install agent status hooks (OpenCode/Pi plugins + Claude Code/Codex hooks) and the Rex Ctrl+q binding
-    Install,
+    /// Install agent status hooks (OpenCode/Pi plugins + Claude Code/Codex hooks), the Rex Ctrl+q
+    /// binding, and bork's skills in every registered project
+    Install {
+        /// Only update bork's skills in every registered project
+        #[arg(long)]
+        skills: bool,
+    },
 
     /// Remove agent status hooks
     Uninstall,
@@ -1192,7 +1199,11 @@ fn main() -> anyhow::Result<()> {
             directory,
             agent,
         }) => init::run_init(&repo, directory.as_deref(), agent, None),
-        Some(Command::Install) => external::hooks::install(),
+        Some(Command::Install { skills: true }) => {
+            external::hooks::refresh_skills();
+            Ok(())
+        }
+        Some(Command::Install { skills: false }) => external::hooks::install(),
         Some(Command::Uninstall) => external::hooks::uninstall(),
         Some(Command::AgentHook { agent }) => {
             external::agent_hook::run(&agent);

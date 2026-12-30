@@ -1,9 +1,11 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 
 use crate::external::agent::{claude, codex, opencode, pi};
+use crate::global_config::normalize_path;
 
 const OPENCODE_PLUGIN: &str = include_str!("../../plugins/bork-status.ts");
 
@@ -74,15 +76,21 @@ fn codex_hooks() -> serde_json::Map<String, serde_json::Value> {
     )
 }
 
-/// Install bork hooks for every registered agent that ships them.
-/// Also deploys agent skills if run from within a bork project, and the
-/// Rex Ctrl+q binding when Rex is installed.
+/// `bork install`: the global hooks, plus the bundled skills in every
+/// registered project.
+pub fn install() -> anyhow::Result<()> {
+    install_global_hooks()?;
+    refresh_skills();
+    Ok(())
+}
+
+/// Install bork hooks for every registered agent that ships them, and the
+/// Rex Ctrl+q binding when Rex is installed. Touches no project.
 ///
 /// Iterates `AgentKind::ALL` through the provider registry so a new harness
 /// with hooks is picked up without editing a hand-written call list here.
-pub fn install() -> anyhow::Result<()> {
+pub fn install_global_hooks() -> anyhow::Result<()> {
     install_agent_hooks()?;
-    install_skills();
     if let Err(e) = crate::external::rex_config::install_board_binding() {
         eprintln!("  Rex Ctrl+q binding not installed: {e:#}");
     }
@@ -104,36 +112,73 @@ fn file_has_content(path: &Path, content: &str) -> bool {
     fs::read_to_string(path).is_ok_and(|existing| existing == content)
 }
 
-fn install_skills() {
-    let project_root = crate::config::find_project_root();
-    if !project_root.join(".bork").is_dir() {
-        return;
-    }
+const SKILLS: [(&str, &str); 2] = [
+    ("worktree", include_str!("../../skills/worktree.md")),
+    ("bork-cli", include_str!("../../skills/bork-cli.md")),
+];
 
-    let skills = [
-        ("worktree", crate::init::WORKTREE_SKILL),
-        ("bork-cli", crate::init::BORK_CLI_SKILL),
-    ];
+/// Claude Code reads `.claude/skills/`, Pi and others read `.agents/skills/`.
+const SKILL_ROOTS: [&str; 2] = [".claude/skills", ".agents/skills"];
 
-    // `.claude/skills/` is read by Claude Code; `.agents/skills/` is the
-    // cross-agent standard that Pi (and other harnesses) discover. Deploy to
-    // both so every supported agent picks up bork's skills.
-    let skill_roots = [".claude/skills", ".agents/skills"];
-
-    for root in &skill_roots {
-        for (name, content) in &skills {
-            let skill_dir = project_root.join(format!("{}/{}", root, name));
+/// Write the bundled skills to one project. Returns whether anything changed.
+/// Hand edits are overwritten, since they look the same as an older version.
+pub fn install_skills_in(project_root: &Path) -> anyhow::Result<bool> {
+    let mut changed = false;
+    for root in SKILL_ROOTS {
+        for (name, content) in SKILLS {
+            let skill_dir = project_root.join(root).join(name);
             let skill_path = skill_dir.join("SKILL.md");
-
             if file_has_content(&skill_path, content) {
                 continue;
             }
-
-            if fs::create_dir_all(&skill_dir).is_ok() {
-                let _ = fs::write(&skill_path, content);
-            }
+            fs::create_dir_all(&skill_dir)
+                .and_then(|()| fs::write(&skill_path, content))
+                .with_context(|| format!("writing {}", skill_path.display()))?;
+            changed = true;
         }
     }
+    Ok(changed)
+}
+
+/// Update the bundled skills in every registered project and the one bork
+/// runs in.
+pub fn refresh_skills() {
+    let refresh = refresh_skills_from(&crate::config::find_project_root());
+    for project in &refresh.updated {
+        println!("Updated bork's skills in {}", project.display());
+    }
+    for failure in &refresh.failures {
+        eprintln!("Warning: bork's skills not updated: {failure}");
+    }
+}
+
+#[derive(Default)]
+struct SkillRefresh {
+    updated: Vec<PathBuf>,
+    failures: Vec<String>,
+}
+
+fn refresh_skills_from(current_root: &Path) -> SkillRefresh {
+    let mut refresh = SkillRefresh::default();
+    let mut roots = vec![current_root.to_path_buf()];
+    match crate::global_config::try_list_projects() {
+        Ok(projects) => roots.extend(projects.into_iter().map(|project| project.path)),
+        Err(err) => refresh.failures.push(format!("{err:#}")),
+    }
+
+    let mut seen = HashSet::new();
+    for root in roots {
+        // A registered project's folder can be gone or on an unmounted disk.
+        if !root.join(".bork").is_dir() || !seen.insert(normalize_path(&root)) {
+            continue;
+        }
+        match install_skills_in(&root) {
+            Ok(true) => refresh.updated.push(root),
+            Ok(false) => {}
+            Err(err) => refresh.failures.push(format!("{err:#}")),
+        }
+    }
+    refresh
 }
 
 /// Remove bork hooks from every registered agent that ships them.
@@ -431,6 +476,8 @@ fn is_bork_hook(entry: &serde_json::Value) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use crate::global_config::register_project;
+
     use super::*;
     use serde_json::json;
 
@@ -635,5 +682,145 @@ mod tests {
     #[test]
     fn codex_hooks_exit_zero_when_bork_env_unset() {
         assert_all_hooks_exit_zero_without_env(&codex_hooks());
+    }
+
+    fn project(parent: &Path, name: &str) -> PathBuf {
+        let root = parent.join(name);
+        fs::create_dir_all(root.join(".bork")).unwrap();
+        root
+    }
+
+    fn write_skill(project: &Path, skill: &str, content: &str) {
+        let dir = project.join(skill);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("SKILL.md"), content).unwrap();
+    }
+
+    fn assert_has_current_skills(project: &Path) {
+        for (path, bundled) in [
+            (".claude/skills/worktree", "skills/worktree.md"),
+            (".claude/skills/bork-cli", "skills/bork-cli.md"),
+            (".agents/skills/worktree", "skills/worktree.md"),
+            (".agents/skills/bork-cli", "skills/bork-cli.md"),
+        ] {
+            let source = Path::new(env!("CARGO_MANIFEST_DIR")).join(bundled);
+            assert_eq!(
+                fs::read_to_string(project.join(path).join("SKILL.md")).unwrap(),
+                fs::read_to_string(source).unwrap(),
+                "{path} in {}",
+                project.display()
+            );
+        }
+    }
+
+    /// Runs `test` with a temp dir that also holds the project registry.
+    fn with_registry(test: impl FnOnce(&Path)) {
+        let dir = tempfile::tempdir().unwrap();
+        crate::global_config::with_test_config_home(&dir.path().join("config"), || {
+            test(dir.path())
+        });
+    }
+
+    #[test]
+    fn refresh_updates_every_registered_project_and_the_current_one() {
+        with_registry(|dir| {
+            let stale = project(dir, "stale");
+            write_skill(&stale, ".claude/skills/worktree", "an older version");
+            let without_skills = project(dir, "without-skills");
+            register_project("stale", &stale).unwrap();
+            register_project("without-skills", &without_skills).unwrap();
+            let unregistered = project(dir, "unregistered");
+
+            let refresh = refresh_skills_from(&unregistered);
+
+            assert!(refresh.failures.is_empty(), "{:?}", refresh.failures);
+            for root in [&stale, &without_skills, &unregistered] {
+                assert_has_current_skills(root);
+            }
+        });
+    }
+
+    #[test]
+    fn refresh_reports_only_projects_it_changed() {
+        with_registry(|dir| {
+            let first = project(dir, "first");
+            let second = project(dir, "second");
+            register_project("first", &first).unwrap();
+            register_project("second", &second).unwrap();
+            assert_eq!(refresh_skills_from(&first).updated.len(), 2);
+
+            write_skill(&second, ".agents/skills/bork-cli", "edited by hand");
+            let refresh = refresh_skills_from(&first);
+
+            assert_eq!(refresh.updated.len(), 1);
+            assert!(refresh.updated[0].ends_with("second"));
+            assert_has_current_skills(&second);
+        });
+    }
+
+    #[test]
+    fn refresh_leaves_other_skills_alone() {
+        with_registry(|dir| {
+            let root = project(dir, "proj");
+            write_skill(&root, ".claude/skills/deploy", "the project's own skill");
+
+            refresh_skills_from(&root);
+
+            assert_eq!(
+                fs::read_to_string(root.join(".claude/skills/deploy/SKILL.md")).unwrap(),
+                "the project's own skill"
+            );
+        });
+    }
+
+    #[test]
+    fn refresh_skips_missing_projects_without_recreating_them() {
+        with_registry(|dir| {
+            let gone = project(dir, "gone");
+            let present = project(dir, "present");
+            register_project("gone", &gone).unwrap();
+            register_project("present", &present).unwrap();
+            fs::remove_dir_all(&gone).unwrap();
+
+            // Run from a folder that isn't a bork project.
+            let refresh = refresh_skills_from(dir);
+
+            assert!(refresh.failures.is_empty(), "{:?}", refresh.failures);
+            assert!(!gone.exists());
+            assert!(!dir.join(".claude").exists());
+            assert_has_current_skills(&present);
+        });
+    }
+
+    #[test]
+    fn a_project_that_cannot_be_written_does_not_stop_the_others() {
+        with_registry(|dir| {
+            let blocked = project(dir, "blocked");
+            fs::write(blocked.join(".claude"), "a file, not a folder").unwrap();
+            let fine = project(dir, "fine");
+            register_project("blocked", &blocked).unwrap();
+            register_project("fine", &fine).unwrap();
+
+            let refresh = refresh_skills_from(dir);
+
+            assert_eq!(refresh.failures.len(), 1);
+            assert!(refresh.failures[0].contains("blocked"));
+            assert_has_current_skills(&fine);
+        });
+    }
+
+    #[test]
+    fn a_corrupt_registry_is_reported_and_the_current_project_still_refreshed() {
+        with_registry(|dir| {
+            let current = project(dir, "current");
+            let config_dir = crate::global_config::global_config_dir();
+            fs::create_dir_all(&config_dir).unwrap();
+            fs::write(config_dir.join("projects.json"), "{not json").unwrap();
+
+            let refresh = refresh_skills_from(&current);
+
+            assert_eq!(refresh.failures.len(), 1);
+            assert_has_current_skills(&current);
+        });
     }
 }
