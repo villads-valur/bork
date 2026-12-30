@@ -218,11 +218,16 @@ fn user_set_checkout_workers(main_dir: &Path) -> bool {
     git_stdout(main_dir, &["config", "--get", "checkout.workers"]).is_ok()
 }
 
+/// `fix/login` for `origin/fix/login`.
+fn remote_branch_name(base: &str) -> Option<&str> {
+    base.split_once('/').map(|(_remote, name)| name)
+}
+
 /// Leaves out a remote `base` that is already called `wanted`: the new branch
 /// continues it under its own name.
 fn existing_branches(main_dir: &Path, wanted: &str, base: Option<&str>) -> Vec<String> {
     let base_ref = base
-        .filter(|base| base.split_once('/').is_some_and(|(_, name)| name == wanted))
+        .filter(|base| remote_branch_name(base) == Some(wanted))
         .map(|base| format!("refs/remotes/{base}"));
     let refs = git_stdout(
         main_dir,
@@ -318,7 +323,7 @@ pub fn create_worktree_in(
     let creation_lock = config::lock_worktree_creation(&config.project_root);
 
     let worktree_dir = match slug {
-        Some(s) => format!("{}-{}", issue_id, s),
+        Some(s) => format!("{}-{}", issue_id, s.replace('/', "-")),
         None => issue_id.to_string(),
     };
     if config.project_root.join(&worktree_dir).exists() {
@@ -331,14 +336,10 @@ pub fn create_worktree_in(
     // Refresh remote refs before branching so the new worktree isn't based on
     // a stale view of the remote.
     let fetched = fetch_origin(&main_dir, &config.project_root);
-    // The upstream is only where the branch starts, so it isn't tracked: the
-    // branch is pushed under its own name.
-    let start_point: Vec<String> = match base_branch {
-        Some(base) => vec![base.to_string()],
-        None if fetched => fresh_start_point(&main_dir)
-            .map(|upstream| vec!["--no-track".to_string(), upstream])
-            .unwrap_or_default(),
-        None => Vec::new(),
+    let start_point = match base_branch {
+        Some(base) => Some(base.to_string()),
+        None if fetched => fresh_start_point(&main_dir),
+        None => None,
     };
 
     // Never holds the bork issue id: the branch gets pushed as it is, and the
@@ -353,7 +354,12 @@ pub fn create_worktree_in(
     let worktree_path = format!("../{}", worktree_dir);
     let mut args = parallel_checkout_args(user_set_checkout_workers(&main_dir));
     args.extend(["worktree", "add", &worktree_path, "-b", &branch_name]);
-    args.extend(start_point.iter().map(String::as_str));
+    // The start point is only tracked when the branch continues it. Any other
+    // branch is pushed under its own name, never onto the one it began from.
+    if base_branch.and_then(remote_branch_name) != Some(branch_name.as_str()) {
+        args.push("--no-track");
+    }
+    args.extend(start_point.as_deref());
 
     // `run::status`, not `git_stdout`: git's own output is shown to the user.
     run::status(
@@ -1086,11 +1092,30 @@ mod tests {
 
         let base = Some("origin/login-2");
         create_worktree_in(&cfg, "bork-1", Some("login"), None, base).unwrap();
-        assert_eq!(branch_in(&project.join("bork-1-login")), "login-3");
+        let worktree = project.join("bork-1-login");
+        assert_eq!(branch_in(&worktree), "login-3");
+        let upstream = git_stdout(&worktree, &["rev-parse", "--abbrev-ref", "@{upstream}"]);
+        assert!(upstream.is_err(), "login-3 pushes to {upstream:?}");
 
         let base = Some("origin/release/v2");
         create_worktree_in(&cfg, "bork-2", Some("release"), Some("Next"), base).unwrap();
         assert_eq!(branch_in(&project.join("bork-2-release")), "release-2");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// The board only looks for worktrees directly in the project folder.
+    #[test]
+    fn a_slug_with_a_slash_still_gets_one_folder() {
+        let (tmp, project, cfg) = setup_test_project();
+
+        let result = create_worktree_in(&cfg, "bork-1", Some("feat/search"), None, None).unwrap();
+
+        assert_eq!(result.worktree_dir, "bork-1-feat-search");
+        assert_eq!(
+            branch_in(&project.join("bork-1-feat-search")),
+            "feat/search"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }
