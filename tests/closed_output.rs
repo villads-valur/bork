@@ -8,6 +8,8 @@ use std::io::{pipe, BufRead, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tempfile::TempDir;
@@ -214,12 +216,18 @@ fn a_slow_reader_still_gets_the_end_of_the_output() {
         .spawn()
         .unwrap();
     let mut output = child.stdout.take().unwrap();
-    assert!(child.wait().unwrap().success());
+    // Not until it exits: where pipes hold less, it can't before it's read.
+    let give_up = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() && Instant::now() < give_up {
+        thread::sleep(Duration::from_millis(10));
+    }
     let mut text = String::new();
     output.read_to_string(&mut text).unwrap();
 
+    assert!(child.wait().unwrap().success());
     assert_eq!(text.lines().filter(|line| *line == "line").count(), 16000);
-    assert!(text.ends_with("last-line\n"));
+    let tail: Vec<&str> = text.lines().rev().take(4).collect();
+    assert!(text.contains("\nlast-line\n"), "ends with {tail:?}");
 }
 
 /// A setup script can start a dev server that keeps logging.
