@@ -4,7 +4,7 @@
 //! These run the real binary, since a unit test can't close its own stdout.
 
 use std::fs;
-use std::io::{pipe, BufRead, BufReader};
+use std::io::{pipe, BufRead, BufReader, Read};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitStatus, Stdio};
@@ -197,6 +197,56 @@ fn a_reader_that_leaves_halfway_doesnt_stop_the_setup_script() {
     fs::write(&release, "").unwrap();
 
     assert!(child.wait().unwrap().success());
+    assert!(done.exists());
+}
+
+#[test]
+fn a_slow_reader_still_gets_the_end_of_the_output() {
+    let sandbox = Sandbox::new();
+    // More than one pipe holds and less than two, so the script itself ends
+    // while nothing is read yet.
+    sandbox.config("setup_script = \"yes line | head -n 16000; echo last-line\"");
+
+    let mut child = sandbox
+        .bork(&["worktree", "p-1", "fix", "--title", "Fix it"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut output = child.stdout.take().unwrap();
+    assert!(child.wait().unwrap().success());
+    let mut text = String::new();
+    output.read_to_string(&mut text).unwrap();
+
+    assert_eq!(text.lines().filter(|line| *line == "line").count(), 16000);
+    assert!(text.ends_with("last-line\n"));
+}
+
+/// A setup script can start a dev server that keeps logging.
+#[test]
+fn a_background_job_can_still_print_after_bork_exits() {
+    let sandbox = Sandbox::new();
+    let release = sandbox.path("release");
+    let done = sandbox.path("done");
+    sandbox.config(&format!(
+        "setup_script = \"(while [ ! -e {} ]; do sleep 0.05; done; echo late; touch {}) &\"",
+        release.display(),
+        done.display(),
+    ));
+
+    let mut child = sandbox
+        .bork(&["worktree", "p-1", "fix", "--title", "Fix it"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut output = child.stdout.take().unwrap();
+    assert!(child.wait().unwrap().success());
+    fs::write(&release, "").unwrap();
+    let mut text = String::new();
+    output.read_to_string(&mut text).unwrap();
+
+    assert!(text.ends_with("late\n"), "{text}");
     assert!(done.exists());
 }
 

@@ -12,13 +12,12 @@
 
 use std::fmt;
 use std::fs::File;
-use std::io::{self, PipeReader, Read, Write};
+use std::io::{self, PipeWriter};
 use std::os::fd::AsFd;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
-use std::process::{Command, ExitStatus, Output, Stdio};
-use std::sync::mpsc;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Why an external command gave no result.
 #[derive(Debug)]
@@ -132,55 +131,57 @@ const LEFTOVER_OUTPUT_WAIT: Duration = Duration::from_secs(1);
 /// exited. It replaces the stdout and stderr set on `command`.
 ///
 /// When bork's own output goes to a pipe (`bork worktree ... | head -1`),
-/// the command gets one that bork reads and passes on. Inheriting bork's
-/// would kill it halfway once the reader goes away.
+/// the command writes to a [`relay`] instead. Inheriting bork's pipe would
+/// kill it halfway once the reader goes away.
 pub fn shown(command: &mut Command) -> io::Result<ExitStatus> {
     let out = pipe_id(&io::stdout());
     let err = pipe_id(&io::stderr());
-    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let mut relays = Vec::new();
 
     command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
     if out.is_some() {
-        let (reader, writer) = io::pipe()?;
+        let (child, writer) = relay(io::stdout().into())?;
+        relays.push(child);
         // One pipe for `2>&1`, so the lines keep their order.
         if err == out {
             command.stderr(writer.try_clone()?);
         }
         command.stdout(writer);
-        relay(reader, io::stdout(), done_tx.clone());
     }
     if err.is_some() && err != out {
-        let (reader, writer) = io::pipe()?;
+        let (child, writer) = relay(io::stderr().into())?;
+        relays.push(child);
         command.stderr(writer);
-        relay(reader, io::stderr(), done_tx.clone());
     }
-    drop(done_tx);
 
     let child = command.spawn();
     // `command` still holds the write ends, which would keep the relays open.
     command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
     let status = child?.wait()?;
-    // Nothing is ever sent: this returns when every relay has ended.
-    let _ = done_rx.recv_timeout(LEFTOVER_OUTPUT_WAIT);
+
+    // So the output comes before what bork prints next.
+    let deadline = Instant::now() + LEFTOVER_OUTPUT_WAIT;
+    for relay in &mut relays {
+        while relay.try_wait()?.is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
     Ok(status)
 }
 
-/// Not `io::copy`: it stops reading once `to` is closed.
-fn relay(mut from: PipeReader, mut to: impl Write + Send + 'static, done: mpsc::Sender<()>) {
-    thread::spawn(move || {
-        let _done = done;
-        let mut buffer = [0; 8192];
-        loop {
-            match from.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(read) => {
-                    let _ = to.write_all(&buffer[..read]).and_then(|()| to.flush());
-                }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(_) => break,
-            }
-        }
-    });
+/// Start a process that passes what is written to the returned pipe on to
+/// `to`, and reads the rest once `to` is closed. It is a process of its own
+/// so it outlives bork: a slow reader still gets everything, and a job the
+/// command left in the background can keep printing.
+fn relay(to: Stdio) -> io::Result<(Child, PipeWriter)> {
+    let (reader, writer) = io::pipe()?;
+    let child = Command::new("sh")
+        .args(["-c", "cat; exec cat >/dev/null"])
+        .stdin(reader)
+        .stdout(to)
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok((child, writer))
 }
 
 /// Which pipe or socket `stream` is, or `None` when it's something whose
