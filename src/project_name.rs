@@ -1,9 +1,10 @@
 //! Which names a new project may take.
 //!
-//! A project name becomes part of issue ids (`{name}-{n}`), git branches
-//! (`{name}-{n}/{slug}`), tmux session names and worktree folders, so it has
-//! to be valid in all of them. Projects that are already registered are
-//! never checked: a name that predates this rule keeps working as it did.
+//! A project name becomes part of issue ids (`{name}-{n}`), tmux session
+//! names, worktree folders and the git branches of older worktrees
+//! (`{name}-{n}/{slug}`), so it has to be valid in all of them. Projects that
+//! are already registered are never checked: a name that predates this rule
+//! keeps working as it did.
 
 use std::path::Path;
 
@@ -23,7 +24,7 @@ pub fn validate(name: &str) -> Result<(), String> {
     }
     Err(format!(
         "'{name}' can't be used as a project name, because the name becomes part of issue ids, \
-         git branches, tmux sessions and folder names. Use {ALLOWED}, for example '{}'.",
+         tmux sessions and folder names. Use {ALLOWED}, for example '{}'.",
         suggest(name)
     ))
 }

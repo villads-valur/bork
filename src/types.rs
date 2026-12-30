@@ -820,6 +820,16 @@ impl Issue {
             .collect()
     }
 
+    /// The Linear ticket the issue is about: the one it was imported from,
+    /// else the first one linked.
+    pub fn ticket_identifier(&self) -> Option<String> {
+        self.linear_links
+            .iter()
+            .find(|link| link.imported)
+            .or(self.linear_links.first())
+            .map(|link| link.identifier.to_uppercase())
+    }
+
     pub fn is_any_pr_imported(&self) -> bool {
         self.github_pr_links.iter().any(|l| l.imported)
             || self

@@ -218,6 +218,75 @@ fn user_set_checkout_workers(main_dir: &Path) -> bool {
     git_stdout(main_dir, &["config", "--get", "checkout.workers"]).is_ok()
 }
 
+/// `fix/login` for `origin/fix/login`.
+fn remote_branch_name(base: &str) -> Option<&str> {
+    base.split_once('/').map(|(_remote, name)| name)
+}
+
+/// Leaves out a remote `base` that is already called `wanted`: the new branch
+/// continues it under its own name.
+fn existing_branches(main_dir: &Path, wanted: &str, base: Option<&str>) -> Vec<String> {
+    let base_ref = base
+        .filter(|base| remote_branch_name(base) == Some(wanted))
+        .map(|base| format!("refs/remotes/{base}"));
+    let refs = git_stdout(
+        main_dir,
+        &[
+            "for-each-ref",
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )
+    .unwrap_or_default();
+    refs.lines()
+        .filter(|name| Some(*name) != base_ref.as_deref())
+        .filter_map(|name| {
+            name.strip_prefix("refs/heads/").or_else(|| {
+                let (_remote, branch) = name.strip_prefix("refs/remotes/")?.split_once('/')?;
+                Some(branch)
+            })
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// `wanted`, or the closest name to it that git can still create.
+fn free_branch_name(wanted: &str, existing: &[String]) -> String {
+    // Git keeps branches as files, so a branch can't also be the folder of
+    // another one, and names that differ only in case clash on macOS.
+    let folder_is_usable = |folder: &str| {
+        existing.iter().all(|name| {
+            let same_place = name
+                .get(..folder.len())
+                .filter(|start| start.eq_ignore_ascii_case(folder));
+            match (same_place, name.as_bytes().get(folder.len())) {
+                (Some(start), Some(b'/')) => start == folder,
+                (Some(_), None) => false,
+                _ => true,
+            }
+        })
+    };
+    let is_free = |name: &String| {
+        let folder = format!("{}/", name.to_lowercase());
+        !existing
+            .iter()
+            .any(|taken| format!("{}/", taken.to_lowercase()).starts_with(&folder))
+    };
+
+    let mut folders = wanted.match_indices('/').map(|(end, _)| &wanted[..end]);
+    let name = if folders.all(folder_is_usable) {
+        wanted.to_string()
+    } else {
+        wanted.replace('/', "-")
+    };
+    let numbered = (2..).map(|number| format!("{name}-{number}"));
+    std::iter::once(name.clone())
+        .chain(numbered)
+        .find(is_free)
+        .expect("the numbers don't run out")
+}
+
 pub fn create_worktree_in(
     config: &config::AppConfig,
     issue_id: &str,
@@ -227,9 +296,8 @@ pub fn create_worktree_in(
 ) -> anyhow::Result<WorktreeResult> {
     let state = config::load_state(&config.project_root);
 
-    if crate::ops::find_issue(&state.issues, issue_id)
-        .is_ok_and(|issue| issue.kind == IssueKind::Orchestrator)
-    {
+    let issue = crate::ops::find_issue(&state.issues, issue_id).ok();
+    if issue.is_some_and(|issue| issue.kind == IssueKind::Orchestrator) {
         bail!(
             "'{}' is an orchestrator issue; orchestrators run at the project root and have no worktree",
             issue_id
@@ -238,12 +306,24 @@ pub fn create_worktree_in(
 
     let main_dir = require_main_repo(&config.project_root)?;
 
+    let ticket = issue.and_then(Issue::ticket_identifier);
+    let issue_title = title.or(issue.map(|issue| issue.title.as_str()));
+    let Some(branch_slug) = slug
+        .map(str::to_string)
+        .or_else(|| issue_title.map(slugify_title))
+    else {
+        bail!(
+            "Issue '{issue_id}' isn't on the board, so there's no title to name the branch after. \
+             Pass a slug: `bork worktree {issue_id} <slug>`."
+        );
+    };
+
     // One at a time per project: a burst of `bork worktree` calls would
     // otherwise run that many fetches and many-core checkouts at once.
     let creation_lock = config::lock_worktree_creation(&config.project_root);
 
     let worktree_dir = match slug {
-        Some(s) => format!("{}-{}", issue_id, s),
+        Some(s) => format!("{}-{}", issue_id, s.replace('/', "-")),
         None => issue_id.to_string(),
     };
     if config.project_root.join(&worktree_dir).exists() {
@@ -256,25 +336,30 @@ pub fn create_worktree_in(
     // Refresh remote refs before branching so the new worktree isn't based on
     // a stale view of the remote.
     let fetched = fetch_origin(&main_dir, &config.project_root);
-    // The upstream is only where the branch starts, so it isn't tracked: the
-    // branch is pushed under its own name.
-    let start_point: Vec<String> = match base_branch {
-        Some(base) => vec![base.to_string()],
-        None if fetched => fresh_start_point(&main_dir)
-            .map(|upstream| vec!["--no-track".to_string(), upstream])
-            .unwrap_or_default(),
-        None => Vec::new(),
+    let start_point = match base_branch {
+        Some(base) => Some(base.to_string()),
+        None if fetched => fresh_start_point(&main_dir),
+        None => None,
     };
 
-    let branch_name = match slug {
-        Some(s) => format!("{}/{}", issue_id, s),
-        None => issue_id.to_string(),
+    // Never holds the bork issue id: the branch gets pushed as it is, and the
+    // id means nothing outside this machine.
+    let wanted = match ticket {
+        Some(ticket) => format!("{ticket}/{branch_slug}"),
+        None => branch_slug,
     };
+    let existing = existing_branches(&main_dir, &wanted, base_branch);
+    let branch_name = free_branch_name(&wanted, &existing);
 
     let worktree_path = format!("../{}", worktree_dir);
     let mut args = parallel_checkout_args(user_set_checkout_workers(&main_dir));
     args.extend(["worktree", "add", &worktree_path, "-b", &branch_name]);
-    args.extend(start_point.iter().map(String::as_str));
+    // The start point is only tracked when the branch continues it. Any other
+    // branch is pushed under its own name, never onto the one it began from.
+    if base_branch.and_then(remote_branch_name) != Some(branch_name.as_str()) {
+        args.push("--no-track");
+    }
+    args.extend(start_point.as_deref());
 
     // `run::status`, not `git_stdout`: git's own output is shown to the user.
     run::status(
@@ -896,24 +981,178 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
     }
 
+    fn branch_in(dir: &Path) -> String {
+        git_stdout(dir, &["branch", "--show-current"]).unwrap()
+    }
+
+    fn link_ticket(project: &Path, identifier: &str, imported: bool) {
+        let link = crate::types::LinkedLinear {
+            imported,
+            ..crate::types::LinkedLinear::bare(identifier)
+        };
+        crate::ops::attach_linear(project, "bork-1", link).unwrap();
+    }
+
     #[test]
-    fn test_worktree_without_slug_uses_id_as_branch() {
+    fn a_branch_is_named_after_the_slug_without_the_issue_id() {
         let (tmp, project, cfg) = setup_test_project();
 
-        let result = create_worktree_in(&cfg, "bork-1", None, None, None);
-        assert!(result.is_ok(), "run_worktree failed: {:?}", result.err());
+        let result = create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
 
-        let output = Command::new("git")
-            .args(["branch", "--list", "bork-1"])
-            .current_dir(project.join("bork-1"))
-            .output()
-            .unwrap();
-        let branches = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            branches.contains("bork-1"),
-            "Branch 'bork-1' should exist, got: {}",
-            branches
+        assert_eq!(result.worktree_dir, "bork-1-fix-bug");
+        assert_eq!(result.branch_name, "fix-bug");
+        assert_eq!(branch_in(&project.join("bork-1-fix-bug")), "fix-bug");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn the_imported_ticket_goes_in_front_of_the_slug() {
+        let (tmp, project, cfg) = setup_test_project();
+        link_ticket(&project, "eng-7", false);
+        link_ticket(&project, "eng-8", true);
+
+        let result = create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
+
+        assert_eq!(result.worktree_dir, "bork-1-fix-bug");
+        assert_eq!(branch_in(&project.join("bork-1-fix-bug")), "ENG-8/fix-bug");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn without_a_slug_the_branch_is_named_after_the_title() {
+        let (tmp, project, cfg) = setup_test_project();
+
+        create_worktree_in(&cfg, "bork-1", None, None, None).unwrap();
+        assert_eq!(branch_in(&project.join("bork-1")), "test-issue");
+
+        create_worktree_in(&cfg, "bork-2", None, Some("New thing"), None).unwrap();
+        assert_eq!(branch_in(&project.join("bork-2")), "new-thing");
+
+        let error = create_worktree_in(&cfg, "bork-9", None, None, None).unwrap_err();
+        assert!(error.to_string().contains("Pass a slug"), "{error}");
+        assert!(!project.join("bork-9").exists());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn two_issues_with_the_same_slug_get_their_own_branches() {
+        let (tmp, project, cfg) = setup_test_project();
+
+        create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
+        create_worktree_in(&cfg, "bork-2", Some("fix-bug"), Some("Other"), None).unwrap();
+
+        assert_eq!(branch_in(&project.join("bork-2-fix-bug")), "fix-bug-2");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_branch_name_is_numbered_when_it_or_a_folder_of_it_exists() {
+        let name = |wanted, existing: &[&str]| {
+            let existing: Vec<String> = existing.iter().map(|name| name.to_string()).collect();
+            free_branch_name(wanted, &existing)
+        };
+
+        assert_eq!(name("fix", &["fixes", "main"]), "fix");
+        assert_eq!(name("fix", &["fix", "fix-2"]), "fix-3");
+        assert_eq!(name("fix", &["Fix"]), "fix-2");
+        assert_eq!(name("feat", &["feat/search"]), "feat-2");
+        assert_eq!(name("ENG-1/fix", &["fix", "ENG-12"]), "ENG-1/fix");
+        assert_eq!(name("ENG-1/fix", &["ENG-1/fix"]), "ENG-1/fix-2");
+    }
+
+    #[test]
+    fn a_branch_name_loses_its_folder_when_a_branch_is_in_the_way() {
+        let name = |wanted, existing: &str| free_branch_name(wanted, &[existing.to_string()]);
+
+        assert_eq!(name("ENG-1/fix", "ENG-1"), "ENG-1-fix");
+        assert_eq!(name("feat/search", "feat"), "feat-search");
+        assert_eq!(name("ENG-1/feat/search", "ENG-1/feat"), "ENG-1-feat-search");
+        assert_eq!(
+            name("ENG-1/feat/search", "ENG-1/other"),
+            "ENG-1/feat/search"
         );
+    }
+
+    /// Otherwise a plain `git push` would land on the base branch's PR.
+    #[test]
+    fn a_numbered_name_never_lands_on_the_base_branch() {
+        let (tmp, project, cfg) = setup_test_project();
+        let other = clone_bare_to_other(&tmp);
+        git_in(&other, &["commit", "--allow-empty", "-m", "pushed"]);
+        for branch in ["login", "login-2", "release/v2"] {
+            git_in(
+                &other,
+                &["push", "origin", &format!("HEAD:refs/heads/{branch}")],
+            );
+        }
+
+        let base = Some("origin/login-2");
+        create_worktree_in(&cfg, "bork-1", Some("login"), None, base).unwrap();
+        let worktree = project.join("bork-1-login");
+        assert_eq!(branch_in(&worktree), "login-3");
+        let upstream = git_stdout(&worktree, &["rev-parse", "--abbrev-ref", "@{upstream}"]);
+        assert!(upstream.is_err(), "login-3 pushes to {upstream:?}");
+
+        let base = Some("origin/release/v2");
+        create_worktree_in(&cfg, "bork-2", Some("release"), Some("Next"), base).unwrap();
+        assert_eq!(branch_in(&project.join("bork-2-release")), "release-2");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// The board only looks for worktrees directly in the project folder.
+    #[test]
+    fn a_slug_with_a_slash_still_gets_one_folder() {
+        let (tmp, project, cfg) = setup_test_project();
+
+        let result = create_worktree_in(&cfg, "bork-1", Some("feat/search"), None, None).unwrap();
+
+        assert_eq!(result.worktree_dir, "bork-1-feat-search");
+        assert_eq!(
+            branch_in(&project.join("bork-1-feat-search")),
+            "feat/search"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// On macOS `ENG-1/fix` would land in the folder of an older `eng-1/old`,
+    /// and lose its commits from view once git packs its refs.
+    #[test]
+    fn a_ticket_folder_in_another_case_is_not_shared() {
+        let (tmp, project, cfg) = setup_test_project();
+        let main_dir = project.join("main");
+        link_ticket(&project, "ENG-1", true);
+        git_in(&main_dir, &["branch", "eng-1/old"]);
+
+        create_worktree_in(&cfg, "bork-1", Some("fix"), None, None).unwrap();
+        git_in(&main_dir, &["pack-refs", "--all"]);
+
+        let worktree = project.join("bork-1-fix");
+        assert_eq!(branch_in(&worktree), "ENG-1-fix");
+        git_stdout(&worktree, &["rev-parse", "HEAD"]).unwrap();
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn a_remote_branch_keeps_its_name_only_when_it_is_the_base() {
+        let (tmp, project, cfg) = setup_test_project();
+        let other = clone_bare_to_other(&tmp);
+        git_in(&other, &["checkout", "-b", "fix-bug"]);
+        git_in(&other, &["commit", "--allow-empty", "-m", "pushed"]);
+        git_in(&other, &["push", "origin", "fix-bug"]);
+
+        create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
+        assert_eq!(branch_in(&project.join("bork-1-fix-bug")), "fix-bug-2");
+
+        let base = Some("origin/fix-bug");
+        create_worktree_in(&cfg, "bork-2", Some("fix-bug"), Some("Reopen"), base).unwrap();
+        assert_eq!(branch_in(&project.join("bork-2-fix-bug")), "fix-bug");
 
         let _ = fs::remove_dir_all(&tmp);
     }

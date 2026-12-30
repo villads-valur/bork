@@ -710,7 +710,9 @@ enum Command {
         /// Issue ID (e.g. bork-14)
         issue_id: String,
 
-        /// Branch slug (e.g. add-search -> branch bork-14/add-search)
+        /// Branch slug (e.g. add-search -> branch add-search, or
+        /// VIL-123/add-search when that Linear ticket is linked). Without
+        /// it the branch is named after the title
         slug: Option<String>,
 
         /// Create the issue if it doesn't exist (with this title)
@@ -2598,6 +2600,7 @@ fn drain_project_workers(
 
     // --- Git status ---
     let mut git_data_changed = false;
+    let git_was_polled = project.live.git_poll_done;
     while let Ok(mut git_result) = workers.git_rx.try_recv() {
         // A poll that started before a prune or archive still lists the
         // worktrees it removed, and would hand them back to their issues.
@@ -2629,12 +2632,18 @@ fn drain_project_workers(
     needs_redraw |= polls.needs_redraw;
     let refreshed_stacks = polls.refreshed_stacks;
 
-    // --- Auto-import open PRs as issues (only when new PR data arrived) ---
-    if polls.data_changed {
+    // --- Auto-import open PRs as issues ---
+    // Only when new PR data arrived. PRs wait for the first git poll: until
+    // the worktrees' branches are known, a card's own PR would get a second
+    // card.
+    let first_git_poll = !git_was_polled && project.live.git_poll_done;
+    if polls.data_changed || first_git_poll {
         let stack_changed = project.sync_stack_reviews(protected_imports);
         let reconciled = project.reconcile_stack_imports(&refreshed_stacks, protected_imports);
-        let (changed, msg) = project.sync_prs_as_issues();
-        message = msg;
+        let mut changed = false;
+        if project.live.git_poll_done {
+            (changed, message) = project.sync_prs_as_issues();
+        }
         if reconciled > 0 {
             let cleanup = format!("Removed {reconciled} duplicate stack imports");
             message =
@@ -4265,13 +4274,17 @@ mod tests {
     }
 
     /// A board's workers with no pollers behind them: the test sends the PR
-    /// polls itself.
+    /// and git polls itself.
     fn workers_fed_by_test(
         project: &Project,
-    ) -> (ProjectWorkers, mpsc::Sender<github_poll::Snapshot>) {
+    ) -> (
+        ProjectWorkers,
+        mpsc::Sender<github_poll::Snapshot>,
+        mpsc::Sender<GitPollResult>,
+    ) {
         let (_, session_rx) = mpsc::channel();
         let (session_wake_tx, _) = mpsc::channel();
-        let (_, git_rx) = mpsc::channel();
+        let (git_tx, git_rx) = mpsc::channel();
         let (git_wake_tx, _) = mpsc::channel();
         let (pr_tx, pr_rx) = mpsc::channel();
         let (pr_wake_tx, _) = mpsc::channel();
@@ -4285,7 +4298,49 @@ mod tests {
             pr_wake_tx,
             linked_prs: Arc::new(Mutex::new(github_poll::Targets::for_project(project))),
         };
-        (workers, pr_tx)
+        (workers, pr_tx, git_tx)
+    }
+
+    #[test]
+    fn pr_imports_wait_for_the_first_git_poll_to_find_their_card() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir(dir.path().join("bork-1-login")).unwrap();
+        let mut project = test_support::test_project(vec![types::Issue {
+            worktree: Some("bork-1-login".into()),
+            ..test_support::test_issue("bork-1", Column::InProgress)
+        }]);
+        project.config.project_root = dir.path().to_path_buf();
+        project.config.auto_import_authored_prs = true;
+        let (workers, pr_tx, git_tx) = workers_fed_by_test(&project);
+        let mut drain =
+            || drain_project_workers(&mut project, &workers, 1_000, false, &HashSet::new());
+
+        pr_tx
+            .send(github_poll::Snapshot {
+                authored_ready: true,
+                user_prs: vec![
+                    test_support::test_pr(7, "login"),
+                    test_support::test_pr(8, "elsewhere"),
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+        drain();
+        git_tx
+            .send(GitPollResult {
+                statuses: HashMap::new(),
+                branches: HashMap::from([("bork-1-login".into(), "login".into())]),
+                base: None,
+            })
+            .unwrap();
+        drain();
+
+        let imported: Vec<u32> = project
+            .issues
+            .iter()
+            .flat_map(|issue| issue.github_pr_links.iter().map(|link| link.number))
+            .collect();
+        assert_eq!(imported, [8], "PR 7 belongs to the card on its branch");
     }
 
     /// A board whose only card was imported from PR 7 while the PR was
@@ -4317,7 +4372,7 @@ mod tests {
     #[test]
     fn a_pr_poll_retitles_the_card_imported_from_a_renamed_pr() {
         let mut project = board_with_card_imported_from_pr_7();
-        let (workers, pr_tx) = workers_fed_by_test(&project);
+        let (workers, pr_tx, _git_tx) = workers_fed_by_test(&project);
         pr_tx.send(poll_finding_pr_7_renamed()).unwrap();
 
         let outcome = drain_project_workers(&mut project, &workers, 1_000, false, &HashSet::new());
