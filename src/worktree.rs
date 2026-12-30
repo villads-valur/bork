@@ -361,8 +361,7 @@ pub fn create_worktree_in(
     }
     args.extend(start_point.as_deref());
 
-    // `run::status`, not `git_stdout`: git's own output is shown to the user.
-    run::status(
+    run::shown_status(
         crate::external::git_command()
             .args(&args)
             .current_dir(&main_dir),
@@ -510,12 +509,12 @@ pub fn remove_worktree_in(
     };
     let mut teardown_failure = None;
     if let Some(script) = teardown_script {
-        // Not through `run`: the exit code is reported to the user.
-        let status = Command::new("sh")
-            .args(["-c", script])
-            .current_dir(&worktree_path)
-            .status()
-            .context("Failed to run teardown_script")?;
+        let status = run::shown(
+            Command::new("sh")
+                .args(["-c", script])
+                .current_dir(&worktree_path),
+        )
+        .context("Failed to run teardown_script")?;
         if !status.success() {
             teardown_failure = Some(status.code().unwrap_or(-1));
         }

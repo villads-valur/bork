@@ -85,6 +85,7 @@ src/
 ├── text.rs           # Wording helpers for user-facing messages (`count_of`: "1 issue", "3 issues")
 ├── test_support.rs   # Test-only fixtures (test_config, test_config_named, test_issue, test_issue_titled, test_linear_issue, test_pr, test_app, test_project) and `wait_until`; use these instead of new copies
 ├── error.rs          # Error types
+├── output.rs         # The crate's `println!`/`print!`/`eprintln!`: a closed pipe loses the text instead of panicking
 ├── init.rs           # `bork init` subcommand (clone repo, scaffold .bork/ directory)
 ├── lock.rs           # Single-instance PID file lock + signal handlers (SIGTERM, SIGHUP) + watchdog that exits when the event loop is stuck on a hung-up terminal
 ├── worktree.rs       # `bork worktree` subcommand (create git worktree, register with state)
@@ -105,7 +106,7 @@ src/
 │   └── keybindings.rs # KeyEvent → Action mapping (vim-style, per input mode)
 ├── external/
 │   ├── mod.rs        # Command builders (git_command, gh_command) and git_stdout
-│   ├── run.rs        # Run a command: run::status (check the exit) and run::stdout (capture), one RunError
+│   ├── run.rs        # Run a command: run::status (check the exit), run::shown (output shown to the user) and run::stdout (capture), one RunError
 │   ├── curl.rs       # HTTPS through `curl --config -` (request on stdin), used by linear.rs; base64
 │   ├── process.rs    # process_alive, terminate_pids (SIGTERM, wait, SIGKILL), session survivors
 │   ├── mux.rs        # Multiplexer facade: callers use this, not tmux.rs; picks tmux or Rex once per process (`multiplexer` global setting)
@@ -262,7 +263,8 @@ XDG_CONFIG_HOME=/tmp/bork-sandbox/xdg <worktree>/target/debug/bork issue create 
 
 ## Conventions
 
-- External commands: run them through `external::run` (`run::stdout` to capture, `run::status` when the command owns the terminal or streams to the user), normally via the tool's wrapper: `external::git_stdout(dir, args)`, `github::gh_graphql`, tmux's `tmux_run`/`tmux_stdout`, `rex`. Don't write another `.output()` + status check + lossy decode, and word a failure with `RunError::describe`. Only a streaming child, an `exec`, or a caller that needs the exit code or the running child spawns by hand, with a one-line `// Not through `run`: ...` comment saying why (and `run::check` for its finished output). In code without its own error type, `RunError::into_anyhow` words the failure.
+- External commands: run them through `external::run` (`run::stdout` to capture, `run::status` when the command owns the terminal, `run::shown` or `run::shown_status` when its output is shown to the user), normally via the tool's wrapper: `external::git_stdout(dir, args)`, `github::gh_graphql`, tmux's `tmux_run`/`tmux_stdout`, `rex`. Don't write another `.output()` + status check + lossy decode, and word a failure with `RunError::describe`. Only a streaming child, an `exec`, or a caller that needs the exit code or the running child spawns by hand, with a one-line `// Not through `run`: ...` comment saying why (and `run::check` for its finished output). In code without its own error type, `RunError::into_anyhow` words the failure.
+- A closed output pipe (`bork issue start ... | head -1`) never stops a command halfway: bork's own prints go through `output.rs`, and a child that prints for the user runs through `run::shown`, because one that inherits bork's pipe gets killed by it. `tests/closed_output.rs` runs the real binary to check this.
 - tmux is only spawned inside `external/tmux.rs`, so tests never hit the user's server. Each test process gets its own (`tmux::test_server`): panes run a plain `/bin/sh`, and a watchdog kills the server when the process ends. A test that creates a session holds a `tmux::KillOnDrop` for it and waits on panes with `test_support::wait_until`.
 - Every tmux `-t`/`-s` value that names a session goes through `tmux::exact_target` (`=name:`, `=name:window`). A plain name also matches a session that only starts with it (`bork-5` hits `bork-51`), and `=name` without the colon falls back to another session for window and pane commands.
 - HTTP goes through `external::curl` (`CurlConfig` + `curl::send`), never a hand-built curl argv.

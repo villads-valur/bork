@@ -11,8 +11,13 @@
 //! don't fit and keep spawning themselves.
 
 use std::fmt;
-use std::io;
-use std::process::{Command, Output};
+use std::fs::File;
+use std::io::{self, PipeWriter};
+use std::os::fd::AsFd;
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// Why an external command gave no result.
 #[derive(Debug)]
@@ -106,13 +111,90 @@ impl std::error::Error for RunError {}
 /// when it exits 0.
 ///
 /// Use for commands run for their effect: ones that own the terminal (`tmux
-/// attach`), print progress for the user (`git pull`), or whose output
-/// nobody reads. Nothing is captured, so the error carries no stderr; use
-/// [`stdout`] when the message matters.
+/// attach`) or whose output nobody reads. One that prints progress for the
+/// user goes through [`shown_status`]. Nothing is captured, so the error
+/// carries no stderr; use [`stdout`] when the message matters.
 pub fn status(command: &mut Command) -> Result<(), RunError> {
-    let status = command
-        .status()
-        .map_err(|source| spawn_error(command, source))?;
+    let status = command.status();
+    check_status(command, status)
+}
+
+pub fn shown_status(command: &mut Command) -> Result<(), RunError> {
+    let status = shown(command);
+    check_status(command, status)
+}
+
+/// Something a command left running can hold its output open for good.
+const LEFTOVER_OUTPUT_WAIT: Duration = Duration::from_secs(1);
+
+/// Run `command` with its output shown to the user, and return how it
+/// exited. It replaces the stdout and stderr set on `command`.
+///
+/// When bork's own output goes to a pipe (`bork worktree ... | head -1`),
+/// the command writes to a [`relay`] instead. Inheriting bork's pipe would
+/// kill it halfway once the reader goes away.
+pub fn shown(command: &mut Command) -> io::Result<ExitStatus> {
+    let out = pipe_id(&io::stdout());
+    let err = pipe_id(&io::stderr());
+    let mut relays = Vec::new();
+
+    command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    if out.is_some() {
+        let (child, writer) = relay(io::stdout().into())?;
+        relays.push(child);
+        // One pipe for `2>&1`, so the lines keep their order.
+        if err == out {
+            command.stderr(writer.try_clone()?);
+        }
+        command.stdout(writer);
+    }
+    if err.is_some() && err != out {
+        let (child, writer) = relay(io::stderr().into())?;
+        relays.push(child);
+        command.stderr(writer);
+    }
+
+    let child = command.spawn();
+    // `command` still holds the write ends, which would keep the relays open.
+    command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    let status = child?.wait()?;
+
+    // So the output comes before what bork prints next.
+    let deadline = Instant::now() + LEFTOVER_OUTPUT_WAIT;
+    for relay in &mut relays {
+        while relay.try_wait()?.is_none() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+    Ok(status)
+}
+
+/// Start a process that passes what is written to the returned pipe on to
+/// `to`, and reads the rest once `to` is closed. It is a process of its own
+/// so it outlives bork: a slow reader still gets everything, and a job the
+/// command left in the background can keep printing.
+fn relay(to: Stdio) -> io::Result<(Child, PipeWriter)> {
+    let (reader, writer) = io::pipe()?;
+    let child = Command::new("sh")
+        .args(["-c", "cat; exec cat >/dev/null"])
+        .stdin(reader)
+        .stdout(to)
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok((child, writer))
+}
+
+/// Which pipe or socket `stream` is, or `None` when it's something whose
+/// reader can't go away (a terminal, a file).
+fn pipe_id(stream: &impl AsFd) -> Option<(u64, u64)> {
+    let file = File::from(stream.as_fd().try_clone_to_owned().ok()?);
+    let metadata = file.metadata().ok()?;
+    let kind = metadata.file_type();
+    (kind.is_fifo() || kind.is_socket()).then(|| (metadata.dev(), metadata.ino()))
+}
+
+fn check_status(command: &Command, status: io::Result<ExitStatus>) -> Result<(), RunError> {
+    let status = status.map_err(|source| spawn_error(command, source))?;
     if status.success() {
         return Ok(());
     }
