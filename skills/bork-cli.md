@@ -198,7 +198,7 @@ Rebuilding a wiped laptop:
 1. Install bork
 2. `bork import --dry-run <backup-file>` and check the output with the user
 3. `bork import <backup-file>`: clones each repo into `main/`, restores boards, docs and plans, registers the projects
-4. Worktrees aren't recreated; the summary lists the affected issues as `<issue-id> (<branch>)`. Reopen one from its pushed branch with `bork worktree <issue-id> <slug> --base origin/<branch>`, where `<slug>` is the part of `<branch>` after `<issue-id>/` (omit it when the branch is just `<issue-id>`). Without `--base` the branch starts from `main`. Issues listed without a branch have none recorded
+4. Worktrees aren't recreated; the summary lists the affected issues as `<issue-id> (<branch>)`. Reopen one from its pushed branch with `bork worktree <issue-id> <slug> --base origin/<branch>`, where `<slug>` is the part of `<branch>` after the ticket or issue ID. If `git branch --show-current` in the worktree then isn't `<branch>`, run `git branch -m <branch>` so pushes go to the same branch. Without `--base` the branch starts from `main`. Issues listed without a branch have none recorded
 
 ### Rules for agents
 

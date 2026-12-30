@@ -703,7 +703,9 @@ enum Command {
         /// Issue ID (e.g. bork-14)
         issue_id: String,
 
-        /// Branch slug (e.g. add-search -> branch bork-14/add-search)
+        /// Branch slug (e.g. add-search -> branch add-search, or
+        /// VIL-123/add-search when that Linear ticket is linked). Without
+        /// it the branch is named after the title
         slug: Option<String>,
 
         /// Create the issue if it doesn't exist (with this title)

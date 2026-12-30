@@ -45,7 +45,7 @@ bork worktree bork-14 add-worktree-support
 
 This creates:
 - Directory: `bork-14-add-worktree-support/` (sibling of `main/`)
-- Branch: `bork-14/add-worktree-support` (branched from the freshly fetched remote branch `main/` tracks, or from `main/`'s HEAD when that has commits the remote lacks)
+- Branch: `add-worktree-support`, or `VIL-123/add-worktree-support` when that Linear ticket is linked (branched from the freshly fetched remote branch `main/` tracks, or from `main/`'s HEAD when that has commits the remote lacks)
 - Updates `.bork/state.json` to link the issue to the worktree
 
 To also create the issue if it doesn't exist:
@@ -56,12 +56,12 @@ bork worktree bork-14 add-worktree-support --title "Add worktree support"
 ## Naming conventions
 
 - **Worktree directory**: `{issue-id}-{slug}` when a slug is provided (e.g. `bork-14-add-worktree-support`), or just `{issue-id}` without a slug
-- **Branch name**: `{issue-id}/{kebab-case-slug}` (e.g. `bork-14/add-worktree-support`)
+- **Branch name**: `{TICKET-ID}/{slug}` when a Linear ticket is linked (e.g. `VIL-123/add-worktree-support`), otherwise just `{slug}`. Without a slug it's made from the issue title. A name that's already taken gets a number (`add-worktree-support-2`), so read the real one with `git branch --show-current`. It never holds the bork issue ID, so push it as it is. A ticket linked later doesn't rename the branch, and older worktrees may still be on `{issue-id}/{slug}`
 - Issue IDs follow the pattern `{project-name}-{number}` (e.g. `bork-1`, `bork-14`)
 
 ## Linear issues
 
-When an issue was imported from Linear, the bork issue ID is the Linear identifier in lowercase (e.g. `vil-123` for Linear issue `VIL-123`). The worktree follows the same naming pattern:
+When an issue was imported from Linear, the bork issue ID is the Linear identifier in lowercase (e.g. `vil-123` for Linear issue `VIL-123`), and the branch gets the ticket ID as Linear writes it:
 
 ```bash
 bork worktree vil-123 fix-auth-flow
@@ -69,7 +69,7 @@ bork worktree vil-123 fix-auth-flow
 
 This creates:
 - Directory: `vil-123-fix-auth-flow/`
-- Branch: `vil-123/fix-auth-flow`
+- Branch: `VIL-123/fix-auth-flow`
 
 When Linear is not used, issue IDs are regular bork IDs (e.g. `bork-14`).
 
