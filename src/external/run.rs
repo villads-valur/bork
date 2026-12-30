@@ -11,8 +11,12 @@
 //! don't fit and keep spawning themselves.
 
 use std::fmt;
-use std::io;
-use std::process::{Command, Output};
+use std::io::{self, PipeReader, Read, Write};
+use std::os::fd::AsRawFd;
+use std::process::{Command, ExitStatus, Output, Stdio};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 /// Why an external command gave no result.
 #[derive(Debug)]
@@ -106,13 +110,97 @@ impl std::error::Error for RunError {}
 /// when it exits 0.
 ///
 /// Use for commands run for their effect: ones that own the terminal (`tmux
-/// attach`), print progress for the user (`git pull`), or whose output
-/// nobody reads. Nothing is captured, so the error carries no stderr; use
-/// [`stdout`] when the message matters.
+/// attach`) or whose output nobody reads. One that prints progress for the
+/// user goes through [`shown_status`]. Nothing is captured, so the error
+/// carries no stderr; use [`stdout`] when the message matters.
 pub fn status(command: &mut Command) -> Result<(), RunError> {
-    let status = command
-        .status()
-        .map_err(|source| spawn_error(command, source))?;
+    let status = command.status();
+    check_status(command, status)
+}
+
+/// Like [`status`], for a command whose output is shown to the user (`git
+/// pull`): it runs through [`shown`].
+pub fn shown_status(command: &mut Command) -> Result<(), RunError> {
+    let status = shown(command);
+    check_status(command, status)
+}
+
+/// How long to wait for the rest of the output once a command has exited.
+/// Something it left running can hold its output open for good.
+const LEFTOVER_OUTPUT_WAIT: Duration = Duration::from_secs(1);
+
+/// Run `command` with its output shown to the user, and return how it
+/// exited. It replaces the stdout and stderr set on `command`.
+///
+/// When bork's own output goes to a pipe (`bork worktree ... | head -1`),
+/// the command gets one that bork reads and passes on. Inheriting bork's
+/// would kill it halfway once the reader goes away.
+pub fn shown(command: &mut Command) -> io::Result<ExitStatus> {
+    let out = pipe_id(&io::stdout());
+    let err = pipe_id(&io::stderr());
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+
+    command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    if out.is_some() {
+        let (reader, writer) = io::pipe()?;
+        // One pipe for `2>&1`, so the lines keep their order.
+        if err == out {
+            command.stderr(writer.try_clone()?);
+        }
+        command.stdout(writer);
+        relay(reader, io::stdout(), done_tx.clone());
+    }
+    if err.is_some() && err != out {
+        let (reader, writer) = io::pipe()?;
+        command.stderr(writer);
+        relay(reader, io::stderr(), done_tx.clone());
+    }
+    drop(done_tx);
+
+    let child = command.spawn();
+    // `command` still holds the write ends, which would keep the relays open.
+    command.stdout(Stdio::inherit()).stderr(Stdio::inherit());
+    let status = child?.wait()?;
+    // Nothing is ever sent: this returns when every relay has ended.
+    let _ = done_rx.recv_timeout(LEFTOVER_OUTPUT_WAIT);
+    Ok(status)
+}
+
+/// Copy `from` to `to` until it ends, and keep reading when `to` is closed.
+fn relay(mut from: PipeReader, mut to: impl Write + Send + 'static, done: mpsc::Sender<()>) {
+    thread::spawn(move || {
+        let _done = done;
+        let mut buffer = [0; 8192];
+        loop {
+            match from.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => {
+                    let _ = to.write_all(&buffer[..read]).and_then(|()| to.flush());
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    });
+}
+
+/// Which pipe or socket `stream` is, or `None` when it's something whose
+/// reader can't go away (a terminal, a file).
+fn pipe_id(stream: &impl AsRawFd) -> Option<(libc::dev_t, libc::ino_t)> {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fstat` fills `stat` when it returns 0, and only then is it read.
+    let stat = unsafe {
+        if libc::fstat(stream.as_raw_fd(), stat.as_mut_ptr()) != 0 {
+            return None;
+        }
+        stat.assume_init()
+    };
+    let kind = stat.st_mode & libc::S_IFMT;
+    (kind == libc::S_IFIFO || kind == libc::S_IFSOCK).then_some((stat.st_dev, stat.st_ino))
+}
+
+fn check_status(command: &Command, status: io::Result<ExitStatus>) -> Result<(), RunError> {
+    let status = status.map_err(|source| spawn_error(command, source))?;
     if status.success() {
         return Ok(());
     }

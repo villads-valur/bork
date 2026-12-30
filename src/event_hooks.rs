@@ -557,7 +557,7 @@ pub fn fire_by_hand(
     for (key, value) in env.clone() {
         println!("  {key}={value}");
     }
-    let status = shell_command(&run).envs(env).status()?;
+    let status = crate::external::run::shown(shell_command(&run).envs(env))?;
     if !status.success() {
         anyhow::bail!("hooks.{event} exited {}", status.code().unwrap_or(-1));
     }

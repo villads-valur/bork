@@ -10,7 +10,7 @@ use crate::error::AppError;
 use crate::external::process::{
     self, BORK_BIN_VAR, BORK_ISSUE_ID_VAR, BORK_SESSION_VAR, BORK_STATUS_DIR_VAR,
 };
-use crate::external::{github, mux};
+use crate::external::{github, mux, run};
 use crate::types::{
     AgentKind, AgentMode, Issue, IssueKind, LinkedGithubPr, LinkedLinear, PrImportSource,
 };
@@ -515,12 +515,12 @@ fn run_setup(prefix: &str, project_root: &Path) -> Result<(), AppError> {
         .ok()
         .filter(|shell| !shell.is_empty())
         .unwrap_or_else(|| "sh".to_string());
-    // Not through `run`: the exit code is reported to the user.
-    let status = Command::new(shell)
-        .arg("-c")
-        .arg(prefix)
-        .current_dir(project_root)
-        .status()?;
+    let status = run::shown(
+        Command::new(shell)
+            .arg("-c")
+            .arg(prefix)
+            .current_dir(project_root),
+    )?;
     setup_result(status)
 }
 
@@ -907,7 +907,7 @@ fn strip_model_args(args: &[String]) -> Vec<String> {
 
 /// Generate a UUID using the system `uuidgen` command.
 pub(crate) fn generate_uuid() -> Option<String> {
-    crate::external::run::stdout(&mut Command::new("uuidgen"))
+    run::stdout(&mut Command::new("uuidgen"))
         .ok()
         .map(|s| s.trim().to_lowercase())
         .filter(|s| !s.is_empty())

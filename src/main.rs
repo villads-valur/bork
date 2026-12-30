@@ -1,3 +1,7 @@
+// First, so its `println!` and friends apply to every module below.
+#[macro_use]
+mod output;
+
 mod agent_config;
 mod app;
 mod attention;
