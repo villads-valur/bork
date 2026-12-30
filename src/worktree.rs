@@ -218,9 +218,7 @@ fn user_set_checkout_workers(main_dir: &Path) -> bool {
     git_stdout(main_dir, &["config", "--get", "checkout.workers"]).is_ok()
 }
 
-/// The branches a new one can't be named after, local and on every remote.
-/// Without `base` when that is a remote branch: a new branch may continue it
-/// under its own name.
+/// Leaves out a remote `base`: a new branch may continue it under its name.
 fn existing_branches(main_dir: &Path, base: Option<&str>) -> Vec<String> {
     let base_ref = base.map(|base| format!("refs/remotes/{base}"));
     let refs = git_stdout(
@@ -245,40 +243,36 @@ fn existing_branches(main_dir: &Path, base: Option<&str>) -> Vec<String> {
         .collect()
 }
 
-/// `<TICKET>/<slug>`, or just the slug without a ticket, numbered when that
-/// is taken. Never the bork issue id: the branch gets pushed as it is, and
-/// the id means nothing outside this machine.
+/// Never holds the bork issue id: the branch gets pushed as it is, and the id
+/// means nothing outside this machine.
 fn free_branch_name(ticket: Option<&str>, slug: &str, existing: &[String]) -> String {
-    // Lowercased, since git keeps branches as files and macOS ignores case.
-    let existing: Vec<String> = existing.iter().map(|name| name.to_lowercase()).collect();
-    let name = match ticket {
-        // Git can't hold both `ENG-1` and `ENG-1/fix`.
-        Some(ticket) if existing.contains(&ticket.to_lowercase()) => format!("{ticket}-{slug}"),
-        Some(ticket) => format!("{ticket}/{slug}"),
-        None => slug.to_string(),
+    // Git keeps branches as files, so a branch can't also be the folder of
+    // another one, and names that differ only in case clash on macOS.
+    let folder_is_usable = |folder: &str| {
+        existing.iter().all(|name| {
+            let first = name.split('/').next().unwrap_or(name);
+            !first.eq_ignore_ascii_case(folder) || (first == folder && name != folder)
+        })
     };
-    let is_free = |name: &str| {
-        let name = name.to_lowercase();
-        let folder = format!("{name}/");
+    let is_free = |name: &String| {
+        let folder = format!("{}/", name.to_lowercase());
         !existing
             .iter()
-            .any(|taken| *taken == name || taken.starts_with(&folder))
+            .any(|taken| format!("{}/", taken.to_lowercase()).starts_with(&folder))
     };
-    if is_free(&name) {
-        return name;
-    }
-    let mut number = 2;
-    loop {
-        let numbered = format!("{name}-{number}");
-        if is_free(&numbered) {
-            return numbered;
-        }
-        number += 1;
-    }
+
+    let name = match ticket {
+        Some(ticket) if folder_is_usable(ticket) => format!("{ticket}/{slug}"),
+        Some(ticket) => format!("{ticket}-{slug}"),
+        None => slug.to_string(),
+    };
+    let numbered = (2..).map(|number| format!("{name}-{number}"));
+    std::iter::once(name.clone())
+        .chain(numbered)
+        .find(is_free)
+        .expect("the numbers don't run out")
 }
 
-/// Create `issue_id`'s worktree in `<issue_id>-<slug>/` and link it to the
-/// issue. The branch is named by [`free_branch_name`].
 pub fn create_worktree_in(
     config: &config::AppConfig,
     issue_id: &str,
@@ -299,13 +293,15 @@ pub fn create_worktree_in(
     let main_dir = require_main_repo(&config.project_root)?;
 
     let ticket = issue.and_then(Issue::ticket_identifier);
-    let branch_slug = match (slug, title.or(issue.map(|issue| issue.title.as_str()))) {
-        (Some(slug), _) => slug.to_string(),
-        (None, Some(title)) => slugify_title(title),
-        (None, None) => bail!(
+    let issue_title = title.or(issue.map(|issue| issue.title.as_str()));
+    let Some(branch_slug) = slug
+        .map(str::to_string)
+        .or_else(|| issue_title.map(slugify_title))
+    else {
+        bail!(
             "Issue '{issue_id}' isn't on the board, so there's no title to name the branch after. \
              Pass a slug: `bork worktree {issue_id} <slug>`."
-        ),
+        );
     };
 
     // One at a time per project: a burst of `bork worktree` calls would
@@ -993,14 +989,13 @@ mod tests {
     }
 
     #[test]
-    fn a_linked_ticket_goes_in_front_of_the_slug() {
+    fn the_imported_ticket_goes_in_front_of_the_slug() {
         let (tmp, project, cfg) = setup_test_project();
         link_ticket(&project, "eng-7", false);
         link_ticket(&project, "eng-8", true);
 
         let result = create_worktree_in(&cfg, "bork-1", Some("fix-bug"), None, None).unwrap();
 
-        // The imported ticket wins over one linked earlier.
         assert_eq!(result.worktree_dir, "bork-1-fix-bug");
         assert_eq!(branch_in(&project.join("bork-1-fix-bug")), "ENG-8/fix-bug");
 
@@ -1050,6 +1045,25 @@ mod tests {
         assert_eq!(name(Some("ENG-1"), "fix", &["fix"]), "ENG-1/fix");
         assert_eq!(name(Some("ENG-1"), "fix", &["ENG-1/fix"]), "ENG-1/fix-2");
         assert_eq!(name(Some("ENG-1"), "fix", &["ENG-1"]), "ENG-1-fix");
+    }
+
+    /// On macOS `ENG-1/fix` would land in the folder of an older `eng-1/old`,
+    /// and lose its commits from view once git packs its refs.
+    #[test]
+    fn a_ticket_folder_in_another_case_is_not_shared() {
+        let (tmp, project, cfg) = setup_test_project();
+        let main_dir = project.join("main");
+        link_ticket(&project, "ENG-1", true);
+        git_in(&main_dir, &["branch", "eng-1/old"]);
+
+        create_worktree_in(&cfg, "bork-1", Some("fix"), None, None).unwrap();
+        git_in(&main_dir, &["pack-refs", "--all"]);
+
+        let worktree = project.join("bork-1-fix");
+        assert_eq!(branch_in(&worktree), "ENG-1-fix");
+        git_stdout(&worktree, &["rev-parse", "HEAD"]).unwrap();
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
