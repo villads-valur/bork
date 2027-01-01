@@ -140,6 +140,8 @@ bork --help
 | `bork issue create <title>` | Create a new issue |
 | `bork issue start <title>` | Create an issue and start its agent (`--worktree` to create its worktree first) |
 | `bork issue show <id>` | Show issue details |
+| `bork issue wait <id>...` | Wait until an agent asks something, finishes its turn, fails or exits |
+| `bork issue tell <id> <message>` | Send a message to an issue's running agent |
 | `bork issue update <id>` | Update issue fields |
 | `bork issue move <id> <column>` | Move an issue to a column |
 | `bork issue archive <id>` | Kill session, run teardown, remove worktree, move to Done |
@@ -229,6 +231,18 @@ bork issue restore bork-3
 **Create options:** `--column` (todo, in-progress, code-review, done), `--agent` (opencode, claude, codex, pi), `--mode` (plan, build, yolo), `--prompt`, `--model`, `--kind` (agentic, todo, orchestrator).
 
 **Start options:** `--prompt`, `--agent` (opencode, claude, codex), `--mode` (plan, build, yolo), `--model`, `--worktree`, `--slug`, `--base`, `--project` (registered project name or path). An issue starts without a worktree, since many only read code and the checkout of a large repo takes minutes: its agent reads `main/` and runs `bork worktree <issue-id> <slug>` when it has code to change. `--worktree` creates it before the agent starts, with a slug generated from the title, and `--slug` or `--base <branch>` imply it. A `setup_script` runs inside the worktree, before the agent starts or at the end of `bork worktree`. It never runs for a review card, whose worktree holds someone else's PR. A new worktree starts from the freshly fetched remote branch that `main/` tracks, unless `main/` has commits the remote lacks. Its branch is named `<TICKET-ID>/<slug>` when a Linear ticket is linked and `<slug>` otherwise, with a number added if that name is taken, so it can be pushed as it is.
+
+**Following agents:** `bork issue list` prints what each agent is doing, and `bork issue show` also what it asks. With `--json` both give `agent_status`, `agent_asks` and `agent_session`. To follow several, for example from an orchestrator:
+
+```bash
+bork issue wait bork-3 bork-4             # returns when the first one stops
+bork issue wait --linked bork-2           # every linked issue in progress or in review
+bork issue tell bork-3 "Use the existing client instead"
+```
+
+`wait` prints the command for the next wait. Its `--after` value names the stops already reported, so an agent that is still idle isn't reported twice and a stop between two waits isn't missed. An idle agent has ended its turn, which doesn't mean its work is done. After `--timeout` (30m by default) `wait` exits with code 124.
+
+`tell` refuses when the agent isn't running, or when it is at a permission prompt or a question, where the message could be taken as the answer. A message sent by another agent says which issue it came from. Under Rex, `wait` doesn't notice an agent that exits. Cursor reports no status, so `wait` sees it as idle, and `tell` refuses because bork can't see whether it is at a permission prompt.
 
 **Model per issue:** `--model <name>` on `create`, `start` and `update` is saved on the issue and passed to the agent as `--model <name>` on every launch and resume, e.g. `bork issue start "Review PR 42" --agent claude --model sonnet`. It replaces any `--model`/`-m` in `[agent.<name>].args`. Model names are agent-specific, so changing an issue's agent clears it. OpenCode's TUI has no `--model` flag, so `--model` on an opencode issue is an error. `bork issue update <id> --model ""` clears it.
 

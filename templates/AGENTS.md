@@ -58,6 +58,8 @@ bork issue create "Task" --agent claude --mode build --prompt "Details..."
 bork issue start "Subtask" --project {project_name} --prompt "Implement this as its own issue"
 bork issue start "Subtask" --project {project_name} --linear VIL-123 --prompt "..."  # Link a Linear ticket at start
 bork issue show {project_name}-1              # Show details
+bork issue wait {project_name}-1 {project_name}-2         # Until the first agent asks, finishes its turn, fails or exits
+bork issue tell {project_name}-1 "Main moved, merge it in"  # Message a running agent
 bork issue update {project_name}-1 --title "New title" --column code-review
 bork issue move {project_name}-1 done         # Finish an issue (or move it to another column)
 bork issue archive {project_name}-1           # Only when asked: kill session + teardown + remove worktree + Done

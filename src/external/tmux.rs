@@ -223,28 +223,37 @@ fn childless_first_panes(stdout: &str, parents: &HashSet<u32>) -> HashSet<String
     if parents.is_empty() {
         return HashSet::new();
     }
-    // The agent runs in the pane the session was created with.
-    let mut first_panes: HashMap<&str, ((u32, u32), u32)> = HashMap::new();
+    first_panes(stdout)
+        .into_iter()
+        .filter_map(|(session, pid)| Some((session, pid.parse().ok()?)))
+        .filter(|(_, pid)| !parents.contains(pid))
+        .map(|(session, _)| session.to_string())
+        .collect()
+}
+
+/// The pane each session was created with, where its agent runs. Reads lines
+/// of `session, window index, pane index, <field>` and gives that field.
+fn first_panes(stdout: &str) -> HashMap<&str, &str> {
+    let mut first: HashMap<&str, ((u32, u32), &str)> = HashMap::new();
     for line in stdout.lines() {
         let mut fields = line.split('\t');
-        let (Some(session), Some(window), Some(pane), Some(pid)) =
+        let (Some(session), Some(window), Some(pane), Some(field)) =
             (fields.next(), fields.next(), fields.next(), fields.next())
         else {
             continue;
         };
-        let (Ok(window), Ok(pane), Ok(pid)) = (window.parse(), pane.parse(), pid.parse()) else {
+        let (Ok(window), Ok(pane)) = (window.parse(), pane.parse()) else {
             continue;
         };
-        let position = (window, pane);
-        let first = first_panes.entry(session).or_insert((position, pid));
-        if position < first.0 {
-            *first = (position, pid);
+        let candidate = ((window, pane), field);
+        let lowest = first.entry(session).or_insert(candidate);
+        if candidate.0 < lowest.0 {
+            *lowest = candidate;
         }
     }
-    first_panes
+    first
         .into_iter()
-        .filter(|(_, (_, pid))| !parents.contains(pid))
-        .map(|(session, _)| session.to_string())
+        .map(|(session, (_, field))| (session, field))
         .collect()
 }
 
@@ -395,6 +404,39 @@ pub fn send_keys(session: &str, keys: &str) -> Result<(), AppError> {
         &["send-keys", "-t", &exact_target(session), keys, "Enter"],
         session,
     )
+}
+
+/// Paste `text` in the agent's pane without sending it. A bracketed paste
+/// (`-p`) keeps line breaks from sending the message in pieces.
+pub fn paste_to_agent(session: &str, text: &str) -> Result<(), AppError> {
+    let pane = agent_pane(session)?;
+    // Someone scrolled back: keys would move the copy mode cursor. Fails
+    // harmlessly when the pane isn't in a mode.
+    let _ = tmux_run(&["copy-mode", "-q", "-t", &pane], session);
+    let buffer = format!("bork-tell-{}-{session}", std::process::id());
+    tmux_run(&["set-buffer", "-b", &buffer, "--", text], session)?;
+    tmux_run(
+        &["paste-buffer", "-d", "-p", "-b", &buffer, "-t", &pane],
+        session,
+    )
+}
+
+pub fn press_enter(session: &str) -> Result<(), AppError> {
+    let pane = agent_pane(session)?;
+    tmux_run(&["send-keys", "-t", &pane, "Enter"], session)
+}
+
+/// Id (`%3`) of the agent's pane. The session's own target is whichever
+/// window was last open.
+fn agent_pane(session: &str) -> Result<String, AppError> {
+    let format = "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_id}";
+    let target = exact_target(session);
+    let stdout = tmux_stdout(&["list-panes", "-s", "-t", &target, "-F", format])
+        .map_err(|error| tmux_error(error, "list-panes", session))?;
+    first_panes(&stdout)
+        .get(session)
+        .map(|id| id.to_string())
+        .ok_or_else(|| AppError::Tmux(format!("session '{session}' has no pane")))
 }
 
 pub fn create_command_window(
@@ -603,7 +645,7 @@ fn tmux() -> Command {
 }
 
 #[cfg(test)]
-pub(super) fn tmux_available() -> bool {
+pub(crate) fn tmux_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| tmux_stdout(&["-V"]).is_ok())
 }
@@ -725,7 +767,7 @@ pub(super) fn capture_pane(target: &str) -> String {
 /// Kills a test's session when dropped, so a failed assertion doesn't leave
 /// it on the test server.
 #[cfg(test)]
-pub(super) struct KillOnDrop<'a>(pub &'a str);
+pub(crate) struct KillOnDrop<'a>(pub &'a str);
 
 #[cfg(test)]
 impl Drop for KillOnDrop<'_> {
@@ -915,6 +957,31 @@ mod tests {
                 "should be harmless: {stderr}"
             );
         }
+    }
+
+    #[test]
+    fn a_message_goes_to_the_agents_pane_and_waits_for_enter() {
+        if !tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let session = format!("bork-tell-{}", std::process::id());
+        let cwd = std::env::temp_dir();
+        create_session(&session, &cwd).unwrap();
+        let _cleanup = KillOnDrop(&session);
+        // The user is looking at another window of the session.
+        create_window(&session, "other", &cwd).unwrap();
+        select_window(&session, "other").unwrap();
+
+        paste_to_agent(&session, "echo told-$((40 + 2))").unwrap();
+        let first = format!("{session}:0");
+        wait_for_history(&first, 50, "the pasted text", |h| h.contains("echo told-"));
+        assert!(!capture_pane_history(&first, 50).contains("told-42"));
+
+        press_enter(&session).unwrap();
+        wait_for_history(&first, 50, "the output", |h| h.contains("told-42"));
+        let other = capture_pane_history(&format!("{session}:other"), 50);
+        assert!(!other.contains("told-"), "{other}");
     }
 
     #[test]
