@@ -70,7 +70,7 @@ bork issue show bork-1
 bork issue show bork-1 --json
 ```
 
-`list` prints what each agent is doing, and `show` also what it asks. With `--json` both give `agent_status` (`Stopped`, `Idle`, `Busy`, `WaitingInput`, `WaitingPermission`, `WaitingApproval`, `Error`, `Exited`, `Unknown`), `agent_asks` (its question, or the tool call it wants approved) and `agent_session` (its tmux session). `report` is what the agent last reported (`outcome` is `done` or `blocked`, plus `text`), and `report_outdated` is set when it got a prompt after that.
+`list` prints what each agent is doing, and `show` also what it asks. With `--json` both give `agent_status` (`Stopped`, `Idle`, `Busy`, `WaitingInput`, `WaitingPermission`, `WaitingApproval`, `Error`, `Exited`, `Unknown`), `agent_asks` (its question, or the tool call it wants approved) and `agent_session` (its tmux session). `report` is what the agent reported since its last prompt (`outcome` is `done` or `blocked`, plus `text`).
 
 ### Wait for agents
 

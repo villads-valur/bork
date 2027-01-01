@@ -1392,30 +1392,25 @@ impl Project {
                 Some(Attention::AgentApproval)
             }
             AgentStatus::Error => Some(Attention::AgentError),
-            _ => self
-                .agent_report(issue)
-                .filter(|report| report.outcome == ReportOutcome::Blocked)
-                // Its orchestrator hears about it first.
-                .filter(|_| {
-                    issue.kind == IssueKind::Orchestrator
-                        || !crate::ops::has_orchestrator(&self.issues, issue)
-                })
-                .map(|_| Attention::AgentBlocked),
+            _ => {
+                let blocked = self
+                    .agent_report(issue)
+                    .is_some_and(|report| report.outcome == ReportOutcome::Blocked);
+                let needs_you = blocked
+                    && (issue.kind == IssueKind::Orchestrator
+                        || !crate::ops::has_orchestrator(&self.issues, issue));
+                needs_you.then_some(Attention::AgentBlocked)
+            }
         }
     }
 
     /// What the agent last reported about its work, once it has stopped
     /// working. Not on Done cards, where it is history.
     pub fn agent_report<'a>(&self, issue: &'a Issue) -> Option<&'a IssueReport> {
-        let stopped = matches!(
-            self.resolved_agent_status(issue),
-            AgentStatus::Idle | AgentStatus::Stopped | AgentStatus::Exited
-        );
-        if issue.column == Column::Done || !stopped {
-            return None;
-        }
-        let session = issue.session_name(&self.config.project_name);
-        self.session_facts().report(&session, issue)
+        let report = issue.report.as_ref()?;
+        let current =
+            issue.column != Column::Done && self.resolved_agent_status(issue).has_ended_its_turn();
+        current.then_some(report)
     }
 
     /// Only the owner's own open, non-draft PRs. A review-requested card

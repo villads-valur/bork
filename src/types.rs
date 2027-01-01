@@ -276,6 +276,14 @@ impl fmt::Display for AgentStatus {
     }
 }
 
+impl AgentStatus {
+    /// Whether the agent is done working for now, so that its report is the
+    /// latest word.
+    pub fn has_ended_its_turn(self) -> bool {
+        matches!(self, Self::Idle | Self::Stopped | Self::Exited)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AgentStatusInfo {
     pub status: AgentStatus,
@@ -292,10 +300,6 @@ pub struct AgentStatusInfo {
     /// When that turn ended, in milliseconds like `updated_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replied_at: Option<u64>,
-    /// When the agent last got a prompt, in milliseconds. A report from
-    /// before that is about earlier work.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub prompted_at: Option<u64>,
     pub updated_at: u64,
 }
 
@@ -304,7 +308,7 @@ pub struct AgentStatusInfo {
 pub struct IssueReport {
     pub outcome: ReportOutcome,
     pub text: String,
-    /// In milliseconds since the epoch, to compare with the agent's status.
+    /// In milliseconds since the epoch, like the agent's status.
     pub at: u64,
 }
 
@@ -483,8 +487,8 @@ pub struct Issue {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kind_brief_pending: bool,
 
-    /// The last `bork issue report`. Read it through `SessionFacts::report`,
-    /// which leaves out one the agent has been prompted past.
+    /// The last `bork issue report`, until the agent gets another prompt
+    /// (`ops::drop_report`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report: Option<IssueReport>,
 

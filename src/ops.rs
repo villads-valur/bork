@@ -21,7 +21,7 @@ use crate::agent_state::{AgentSnapshot, AgentState};
 use crate::clock::{unix_now, unix_now_millis};
 use crate::config::{self, AppConfig, AppState};
 use crate::external::agent;
-use crate::external::agent_hook::one_line;
+use crate::text::one_line;
 use crate::types::{
     AgentKind, AgentMode, AgentStatus, Column, DeletedIssue, Issue, IssueDraft, IssueKind,
     IssueReport, ReportOutcome,
@@ -184,10 +184,10 @@ pub struct ListOptions {
 
 /// Whether `issue` is linked to an orchestrator that is still at work.
 pub fn has_orchestrator(issues: &[Issue], issue: &Issue) -> bool {
-    issue.linked_issues.iter().any(|id| {
-        find_issue(issues, id).is_ok_and(|linked| {
-            linked.kind == IssueKind::Orchestrator && linked.column != Column::Done
-        })
+    issues.iter().any(|other| {
+        other.kind == IssueKind::Orchestrator
+            && other.column != Column::Done
+            && issue.is_linked_to(&other.id)
     })
 }
 
@@ -211,7 +211,7 @@ pub fn report_issue(
         anyhow::bail!("the report is {length} characters; keep it under {MAX_REPORT_CHARS}");
     }
     with_issue(project_root, issue_id, |issue| {
-        if issue.kind == IssueKind::NonAgentic {
+        if !issue.kind.is_agentic() {
             anyhow::bail!("{} is a todo card, which has no agent", issue.id);
         }
         issue.report = Some(IssueReport {
@@ -220,6 +220,20 @@ pub fn report_issue(
             at: unix_now_millis(),
         });
         Ok(issue.id.clone())
+    })
+}
+
+/// Drops the report `issue` was read with, now that its agent has new work.
+/// One saved since then stays.
+pub fn drop_report(project_root: &Path, issue: &Issue) -> anyhow::Result<()> {
+    if issue.report.is_none() {
+        return Ok(());
+    }
+    with_issue(project_root, &issue.id, |saved| {
+        if saved.report == issue.report {
+            saved.report = None;
+        }
+        Ok(())
     })
 }
 
@@ -331,23 +345,17 @@ struct IssueView<'a> {
     /// The live session the agent runs in.
     #[serde(skip_serializing_if = "Option::is_none")]
     agent_session: Option<String>,
-    /// The agent got a prompt after the issue's `report`.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    report_outdated: bool,
 }
 
 impl<'a> IssueView<'a> {
     fn new(issue: &'a Issue, agent: Option<AgentState>) -> Self {
         let agent_status = agent.as_ref().map(|agent| agent.status);
-        let report_outdated =
-            issue.report.is_some() && agent.as_ref().is_some_and(|agent| agent.report.is_none());
         let live = agent.filter(|agent| agent.status != AgentStatus::Stopped);
         Self {
             issue,
             agent_status,
             agent_asks: live.as_ref().and_then(|agent| agent.asks.clone()),
             agent_session: live.map(|agent| agent.session),
-            report_outdated,
         }
     }
 }
@@ -424,7 +432,7 @@ fn format_issue_table(issues: &[&Issue], agents: &AgentSnapshot) -> String {
                 agents
                     .agent(i)
                     .map(|agent| match agent.report {
-                        Some(report) if agent.status != AgentStatus::Busy => {
+                        Some(report) if agent.status.has_ended_its_turn() => {
                             format!("{} ({})", agent.status, report.outcome)
                         }
                         _ => agent.status.to_string(),
@@ -981,14 +989,9 @@ pub fn show_issue(project_root: &Path, issue_id: &str, json: bool) -> anyhow::Re
     }
     if let Some(report) = &issue.report {
         let age = format_age(unix_now().saturating_sub(report.at / 1000));
-        let outdated = if view.report_outdated {
-            ", before its latest prompt"
-        } else {
-            ""
-        };
         let _ = writeln!(
             out,
-            "Report:   {} {age} ago{outdated}: {}",
+            "Report:   {} {age} ago: {}",
             report.outcome, report.text
         );
     }

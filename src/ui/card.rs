@@ -266,23 +266,34 @@ pub(crate) fn agent_line<'a>(ctx: &CardContext<'a>) -> AgentLine<'a> {
         unread_reply,
         quiet_for,
         report,
-        report_age,
     } = ctx.facts.agent;
     let status_color = styles::agent_status_color(&ctx.agent_status);
-    let waiting = |label: String, detail: Option<&'a str>| AgentLine {
-        symbol: ctx.agent_status.symbol(),
-        symbol_color: status_color,
+    let waiting = |status: AgentStatus, label: String, detail: Option<&'a str>| {
+        let color = styles::agent_status_color(&status);
+        AgentLine {
+            symbol: status.symbol(),
+            symbol_color: color,
+            label,
+            label_style: Style::default().fg(color).add_modifier(Modifier::BOLD),
+            detail,
+        }
+    };
+    let unread = |label: String, detail: Option<&'a str>| AgentLine {
+        symbol: styles::UNREAD_SYMBOL,
+        symbol_color: styles::UNREAD,
         label,
-        label_style: Style::default()
-            .fg(status_color)
-            .add_modifier(Modifier::BOLD),
+        label_style: Style::default().fg(styles::TEXT),
         detail,
     };
     let tool = ctx.activity.unwrap_or_default();
 
     match ctx.agent_status {
-        AgentStatus::WaitingInput => return waiting("question".to_string(), prompt),
-        AgentStatus::WaitingApproval => return waiting("approve plan".to_string(), prompt),
+        AgentStatus::WaitingInput => {
+            return waiting(ctx.agent_status, "question".to_string(), prompt)
+        }
+        AgentStatus::WaitingApproval => {
+            return waiting(ctx.agent_status, "approve plan".to_string(), prompt)
+        }
         AgentStatus::WaitingPermission => {
             // The hook records "Bash: rm -rf build": the tool goes in the
             // status and what it acts on below.
@@ -294,7 +305,7 @@ pub(crate) fn agent_line<'a>(ctx: &CardContext<'a>) -> AgentLine<'a> {
             } else {
                 format!("approve {tool}")
             };
-            return waiting(label, subject);
+            return waiting(ctx.agent_status, label, subject);
         }
         _ => {}
     }
@@ -302,33 +313,19 @@ pub(crate) fn agent_line<'a>(ctx: &CardContext<'a>) -> AgentLine<'a> {
     // A question at the end of the turn came after "done", so it goes first.
     let asked = unread_reply.is_some_and(|reply| reply.question.is_some());
     if let Some(report) = report {
-        let label = match report_age {
-            Some(age) => format!("{} {}", report.outcome, humanize_age(age)),
-            None => report.outcome.to_string(),
-        };
-        let detail = Some(report.text.as_str());
+        let label = with_age(&report.outcome.to_string(), report.age_secs);
+        let detail = Some(report.text);
         if report.outcome == ReportOutcome::Blocked {
-            let color = styles::agent_status_color(&AgentStatus::WaitingInput);
-            return AgentLine {
-                symbol: AgentStatus::WaitingInput.symbol(),
-                symbol_color: color,
-                label,
-                label_style: Style::default().fg(color).add_modifier(Modifier::BOLD),
-                detail,
-            };
+            return waiting(AgentStatus::WaitingInput, label, detail);
+        }
+        if !asked && unread_reply.is_some() {
+            return unread(label, detail);
         }
         if !asked {
-            let unread = unread_reply.is_some();
             return AgentLine {
-                symbol: if unread {
-                    styles::UNREAD_SYMBOL
-                } else {
-                    ctx.agent_status.symbol()
-                },
-                symbol_color: if unread { styles::UNREAD } else { status_color },
-                label,
-                label_style: Style::default().fg(styles::TEXT),
-                detail,
+                symbol: ctx.agent_status.symbol(),
+                symbol_color: status_color,
+                ..unread(label, detail)
             };
         }
     }
@@ -339,17 +336,7 @@ pub(crate) fn agent_line<'a>(ctx: &CardContext<'a>) -> AgentLine<'a> {
         } else {
             "replied"
         };
-        let label = match reply.age_secs {
-            Some(age) => format!("{verb} {}", humanize_age(age)),
-            None => verb.to_string(),
-        };
-        return AgentLine {
-            symbol: styles::UNREAD_SYMBOL,
-            symbol_color: styles::UNREAD,
-            label,
-            label_style: Style::default().fg(styles::TEXT),
-            detail: reply.question,
-        };
+        return unread(with_age(verb, reply.age_secs), reply.question);
     }
 
     if let Some(quiet) = quiet_for {
@@ -374,6 +361,13 @@ pub(crate) fn agent_line<'a>(ctx: &CardContext<'a>) -> AgentLine<'a> {
         label,
         label_style: styles::dim_style(),
         detail: None,
+    }
+}
+
+fn with_age(what: &str, age_secs: Option<u64>) -> String {
+    match age_secs {
+        Some(age) => format!("{what} {}", humanize_age(age)),
+        None => what.to_string(),
     }
 }
 

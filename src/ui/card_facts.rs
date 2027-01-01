@@ -9,8 +9,8 @@ use crate::app::{Project, UnreadReply};
 use crate::attention::Attention;
 use crate::stack::StackChecks;
 use crate::types::{
-    ChecksStatus, GithubStack, Issue, IssueReport, MergeBlocker, MergeQueueState, PrImportSource,
-    PrState, PrStatus, ReviewDecision,
+    ChecksStatus, GithubStack, Issue, MergeBlocker, MergeQueueState, PrImportSource, PrState,
+    PrStatus, ReportOutcome, ReviewDecision,
 };
 use crate::ui::card::pruned_indicator_text;
 
@@ -42,11 +42,15 @@ pub struct AgentReport<'a> {
     pub unread_reply: Option<UnreadReply<'a>>,
     /// Seconds since it said busy, when that is long ago with nothing since.
     pub quiet_for: Option<u64>,
-    /// What it said about its work with `bork issue report`.
-    pub report: Option<&'a IssueReport>,
-    /// Seconds since that report. `None` until the first session poll gives
-    /// a clock.
-    pub report_age: Option<u64>,
+    pub report: Option<WorkReport<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct WorkReport<'a> {
+    pub outcome: ReportOutcome,
+    pub text: &'a str,
+    /// `None` until the first session poll gives a clock.
+    pub age_secs: Option<u64>,
 }
 
 /// The card's PRs.
@@ -79,7 +83,6 @@ impl<'a> CardFacts<'a> {
     pub fn gather(project: &'a Project, issue: &'a Issue, pr: Option<&'a PrStatus>) -> Self {
         let live = &project.live;
         let attention = project.attention_for(issue);
-        let report = project.agent_report(issue);
         CardFacts {
             review_request: issue.primary_pr_import_source()
                 == Some(PrImportSource::ReviewRequested),
@@ -89,8 +92,11 @@ impl<'a> CardFacts<'a> {
                 prompt: project.agent_prompt(issue),
                 unread_reply: project.unread_reply(issue),
                 quiet_for: project.agent_quiet_for(issue),
-                report,
-                report_age: report.and_then(|report| live.polled_at.checked_sub(report.at / 1000)),
+                report: project.agent_report(issue).map(|report| WorkReport {
+                    outcome: report.outcome,
+                    text: &report.text,
+                    age_secs: live.polled_at.checked_sub(report.at / 1000),
+                }),
             },
             prs: card_prs(project, issue, pr),
             missing_pr_status: (!live.github_loading()).then(|| live.missing_github_status()),

@@ -45,18 +45,12 @@ pub fn tell(
         anyhow::bail!("{} is the issue you are working on", issue.id);
     }
     let delivery = deliver(&config, issue, &message_text(message, sender)?)?;
-    // The agent has something new to do, so its last report is about earlier
-    // work. Not one it made in the meantime.
-    if issue.report.is_some() {
-        let cleared = ops::with_issue(project_root, &issue.id, |saved| {
-            if saved.report == issue.report {
-                saved.report = None;
-            }
-            Ok(())
-        });
-        if let Err(error) = cleared {
-            eprintln!("Warning: the message was sent, but the agent's last report still counts: {error:#}");
-        }
+    // The Claude and Codex hooks do this on every prompt. Other agents have
+    // no hook for it.
+    if let Err(error) = ops::drop_report(project_root, issue) {
+        eprintln!(
+            "Warning: the message was sent, but the agent's last report still counts: {error:#}"
+        );
     }
     Ok(delivery)
 }
