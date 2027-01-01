@@ -7967,6 +7967,30 @@ mod tests {
         }));
         assert!(rows[2].contains("● busy · quiet 2h"), "{}", rows[2]);
     }
+
+    #[test]
+    fn august_card_keeps_a_report_after_its_reply_was_read() {
+        use crate::types::ReportOutcome;
+        let app = test_app();
+        let issue = test_issue("bork-1", Column::InProgress);
+        for (outcome, status) in [
+            (ReportOutcome::Done, "○ done 12m ago"),
+            (ReportOutcome::Blocked, "◈ blocked 12m ago"),
+        ] {
+            let rows = buffer_rows(&august_card(&app, &issue, 50, |ctx| {
+                ctx.agent_status = crate::types::AgentStatus::Idle;
+                ctx.facts.agent.report = Some(crate::ui::card_facts::WorkReport {
+                    outcome,
+                    text: "See PR #12",
+                    age_secs: Some(12 * 60),
+                });
+            }));
+            assert_eq!(rows.len(), 5, "{rows:?}");
+            assert!(rows[2].contains(status), "{}", rows[2]);
+            assert!(rows[3].contains("  See PR #12"), "{}", rows[3]);
+        }
+    }
+
     #[test]
     fn august_card_marks_a_running_session_before_its_heading() {
         let app = test_app();

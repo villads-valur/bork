@@ -798,6 +798,7 @@ impl Issue {
     /// (`worktree_clean`: no uncommitted changes, and the card has no PR);
     /// one with work in it stays with its PR links. Leaving the kind drops
     /// Linear project links and the roll-up, which only orchestrators carry.
+    /// A todo card has no agent, so its report goes.
     ///
     /// Returns `true` when the orchestrator boundary was crossed. Callers
     /// should then tell a live session (`agent::deliver_kind_brief`).
@@ -805,6 +806,9 @@ impl Issue {
     pub fn set_kind(&mut self, kind: IssueKind, worktree_clean: bool) -> bool {
         let crossed = self.crosses_orchestrator_boundary(kind);
         self.kind = kind;
+        if !kind.is_agentic() {
+            self.report = None;
+        }
         if !crossed {
             return false;
         }
@@ -1330,6 +1334,20 @@ mod tests {
         assert!(issue.kind_brief_pending);
         assert_eq!(issue.worktree, Some("bork-1-fix-bug".into()));
         assert_eq!(issue.github_pr_links.len(), 1);
+    }
+
+    #[test]
+    fn only_becoming_a_todo_drops_the_report() {
+        let mut issue = issue_with_session_state(IssueKind::Agentic);
+        issue.report = Some(IssueReport {
+            outcome: ReportOutcome::Blocked,
+            text: "Need the key".into(),
+            at: 5,
+        });
+        let _ = issue.set_kind(IssueKind::Orchestrator, false);
+        assert!(issue.report.is_some());
+        let _ = issue.set_kind(IssueKind::NonAgentic, false);
+        assert_eq!(issue.report, None);
     }
 
     #[test]
