@@ -70,7 +70,7 @@ bork issue show bork-1
 bork issue show bork-1 --json
 ```
 
-`list` prints what each agent is doing, and `show` also what it asks. With `--json` both give `agent_status` (`Stopped`, `Idle`, `Busy`, `WaitingInput`, `WaitingPermission`, `WaitingApproval`, `Error`, `Exited`, `Unknown`), `agent_asks` (its question, or the tool call it wants approved) and `agent_session` (its tmux session).
+`list` prints what each agent is doing, and `show` also what it asks. With `--json` both give `agent_status` (`Stopped`, `Idle`, `Busy`, `WaitingInput`, `WaitingPermission`, `WaitingApproval`, `Error`, `Exited`, `Unknown`), `agent_asks` (its question, or the tool call it wants approved) and `agent_session` (its tmux session). `report` is what the agent reported since its last prompt (`outcome` is `done` or `blocked`, plus `text`).
 
 ### Wait for agents
 
@@ -80,7 +80,16 @@ bork issue wait --linked bork-5            # every issue linked to bork-5 that i
 bork issue wait bork-1 --timeout 10m       # default 30m, exits 124 when nothing happened
 ```
 
-Use this instead of polling. It returns when an agent asks something, finishes its turn, fails or exits, and prints the exact command for the next wait. Run that command as printed: its `--after` value skips the stops you already saw. Run long waits in the background. `idle` only means the agent ended its turn, so check its work before treating the issue as done.
+Use this instead of polling. It returns when an agent asks something, finishes its turn, fails or exits, and prints the exact command for the next wait. Run that command as printed: its `--after` value skips the stops you already saw. Run long waits in the background. An agent that reported prints as `done (...)` or `blocked (...)`. That is its own claim, and `idle, no report` only means it ended its turn, so check its work before treating the issue as done.
+
+### Report on your own issue
+
+```bash
+bork issue report "Login fixed, PR #12 is open"       # the work is finished
+bork issue report --blocked "Need the staging API key"   # you can't go on without something
+```
+
+Run it right before you end your turn, when an orchestrator is waiting on your issue or the user asks for it. It uses your session's issue (`--issue <id>` for another), takes up to 500 characters, and replaces your last report. It doesn't move the card. Don't use it for progress updates.
 
 ### Message an agent
 

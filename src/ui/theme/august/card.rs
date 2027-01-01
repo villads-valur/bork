@@ -203,7 +203,8 @@ fn status_spans(
             | AgentStatus::WaitingPermission
             | AgentStatus::WaitingApproval
     ) || agent.unread_reply.is_some()
-        || agent.quiet_for.is_some();
+        || agent.quiet_for.is_some()
+        || agent.report.is_some();
     if ctx.issue.kind != IssueKind::NonAgentic && has_news {
         let line = agent_line(ctx);
         let working = ctx.agent_status == AgentStatus::Busy

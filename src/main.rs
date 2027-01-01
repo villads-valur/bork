@@ -547,6 +547,8 @@ Start here (for AI agents):
   bork issue wait <id>...        Wait until an agent asks something, finishes its
                                  turn, fails or exits
   bork issue tell <id> \"<text>\"  Send a message to an issue's running agent
+  bork issue report \"<text>\"     Say your issue's work is done (--blocked: what
+                                 you need), right before you end your turn
   bork issue move <id> done      Finish an issue, keeping its worktree
   bork issue archive <id>        Kill session + teardown + remove worktree,
                                  only when the user asks for that
@@ -1022,6 +1024,24 @@ enum IssueCommand {
         /// Output as JSON
         #[arg(long)]
         json: bool,
+    },
+
+    /// Say that your issue's work is done, or what blocks it
+    ///
+    /// For agents, right before they end their turn. The card, `show` and
+    /// `wait` print it until the agent gets another prompt.
+    Report {
+        /// What you did or what you need, or `-` to read it from stdin
+        #[arg(allow_hyphen_values = true)]
+        text: String,
+
+        /// You can't go on without something
+        #[arg(long)]
+        blocked: bool,
+
+        /// Issue ID (defaults to the agent session's own issue)
+        #[arg(long)]
+        issue: Option<String>,
     },
 
     /// Send a message to an issue's running agent
@@ -1893,12 +1913,25 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
             println!("{}", output);
             Ok(())
         }
-        IssueCommand::Tell { id, message } => {
-            let message = if message == "-" {
-                io::read_to_string(io::stdin())?
+        IssueCommand::Report {
+            text,
+            blocked,
+            issue,
+        } => {
+            let id = issue
+                .or_else(session_issue_id)
+                .ok_or_else(|| anyhow::anyhow!("not inside an agent session; pass --issue <id>"))?;
+            let outcome = if blocked {
+                types::ReportOutcome::Blocked
             } else {
-                message
+                types::ReportOutcome::Done
             };
+            let id = ops::report_issue(&project_root, &id, outcome, &text_or_stdin(text)?)?;
+            println!("Reported {id} as {outcome}");
+            Ok(())
+        }
+        IssueCommand::Tell { id, message } => {
+            let message = text_or_stdin(message)?;
             let sender = session_issue_id();
             let delivery = agent_tell::tell(&project_root, &id, &message, sender.as_deref())?;
             let outcome = match delivery {
@@ -1959,6 +1992,13 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
             Ok(())
         }
     }
+}
+
+fn text_or_stdin(text: String) -> io::Result<String> {
+    if text == "-" {
+        return io::read_to_string(io::stdin());
+    }
+    Ok(text)
 }
 
 /// The issue the current agent session works on, from `BORK_ISSUE_ID`.
@@ -2102,9 +2142,6 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
         Some(result.worktree_dir)
     };
 
-    let outcome = external::agent::launch_session(&issue, &config)
-        .map_err(|e| anyhow::anyhow!("Failed to launch agent: {e}"))?;
-
     // Resolve the link target: explicit --link wins, else the spawning agent's
     // issue from BORK_ISSUE_ID. Only link when the target exists in this same
     // project (cross-project spawns won't resolve and are skipped).
@@ -2113,6 +2150,12 @@ fn start_issue(project_root: &Path, opts: StartIssueOptions) -> anyhow::Result<S
         .link
         .or_else(session_issue_id)
         .filter(|id| !id.is_empty() && !ops::same_issue_id(id, &issue.id));
+    // Saved once the launch worked, but the prompt already depends on it: an
+    // agent with an orchestrator is asked to report.
+    issue.linked_issues.extend(link_target.clone());
+
+    let outcome = external::agent::launch_session(&issue, &config)
+        .map_err(|e| anyhow::anyhow!("Failed to launch agent: {e}"))?;
 
     let linked_to = ops::record_start(
         project_root,

@@ -10,7 +10,7 @@ use crate::attention::Attention;
 use crate::stack::StackChecks;
 use crate::types::{
     ChecksStatus, GithubStack, Issue, MergeBlocker, MergeQueueState, PrImportSource, PrState,
-    PrStatus, ReviewDecision,
+    PrStatus, ReportOutcome, ReviewDecision,
 };
 use crate::ui::card::pruned_indicator_text;
 
@@ -42,6 +42,15 @@ pub struct AgentReport<'a> {
     pub unread_reply: Option<UnreadReply<'a>>,
     /// Seconds since it said busy, when that is long ago with nothing since.
     pub quiet_for: Option<u64>,
+    pub report: Option<WorkReport<'a>>,
+}
+
+#[derive(Clone, Copy)]
+pub struct WorkReport<'a> {
+    pub outcome: ReportOutcome,
+    pub text: &'a str,
+    /// `None` until the first session poll gives a clock.
+    pub age_secs: Option<u64>,
 }
 
 /// The card's PRs.
@@ -83,6 +92,11 @@ impl<'a> CardFacts<'a> {
                 prompt: project.agent_prompt(issue),
                 unread_reply: project.unread_reply(issue),
                 quiet_for: project.agent_quiet_for(issue),
+                report: project.agent_report(issue).map(|report| WorkReport {
+                    outcome: report.outcome,
+                    text: &report.text,
+                    age_secs: live.polled_at.checked_sub(report.at / 1000),
+                }),
             },
             prs: card_prs(project, issue, pr),
             missing_pr_status: (!live.github_loading()).then(|| live.missing_github_status()),

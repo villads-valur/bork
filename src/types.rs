@@ -276,6 +276,14 @@ impl fmt::Display for AgentStatus {
     }
 }
 
+impl AgentStatus {
+    /// Whether the agent is done working for now, so that its report is the
+    /// latest word.
+    pub fn has_ended_its_turn(self) -> bool {
+        matches!(self, Self::Idle | Self::Stopped | Self::Exited)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AgentStatusInfo {
     pub status: AgentStatus,
@@ -293,6 +301,32 @@ pub struct AgentStatusInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replied_at: Option<u64>,
     pub updated_at: u64,
+}
+
+/// What an agent said about its work with `bork issue report`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueReport {
+    pub outcome: ReportOutcome,
+    pub text: String,
+    /// In milliseconds since the epoch, like the agent's status.
+    pub at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportOutcome {
+    Done,
+    /// It can't go on without something from someone else.
+    Blocked,
+}
+
+impl fmt::Display for ReportOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Done => "done",
+            Self::Blocked => "blocked",
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -453,6 +487,11 @@ pub struct Issue {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kind_brief_pending: bool,
 
+    /// The last `bork issue report`, until the agent gets another prompt
+    /// (`ops::drop_report`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<IssueReport>,
+
     // --- Legacy singular fields (read-only, for migration from old state.json) ---
     #[serde(default, skip_serializing)]
     pub session_id: Option<String>,
@@ -530,6 +569,7 @@ impl Issue {
             linked_issues: Vec::new(),
             parked_after_pr_close: false,
             kind_brief_pending: false,
+            report: None,
             rolled_up: false,
             session_id: None,
             linear_id: None,
@@ -758,6 +798,7 @@ impl Issue {
     /// (`worktree_clean`: no uncommitted changes, and the card has no PR);
     /// one with work in it stays with its PR links. Leaving the kind drops
     /// Linear project links and the roll-up, which only orchestrators carry.
+    /// A todo card has no agent, so its report goes.
     ///
     /// Returns `true` when the orchestrator boundary was crossed. Callers
     /// should then tell a live session (`agent::deliver_kind_brief`).
@@ -765,6 +806,9 @@ impl Issue {
     pub fn set_kind(&mut self, kind: IssueKind, worktree_clean: bool) -> bool {
         let crossed = self.crosses_orchestrator_boundary(kind);
         self.kind = kind;
+        if !kind.is_agentic() {
+            self.report = None;
+        }
         if !crossed {
             return false;
         }
@@ -1290,6 +1334,20 @@ mod tests {
         assert!(issue.kind_brief_pending);
         assert_eq!(issue.worktree, Some("bork-1-fix-bug".into()));
         assert_eq!(issue.github_pr_links.len(), 1);
+    }
+
+    #[test]
+    fn only_becoming_a_todo_drops_the_report() {
+        let mut issue = issue_with_session_state(IssueKind::Agentic);
+        issue.report = Some(IssueReport {
+            outcome: ReportOutcome::Blocked,
+            text: "Need the key".into(),
+            at: 5,
+        });
+        let _ = issue.set_kind(IssueKind::Orchestrator, false);
+        assert!(issue.report.is_some());
+        let _ = issue.set_kind(IssueKind::NonAgentic, false);
+        assert_eq!(issue.report, None);
     }
 
     #[test]

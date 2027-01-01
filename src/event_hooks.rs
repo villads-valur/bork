@@ -423,6 +423,7 @@ fn reason(attention: Attention) -> &'static str {
         }
         Attention::AgentQuestion => "agent has a question for you",
         Attention::AgentApproval => "agent waiting on an approval",
+        Attention::AgentBlocked => "agent is blocked",
         Attention::AgentError => "agent reported an error",
     }
 }

@@ -29,6 +29,9 @@ pub enum Attention {
     AgentQuestion,
     /// The card's agent is stopped until you approve a tool call or a plan.
     AgentApproval,
+    /// The card's agent reported that it can't go on, and no orchestrator is
+    /// linked to hear it.
+    AgentBlocked,
     /// The card's agent reported an error.
     AgentError,
 }

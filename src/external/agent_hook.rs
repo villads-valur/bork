@@ -10,8 +10,10 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::external::process::{BORK_SESSION_VAR, BORK_STATUS_DIR_VAR};
+use crate::external::process::{BORK_ISSUE_ID_VAR, BORK_SESSION_VAR, BORK_STATUS_DIR_VAR};
+use crate::text::one_line;
 use crate::types::{AgentStatus, AgentStatusInfo};
+use crate::{config, ops};
 
 /// Longest prompt or reply kept in a status file, in characters. The card
 /// cuts it to the width it has.
@@ -44,6 +46,24 @@ pub fn run(agent: &str) {
         return;
     };
     let _ = write_status(&status_file, &status);
+    if let Ok(issue_id) = std::env::var(BORK_ISSUE_ID_VAR) {
+        drop_outdated_report(&payload, Path::new(&status_dir), &issue_id);
+    }
+}
+
+/// A new prompt is new work, so what the agent reported before it is over.
+fn drop_outdated_report(payload: &Value, status_dir: &Path, issue_id: &str) {
+    if payload.get("hook_event_name").and_then(Value::as_str) != Some("UserPromptSubmit") {
+        return;
+    }
+    // The status dir is `<root>/.bork/agent-status`.
+    let Some(root) = status_dir.parent().and_then(Path::parent) else {
+        return;
+    };
+    let issues = config::load_state(root).issues;
+    if let Ok(issue) = ops::find_issue(&issues, issue_id) {
+        let _ = ops::drop_report(root, issue);
+    }
 }
 
 /// Written through a temp file so the board never reads half a status.
@@ -183,28 +203,40 @@ fn asked_question(message: &str) -> Option<String> {
     Some(format!("{question}?"))
 }
 
-/// `text` on one line, without control characters, at most `max` characters.
-fn one_line(text: &str, max: usize) -> Option<String> {
-    let line = text
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(max)
-        .collect::<String>();
-    (!line.is_empty()).then_some(line)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::test_issue;
+    use crate::types::{Column, ReportOutcome};
     use serde_json::json;
 
     const NOW: u64 = 1_700_000_000_000;
 
     fn claude(payload: Value) -> Option<AgentStatusInfo> {
         status_for("claude", &payload, None, NOW)
+    }
+
+    #[test]
+    fn only_a_new_prompt_drops_the_report_of_earlier_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let status_dir = config::agent_status_dir(root);
+        fs::create_dir_all(&status_dir).unwrap();
+        let state = config::AppState {
+            issues: vec![test_issue("bork-1", Column::InProgress)],
+            ..Default::default()
+        };
+        config::save_state(&state, root).unwrap();
+        ops::report_issue(root, "bork-1", ReportOutcome::Blocked, "Need the key").unwrap();
+        let report = || config::load_state(root).issues[0].report.clone();
+
+        let stop = json!({"hook_event_name": "Stop"});
+        drop_outdated_report(&stop, &status_dir, "bork-1");
+        assert_eq!(report().unwrap().text, "Need the key");
+
+        let prompt = json!({"hook_event_name": "UserPromptSubmit"});
+        drop_outdated_report(&prompt, &status_dir, "bork-1");
+        assert_eq!(report(), None);
     }
 
     #[test]
@@ -433,14 +465,6 @@ mod tests {
         assert_eq!(claude(json!({"hook_event_name": "SessionEnd"})), None);
         assert_eq!(claude(json!({"tool_name": "Bash"})), None);
         assert_eq!(claude(json!("text")), None);
-    }
-
-    #[test]
-    fn long_text_is_cut_and_control_characters_dropped() {
-        let long = one_line(&"word ".repeat(100), MAX_TEXT_CHARS).unwrap();
-        assert_eq!(long.chars().count(), MAX_TEXT_CHARS);
-        assert_eq!(one_line("a\x1b[31mb\tc", 50).as_deref(), Some("a[31mb c"));
-        assert_eq!(one_line(" \n ", 50), None);
     }
 
     #[test]

@@ -268,6 +268,7 @@ fn needs_you_message(project: &Project, issue: &Issue) -> Option<&'static str> {
         Some(Attention::Queue(_)) => "PR left the merge queue",
         Some(Attention::AgentQuestion) => "Agent has a question for you",
         Some(Attention::AgentApproval) => "Agent is waiting for your approval",
+        Some(Attention::AgentBlocked) => "Agent is blocked",
         Some(Attention::AgentError) => "Agent reported an error",
     })
 }
