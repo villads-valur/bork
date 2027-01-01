@@ -142,6 +142,7 @@ bork --help
 | `bork issue show <id>` | Show issue details |
 | `bork issue wait <id>...` | Wait until an agent asks something, finishes its turn, fails or exits |
 | `bork issue tell <id> <message>` | Send a message to an issue's running agent |
+| `bork issue report <text>` | For agents: say the work is done, or with `--blocked` what it needs |
 | `bork issue update <id>` | Update issue fields |
 | `bork issue move <id> <column>` | Move an issue to a column |
 | `bork issue archive <id>` | Kill session, run teardown, remove worktree, move to Done |
@@ -243,6 +244,8 @@ bork issue tell bork-3 "Use the existing client instead"
 `wait` prints the command for the next wait. Its `--after` value names the stops already reported, so an agent that is still idle isn't reported twice and a stop between two waits isn't missed. An idle agent has ended its turn, which doesn't mean its work is done. After `--timeout` (30m by default) `wait` exits with code 124.
 
 `tell` refuses when the agent isn't running, or when it is at a permission prompt or a question, where the message could be taken as the answer. A message sent by another agent says which issue it came from. Under Rex, `wait` doesn't notice an agent that exits. Cursor reports no status, so `wait` sees it as idle, and `tell` refuses because bork can't see whether it is at a permission prompt.
+
+Agents linked to an orchestrator are told to run `bork issue report "<what they did>"` when they finish, or `bork issue report --blocked "<what they need>"` when they can't go on. The report shows on the card, in `show` and in what `wait` prints. It is the agent's own claim, so it doesn't move the card. It stops counting when the agent gets its next prompt. OpenCode, Pi and Cursor don't tell bork about prompts, so there it counts until a `tell` (not for Cursor) or a new report. A blocked card counts as needing you, unless it is linked to an orchestrator that isn't in Done: that one hears about it first.
 
 **Model per issue:** `--model <name>` on `create`, `start` and `update` is saved on the issue and passed to the agent as `--model <name>` on every launch and resume, e.g. `bork issue start "Review PR 42" --agent claude --model sonnet`. It replaces any `--model`/`-m` in `[agent.<name>].args`. Model names are agent-specific, so changing an issue's agent clears it. OpenCode's TUI has no `--model` flag, so `--model` on an opencode issue is an error. `bork issue update <id> --model ""` clears it.
 
@@ -674,6 +677,7 @@ Each issue card shows the current agent status:
 | `●` | Busy |
 | `◈ question`, `◈ approve Bash` | Waiting for you (Claude Code and Codex) |
 | `◉ replied 12m ago`, `◉ asked 12m ago` | Idle, with a reply you haven't read |
+| `○ done 5m ago`, `◈ blocked 5m ago` | What the agent reported with `bork issue report`, with its text below |
 | `✗` | Error |
 | `◌ agent exited` | The session is open but the agent has quit, leaving its shell |
 | `● busy · quiet 2h` (grey) | The agent said it was busy and has reported nothing for 30 minutes or more |

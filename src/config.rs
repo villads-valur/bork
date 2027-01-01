@@ -132,7 +132,8 @@ Break the goal into discrete issues and spawn each one with `bork issue start \"
 Issues you spawn are automatically linked back to you (pass `--link <your-issue-id>` explicitly if a spawned issue ends up unlinked), so you can review just your sub-issues with `bork issue list --linked <your-issue-id> --json`. \
 See what every agent is doing with `bork issue list --linked <your-issue-id>`, and what one asks with `bork issue show <id>`. \
 Wait for them with `bork issue wait --linked <your-issue-id>` instead of polling: it returns when an agent asks something, finishes its turn, fails or exits, and prints the command for the next wait. Run it in the background if your tools allow that. \
-An idle agent has only ended its turn, so check its work before you treat the issue as done. \
+Agents you spawn are told to report when they are done or blocked, and the wait prints that report. It is their own claim, and an agent that is idle without one has only ended its turn, so check the work before you treat the issue as done. \
+If an agent is blocked on something you can't give it, tell the user, or report it yourself with `bork issue report --blocked \"<what you need>\"`. \
 Answer or redirect an agent with `bork issue tell <id> \"your message\"`. It refuses while the agent is at a permission prompt or a question, which only the user can answer in that session. \
 To read an agent's output, run `tmux capture-pane -p -t <session>` with the session `bork issue show <id>` prints. \
 Do not create a worktree for yourself; the issues you spawn create their own when they have code to change. \

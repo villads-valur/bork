@@ -18,11 +18,13 @@ use std::path::{Path, PathBuf};
 
 use crate::agent_config;
 use crate::agent_state::{AgentSnapshot, AgentState};
-use crate::clock::unix_now;
+use crate::clock::{unix_now, unix_now_millis};
 use crate::config::{self, AppConfig, AppState};
 use crate::external::agent;
+use crate::external::agent_hook::one_line;
 use crate::types::{
     AgentKind, AgentMode, AgentStatus, Column, DeletedIssue, Issue, IssueDraft, IssueKind,
+    IssueReport, ReportOutcome,
 };
 use crate::ui::styles::truncate;
 use crate::worktree;
@@ -180,6 +182,47 @@ pub struct ListOptions {
     pub linked: Option<String>,
 }
 
+/// Whether `issue` is linked to an orchestrator that is still at work.
+pub fn has_orchestrator(issues: &[Issue], issue: &Issue) -> bool {
+    issue.linked_issues.iter().any(|id| {
+        find_issue(issues, id).is_ok_and(|linked| {
+            linked.kind == IssueKind::Orchestrator && linked.column != Column::Done
+        })
+    })
+}
+
+/// Longest report, in characters. It is a summary for a card and a one-line
+/// `wait`, not the work itself.
+const MAX_REPORT_CHARS: usize = 500;
+
+/// Saves what an agent says about its work, replacing its last report.
+/// Returns the issue's id as stored.
+pub fn report_issue(
+    project_root: &Path,
+    issue_id: &str,
+    outcome: ReportOutcome,
+    text: &str,
+) -> anyhow::Result<String> {
+    let Some(text) = one_line(text, usize::MAX) else {
+        anyhow::bail!("the report is empty");
+    };
+    let length = text.chars().count();
+    if length > MAX_REPORT_CHARS {
+        anyhow::bail!("the report is {length} characters; keep it under {MAX_REPORT_CHARS}");
+    }
+    with_issue(project_root, issue_id, |issue| {
+        if issue.kind == IssueKind::NonAgentic {
+            anyhow::bail!("{} is a todo card, which has no agent", issue.id);
+        }
+        issue.report = Some(IssueReport {
+            outcome,
+            text,
+            at: unix_now_millis(),
+        });
+        Ok(issue.id.clone())
+    })
+}
+
 /// Connected component of the link graph containing `anchor` (BFS over
 /// `linked_issues`). Returns lowercased ids, including the anchor itself.
 pub fn linked_component(issues: &[Issue], anchor: &str) -> HashSet<String> {
@@ -288,17 +331,23 @@ struct IssueView<'a> {
     /// The live session the agent runs in.
     #[serde(skip_serializing_if = "Option::is_none")]
     agent_session: Option<String>,
+    /// The agent got a prompt after the issue's `report`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    report_outdated: bool,
 }
 
 impl<'a> IssueView<'a> {
     fn new(issue: &'a Issue, agent: Option<AgentState>) -> Self {
         let agent_status = agent.as_ref().map(|agent| agent.status);
+        let report_outdated =
+            issue.report.is_some() && agent.as_ref().is_some_and(|agent| agent.report.is_none());
         let live = agent.filter(|agent| agent.status != AgentStatus::Stopped);
         Self {
             issue,
             agent_status,
             agent_asks: live.as_ref().and_then(|agent| agent.asks.clone()),
             agent_session: live.map(|agent| agent.session),
+            report_outdated,
         }
     }
 }
@@ -374,7 +423,12 @@ fn format_issue_table(issues: &[&Issue], agents: &AgentSnapshot) -> String {
                 i.column.to_string(),
                 agents
                     .agent(i)
-                    .map(|agent| agent.status.to_string())
+                    .map(|agent| match agent.report {
+                        Some(report) if agent.status != AgentStatus::Busy => {
+                            format!("{} ({})", agent.status, report.outcome)
+                        }
+                        _ => agent.status.to_string(),
+                    })
                     .unwrap_or_default(),
                 i.agent_kind.to_string(),
                 i.agent_mode.to_string(),
@@ -924,6 +978,19 @@ pub fn show_issue(project_root: &Path, issue_id: &str, json: bool) -> anyhow::Re
     }
     if let Some(asks) = &view.agent_asks {
         let _ = writeln!(out, "Asks:     {asks}");
+    }
+    if let Some(report) = &issue.report {
+        let age = format_age(unix_now().saturating_sub(report.at / 1000));
+        let outdated = if view.report_outdated {
+            ", before its latest prompt"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "Report:   {} {age} ago{outdated}: {}",
+            report.outcome, report.text
+        );
     }
     if let Some(session) = &view.agent_session {
         let _ = writeln!(out, "Session:  {session}");
@@ -3198,6 +3265,33 @@ mod tests {
 
         let state = config::load_state(root);
         assert!(state.issues.iter().all(|i| !i.is_linked_to("test-2")));
+    }
+
+    #[test]
+    fn a_report_is_saved_on_the_card_and_shown() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_issues(root, &["test-1"]);
+
+        report_issue(root, "TEST-1", ReportOutcome::Done, "First").unwrap();
+        report_issue(root, "test-1", ReportOutcome::Blocked, "Need\nthe key").unwrap();
+
+        let shown = show_issue(root, "test-1", false).unwrap();
+        assert!(shown.contains("Report:   blocked "), "{shown}");
+        assert!(shown.contains(" ago: Need the key"), "{shown}");
+        assert!(!shown.contains("First"), "{shown}");
+    }
+
+    #[test]
+    fn an_empty_or_endless_report_is_refused() {
+        let dir = setup_project();
+        let root = dir.path();
+        seed_issues(root, &["test-1"]);
+
+        for text in [" \n", &"x".repeat(MAX_REPORT_CHARS + 1)] {
+            assert!(report_issue(root, "test-1", ReportOutcome::Done, text).is_err());
+        }
+        assert_eq!(config::load_state(root).issues[0].report, None);
     }
 
     #[test]

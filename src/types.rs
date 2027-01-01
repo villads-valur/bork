@@ -292,7 +292,37 @@ pub struct AgentStatusInfo {
     /// When that turn ended, in milliseconds like `updated_at`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replied_at: Option<u64>,
+    /// When the agent last got a prompt, in milliseconds. A report from
+    /// before that is about earlier work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompted_at: Option<u64>,
     pub updated_at: u64,
+}
+
+/// What an agent said about its work with `bork issue report`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueReport {
+    pub outcome: ReportOutcome,
+    pub text: String,
+    /// In milliseconds since the epoch, to compare with the agent's status.
+    pub at: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReportOutcome {
+    Done,
+    /// It can't go on without something from someone else.
+    Blocked,
+}
+
+impl fmt::Display for ReportOutcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Done => "done",
+            Self::Blocked => "blocked",
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -453,6 +483,11 @@ pub struct Issue {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub kind_brief_pending: bool,
 
+    /// The last `bork issue report`. Read it through `SessionFacts::report`,
+    /// which leaves out one the agent has been prompted past.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report: Option<IssueReport>,
+
     // --- Legacy singular fields (read-only, for migration from old state.json) ---
     #[serde(default, skip_serializing)]
     pub session_id: Option<String>,
@@ -530,6 +565,7 @@ impl Issue {
             linked_issues: Vec::new(),
             parked_after_pr_close: false,
             kind_brief_pending: false,
+            report: None,
             rolled_up: false,
             session_id: None,
             linear_id: None,

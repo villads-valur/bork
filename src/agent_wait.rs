@@ -194,6 +194,22 @@ fn wait_until_stopped(
     }
 }
 
+/// How an agent stopped: what it reported, if it did, and what it asks.
+fn describe(agent: &AgentState) -> String {
+    let mut text = match (&agent.report, agent.status) {
+        (Some(report), AgentStatus::Idle) => format!("{} ({})", report.outcome, report.text),
+        (Some(report), status) => {
+            format!("{status}, reported {} ({})", report.outcome, report.text)
+        }
+        (None, AgentStatus::Idle) => "idle, no report".to_string(),
+        (None, status) => status.to_string(),
+    };
+    if let Some(asks) = &agent.asks {
+        text.push_str(&format!(", asks: {asks}"));
+    }
+    text
+}
+
 pub fn format_report(
     report: &WaitReport,
     opts: &WaitOptions,
@@ -208,6 +224,7 @@ pub fn format_report(
                         "id": w.id,
                         "agent_status": w.agent.status,
                         "agent_asks": w.agent.asks,
+                        "report": w.agent.report,
                     })
                 })
                 .collect()
@@ -222,10 +239,7 @@ pub fn format_report(
     let mut lines: Vec<String> = report
         .stopped
         .iter()
-        .map(|watched| match &watched.agent.asks {
-            Some(asks) => format!("{}: {} ({asks})", watched.id, watched.agent.status),
-            None => format!("{}: {}", watched.id, watched.agent.status),
-        })
+        .map(|watched| format!("{}: {}", watched.id, describe(&watched.agent)))
         .collect();
     if lines.is_empty() {
         lines.push("No agent stopped before the timeout".to_string());
@@ -271,6 +285,7 @@ pub fn parse_timeout(text: &str) -> Result<Duration, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::{IssueReport, ReportOutcome};
 
     fn agent(id: &str, status: AgentStatus, reported_at: u64) -> Watched {
         Watched {
@@ -279,6 +294,7 @@ mod tests {
                 session: format!("bork-{id}"),
                 status,
                 asks: None,
+                report: None,
                 reported_at: Some(reported_at),
                 replied: true,
                 session_age_secs: Some(600),
@@ -410,9 +426,30 @@ mod tests {
         };
         assert_eq!(
             format_report(&report, &opts, false).unwrap(),
-            "bork-1: waiting for input (Red or blue?)\n\
+            "bork-1: waiting for input, asks: Red or blue?\n\
              Nothing new from: bork-2 (busy)\n\
              Wait for the next: bork issue wait bork-1 bork-2 --after 'bork-1=WaitingInput@20'"
+        );
+    }
+
+    #[test]
+    fn a_stop_comes_with_what_the_agent_reported() {
+        let mut idle = agent("bork-1", AgentStatus::Idle, 20).agent;
+        assert_eq!(describe(&idle), "idle, no report");
+
+        idle.report = Some(IssueReport {
+            outcome: ReportOutcome::Done,
+            text: "PR is open".into(),
+            at: 10,
+        });
+        assert_eq!(describe(&idle), "done (PR is open)");
+        idle.asks = Some("Shall I merge?".into());
+        assert_eq!(describe(&idle), "done (PR is open), asks: Shall I merge?");
+        idle.asks = None;
+        idle.status = AgentStatus::Exited;
+        assert_eq!(
+            describe(&idle),
+            format!("{}, reported done (PR is open)", AgentStatus::Exited)
         );
     }
 

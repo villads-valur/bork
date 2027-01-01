@@ -40,10 +40,20 @@ pub fn run(agent: &str) {
         .ok()
         .and_then(|contents| serde_json::from_str::<AgentStatusInfo>(&contents).ok());
     let now_ms = crate::clock::unix_now_millis();
-    let Some(status) = status_for(agent, &payload, previous.as_ref(), now_ms) else {
+    let Some(mut status) = status_for(agent, &payload, previous.as_ref(), now_ms) else {
         return;
     };
+    status.prompted_at = prompted_at(&payload, previous.as_ref(), now_ms);
     let _ = write_status(&status_file, &status);
+}
+
+/// Each event replaces the whole status, so the time of the last prompt is
+/// carried over.
+fn prompted_at(payload: &Value, previous: Option<&AgentStatusInfo>, now_ms: u64) -> Option<u64> {
+    if payload.get("hook_event_name").and_then(Value::as_str) == Some("UserPromptSubmit") {
+        return Some(now_ms);
+    }
+    previous?.prompted_at
 }
 
 /// Written through a temp file so the board never reads half a status.
@@ -72,6 +82,7 @@ fn status_for(
         prompt: None,
         reply: None,
         replied_at: None,
+        prompted_at: None,
         updated_at: now_ms,
     };
 
@@ -145,6 +156,7 @@ fn waiting_on(tool: &str, payload: &Value, now_ms: u64) -> AgentStatusInfo {
         prompt: prompt.and_then(|p| one_line(&p, MAX_TEXT_CHARS)),
         reply: None,
         replied_at: None,
+        prompted_at: None,
         updated_at: now_ms,
     }
 }
@@ -184,7 +196,7 @@ fn asked_question(message: &str) -> Option<String> {
 }
 
 /// `text` on one line, without control characters, at most `max` characters.
-fn one_line(text: &str, max: usize) -> Option<String> {
+pub(crate) fn one_line(text: &str, max: usize) -> Option<String> {
     let line = text
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -205,6 +217,19 @@ mod tests {
 
     fn claude(payload: Value) -> Option<AgentStatusInfo> {
         status_for("claude", &payload, None, NOW)
+    }
+
+    #[test]
+    fn the_time_of_the_last_prompt_survives_the_events_after_it() {
+        let previous = AgentStatusInfo {
+            prompted_at: Some(5),
+            ..Default::default()
+        };
+        let stop = json!({"hook_event_name": "Stop"});
+        assert_eq!(prompted_at(&stop, Some(&previous), NOW), Some(5));
+        assert_eq!(prompted_at(&stop, None, NOW), None);
+        let prompt = json!({"hook_event_name": "UserPromptSubmit"});
+        assert_eq!(prompted_at(&prompt, Some(&previous), NOW), Some(NOW));
     }
 
     #[test]

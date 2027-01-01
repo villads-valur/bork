@@ -10,7 +10,7 @@ use std::time::SystemTime;
 use crate::config::{self, AppConfig};
 use crate::external::agent;
 use crate::external::mux::{self, SessionPoll};
-use crate::types::{AgentKind, AgentStatus, AgentStatusInfo, Issue, IssueKind};
+use crate::types::{AgentKind, AgentStatus, AgentStatusInfo, Issue, IssueKind, IssueReport};
 
 /// How long a Busy agent may go without a hook before its card says the
 /// status is unknown. Tool calls report as they start and end, so only a
@@ -162,6 +162,16 @@ impl<'a> SessionFacts<'a> {
             .filter(|info| created.is_none_or(|created| info.updated_at / 1000 >= created))
     }
 
+    /// The issue's report, unless the agent got a prompt after it.
+    pub fn report<'b>(&self, session: &str, issue: &'b Issue) -> Option<&'b IssueReport> {
+        // Also from an earlier session: what it was told last still holds.
+        let prompted_at = self.statuses.get(session).and_then(|info| info.prompted_at);
+        issue
+            .report
+            .as_ref()
+            .filter(|report| prompted_at.is_none_or(|prompted_at| report.at >= prompted_at))
+    }
+
     /// How long a Busy agent has gone without a hook, once that is too long
     /// to take its word for it: it may be on a long run, or its turn ended
     /// without a stop event. Only where the session poll gives session
@@ -184,8 +194,11 @@ pub struct AgentState {
     /// What the agent asks: its open question, the tool call it wants
     /// approved, or the question its last turn ended on.
     pub asks: Option<String>,
-    /// When the agent last reported, in milliseconds since the epoch. `None`
-    /// when this session never has.
+    /// What the agent said about its work, if nobody prompted it since.
+    pub report: Option<IssueReport>,
+    /// When the agent's status last changed, in milliseconds since the epoch.
+    /// `None` when this session never reported one. An agent without status
+    /// hooks has only its `report` to go by.
     pub reported_at: Option<u64>,
     /// The agent finished a turn with a reply, rather than sitting at a
     /// prompt it was just started on.
@@ -241,11 +254,17 @@ impl AgentSnapshot {
             }
             _ => facts.prompt(&session, issue.agent_kind).map(str::to_string),
         };
+        let report = facts.report(&session, issue).cloned();
+        let silent = !agent::provider(issue.agent_kind).reports_status();
+        let only_report = report.as_ref().filter(|_| silent);
         Some(AgentState {
             status,
             asks,
-            reported_at: info.map(|info| info.updated_at),
-            replied: info.is_some_and(|info| info.replied_at.is_some()),
+            reported_at: info
+                .map(|info| info.updated_at)
+                .or(only_report.map(|report| report.at)),
+            replied: only_report.is_some() || info.is_some_and(|info| info.replied_at.is_some()),
+            report,
             session_age_secs: self
                 .poll
                 .created
@@ -260,7 +279,7 @@ impl AgentSnapshot {
 mod tests {
     use super::*;
     use crate::test_support::test_issue;
-    use crate::types::Column;
+    use crate::types::{Column, ReportOutcome};
 
     fn snapshot(info: Option<AgentStatusInfo>) -> AgentSnapshot {
         let session = "bork-bork-1".to_string();
@@ -333,6 +352,36 @@ mod tests {
             .unwrap();
         assert_eq!(state.status, AgentStatus::Stopped);
         assert_eq!(state.asks, None);
+    }
+
+    fn reported(at: u64) -> Issue {
+        let mut issue = test_issue("bork-1", Column::InProgress);
+        issue.report = Some(IssueReport {
+            outcome: ReportOutcome::Done,
+            text: "PR is open".into(),
+            at,
+        });
+        issue
+    }
+
+    #[test]
+    fn a_report_counts_until_the_agent_gets_another_prompt() {
+        let snapshot = snapshot(Some(AgentStatusInfo {
+            prompted_at: Some(140_000),
+            ..info(AgentStatus::Idle, 150)
+        }));
+        let report = |at| snapshot.agent(&reported(at)).unwrap().report;
+        assert_eq!(report(145_000).unwrap().text, "PR is open");
+        assert_eq!(report(130_000), None);
+    }
+
+    #[test]
+    fn a_report_is_the_only_sign_of_life_from_an_agent_without_hooks() {
+        let mut issue = reported(145_000);
+        issue.agent_kind = AgentKind::Cursor;
+        let state = snapshot(None).agent(&issue).unwrap();
+        assert_eq!(state.status, AgentStatus::Idle);
+        assert_eq!((state.reported_at, state.replied), (Some(145_000), true));
     }
 
     #[test]

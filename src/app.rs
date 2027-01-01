@@ -27,8 +27,8 @@ use crate::prune::{PruneAction, PruneCandidate};
 use crate::text::count_of;
 use crate::types::{
     AgentKind, AgentStatus, AgentStatusInfo, ChecksStatus, Column, DeletedIssue, GithubStack,
-    Issue, IssueKind, LinkedGithubPr, LinkedLinear, MergeBlocker, PrImportBaseline, PrImportSource,
-    PrState, PrStatus, ReviewDecision, WorktreeStatus,
+    Issue, IssueKind, IssueReport, LinkedGithubPr, LinkedLinear, MergeBlocker, PrImportBaseline,
+    PrImportSource, PrState, PrStatus, ReportOutcome, ReviewDecision, WorktreeStatus,
 };
 use crate::undo::UndoEntry;
 use crate::worktree::ForceRequired;
@@ -1392,8 +1392,30 @@ impl Project {
                 Some(Attention::AgentApproval)
             }
             AgentStatus::Error => Some(Attention::AgentError),
-            _ => None,
+            _ => self
+                .agent_report(issue)
+                .filter(|report| report.outcome == ReportOutcome::Blocked)
+                // Its orchestrator hears about it first.
+                .filter(|_| {
+                    issue.kind == IssueKind::Orchestrator
+                        || !crate::ops::has_orchestrator(&self.issues, issue)
+                })
+                .map(|_| Attention::AgentBlocked),
         }
+    }
+
+    /// What the agent last reported about its work, once it has stopped
+    /// working. Not on Done cards, where it is history.
+    pub fn agent_report<'a>(&self, issue: &'a Issue) -> Option<&'a IssueReport> {
+        let stopped = matches!(
+            self.resolved_agent_status(issue),
+            AgentStatus::Idle | AgentStatus::Stopped | AgentStatus::Exited
+        );
+        if issue.column == Column::Done || !stopped {
+            return None;
+        }
+        let session = issue.session_name(&self.config.project_name);
+        self.session_facts().report(&session, issue)
     }
 
     /// Only the owner's own open, non-draft PRs. A review-requested card
@@ -2709,6 +2731,7 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
         parked_after_pr_close: _,
         rolled_up: _,
         kind_brief_pending: _,
+        report: _,
         // Merged entry-wise below.
         sessions: _,
         // Legacy fields are zeroed on both sides by migrate_legacy_fields at
@@ -2757,6 +2780,7 @@ fn merge_issue_fields(memory: &mut Issue, base: &Issue, file: &Issue) {
     merge_field!(rolled_up);
 
     merge_field!(kind_brief_pending);
+    merge_field!(report);
 
     // `sessions` merges entry-wise: per-agent entries are independent, so a
     // concurrent write to one agent's session (e.g. `bork issue start` from a
@@ -5019,6 +5043,43 @@ mod tests {
             );
             assert_eq!(app.project().attention_count(), 0, "{status}");
         }
+    }
+
+    #[test]
+    fn a_blocked_agent_needs_you_unless_an_orchestrator_hears_it() {
+        let mut blocked = test_issue("bork-1", Column::InProgress);
+        blocked.report = Some(IssueReport {
+            outcome: ReportOutcome::Blocked,
+            text: "Need the staging key".into(),
+            at: 5,
+        });
+        blocked.linked_issues = vec!["bork-2".into()];
+        let mut app = test_app(vec![blocked, test_issue("bork-2", Column::InProgress)]);
+        assert_eq!(attention_of(&app), Some(Attention::AgentBlocked));
+
+        app.project_mut().issues[1].kind = IssueKind::Orchestrator;
+        assert_eq!(attention_of(&app), None);
+
+        app.project_mut().issues[1].column = Column::Done;
+        assert_eq!(attention_of(&app), Some(Attention::AgentBlocked));
+
+        set_agent_status(&mut app, "bork-bork-1", AgentStatus::Busy);
+        assert_eq!(attention_of(&app), None);
+    }
+
+    #[test]
+    fn merge_adopts_a_report_from_the_cli() {
+        let base = test_issue_titled("a", "Original", Column::Todo);
+        let mut memory = base.clone();
+        let mut file = base.clone();
+        file.report = Some(IssueReport {
+            outcome: ReportOutcome::Done,
+            text: "PR is open".into(),
+            at: 5,
+        });
+
+        merge_issue_fields(&mut memory, &base, &file);
+        assert_eq!(memory.report, file.report);
     }
 
     #[test]

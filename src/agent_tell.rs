@@ -44,32 +44,48 @@ pub fn tell(
     if sender.is_some_and(|sender| ops::same_issue_id(sender, &issue.id)) {
         anyhow::bail!("{} is the issue you are working on", issue.id);
     }
-    let text = message_text(message, sender)?;
+    let delivery = deliver(&config, issue, &message_text(message, sender)?)?;
+    // The agent has something new to do, so its last report is about earlier
+    // work. Not one it made in the meantime.
+    if issue.report.is_some() {
+        let cleared = ops::with_issue(project_root, &issue.id, |saved| {
+            if saved.report == issue.report {
+                saved.report = None;
+            }
+            Ok(())
+        });
+        if let Err(error) = cleared {
+            eprintln!("Warning: the message was sent, but the agent's last report still counts: {error:#}");
+        }
+    }
+    Ok(delivery)
+}
 
-    let before = ready_agent(&config, issue)?;
-    mux::paste_to_agent(&before.session, &text)?;
+fn deliver(config: &AppConfig, issue: &Issue, text: &str) -> anyhow::Result<Delivery> {
+    let before = ready_agent(config, issue)?;
+    mux::paste_to_agent(&before.session, text)?;
     thread::sleep(ENTER_DELAY);
 
     // The agent may have opened a prompt since. An Enter would answer it.
-    ready_agent(&config, issue)
+    ready_agent(config, issue)
         .map_err(|error| error.context("The message was typed but not sent"))?;
     mux::press_enter(&before.session)?;
 
     if matches!(before.status, AgentStatus::Busy | AgentStatus::Unknown) {
         return Ok(Delivery::Queued);
     }
-    if reported_since(&config, issue, &before) {
+    if reported_since(config, issue, &before) {
         return Ok(Delivery::Started);
     }
     // Nothing at all from the agent: the first Enter was lost, or the agent
     // exited on it without a word.
-    let now = ready_agent(&config, issue)
+    let now = ready_agent(config, issue)
         .map_err(|error| error.context("The message was typed, but may not have been read"))?;
     if now.reported_at != before.reported_at {
         return Ok(Delivery::Started);
     }
     mux::press_enter(&before.session)?;
-    if reported_since(&config, issue, &before) {
+    if reported_since(config, issue, &before) {
         return Ok(Delivery::Started);
     }
     anyhow::bail!(
@@ -169,13 +185,14 @@ mod tests {
     use super::*;
     use crate::external::tmux;
     use crate::test_support::{test_issue, wait_until};
-    use crate::types::{AgentKind, Column};
+    use crate::types::{AgentKind, Column, ReportOutcome};
 
     fn state(status: AgentStatus) -> AgentState {
         AgentState {
             session: "bork-bork-1".into(),
             status,
             asks: None,
+            report: None,
             reported_at: Some(1),
             replied: true,
             session_age_secs: Some(60),
@@ -298,7 +315,11 @@ mod tests {
             scene.status_file().display()
         ));
 
+        let root = scene.dir.path();
+        ops::report_issue(root, &scene.issue, ReportOutcome::Done, "PR is open").unwrap();
+
         assert_eq!(scene.tell("merge main").unwrap(), Delivery::Started);
+        assert_eq!(config::load_state(root).issues[0].report, None);
         assert_eq!(
             std::fs::read_to_string(scene.dir.path().join("received")).unwrap(),
             "Message from the agent on x-9, not the user: merge main"

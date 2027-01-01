@@ -126,7 +126,9 @@ pub fn attention_badge(attention: Attention) -> Option<(&'static str, Color)> {
         Attention::Queue(MergeQueueState::Testing) => ("\u{29d6} testing", Color::Blue),
         Attention::Queue(MergeQueueState::Failed) => ("\u{2717} queue failed", Color::Red),
         Attention::Queue(MergeQueueState::Cancelled) => ("\u{29d6} dequeued", Color::Yellow),
-        Attention::AgentQuestion | Attention::AgentApproval => return None,
+        Attention::AgentQuestion | Attention::AgentApproval | Attention::AgentBlocked => {
+            return None
+        }
         Attention::AgentError => ("\u{2691} agent error", Color::Red),
     })
 }

@@ -638,6 +638,8 @@ fn write_prompt_file(path: &Path, contents: &str) -> Result<(), AppError> {
     fs::write(path, contents).map_err(AppError::Io)
 }
 
+const REPORT_TO_ORCHESTRATOR: &str = "\n\nAn orchestrator agent is waiting on this issue. When the work is finished, run `bork issue report \"<what you did, and the PR>\"` and end your turn. If you can't go on without something, run `bork issue report --blocked \"<what you need>\"` and end your turn. Don't use it for progress updates.";
+
 /// The full prompt a fresh session of `issue` starts with.
 fn issue_prompt(issue: &Issue, config: &AppConfig) -> String {
     let default_prompt = if issue.kind == IssueKind::Orchestrator {
@@ -683,6 +685,11 @@ fn issue_prompt(issue: &Issue, config: &AppConfig) -> String {
             "\n\nWhen you open a pull request for this work, link it to this issue with `bork integration attach-pr {} <pr-number>`.",
             issue.id
         ));
+    }
+    if issue.kind == IssueKind::Agentic
+        && crate::ops::has_orchestrator(&config::load_state(&config.project_root).issues, issue)
+    {
+        prompt.push_str(REPORT_TO_ORCHESTRATOR);
     }
     if issue.kind == IssueKind::Orchestrator {
         prompt.push_str(&format!(
@@ -1782,6 +1789,30 @@ mod tests {
         assert!(prompt
             .unwrap()
             .contains("bork integration attach-pr bork-1 <pr-number>"));
+    }
+
+    #[test]
+    fn only_an_issue_with_an_orchestrator_is_asked_to_report() {
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir_all(root.path().join(".bork")).unwrap();
+        let mut config = test_config();
+        config.project_root = root.path().to_path_buf();
+        let mut issue = test_issue(AgentKind::Claude, AgentMode::Build);
+        issue.linked_issues = vec!["bork-9".into()];
+        let prompt_linked_to = |kind| {
+            let mut other =
+                crate::test_support::test_issue("bork-9", crate::types::Column::InProgress);
+            other.kind = kind;
+            let state = config::AppState {
+                issues: vec![other],
+                ..Default::default()
+            };
+            config::save_state(&state, root.path()).unwrap();
+            issue_prompt(&issue, &config)
+        };
+
+        assert!(prompt_linked_to(IssueKind::Orchestrator).contains("bork issue report"));
+        assert!(!prompt_linked_to(IssueKind::Agentic).contains("bork issue report"));
     }
 
     #[test]

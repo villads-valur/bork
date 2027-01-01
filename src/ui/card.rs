@@ -7,7 +7,9 @@ use ratatui::Frame;
 use crate::app::CardSize;
 use crate::attention::Attention;
 use crate::text::count_of;
-use crate::types::{AgentStatus, Issue, IssueKind, PrState, PrStatus, WorktreeStatus};
+use crate::types::{
+    AgentStatus, Issue, IssueKind, PrState, PrStatus, ReportOutcome, WorktreeStatus,
+};
 use crate::ui::card_facts::{AgentReport, CardFacts, CardPr, CardPrs};
 use crate::ui::styles;
 
@@ -263,6 +265,8 @@ pub(crate) fn agent_line<'a>(ctx: &CardContext<'a>) -> AgentLine<'a> {
         prompt,
         unread_reply,
         quiet_for,
+        report,
+        report_age,
     } = ctx.facts.agent;
     let status_color = styles::agent_status_color(&ctx.agent_status);
     let waiting = |label: String, detail: Option<&'a str>| AgentLine {
@@ -293,6 +297,40 @@ pub(crate) fn agent_line<'a>(ctx: &CardContext<'a>) -> AgentLine<'a> {
             return waiting(label, subject);
         }
         _ => {}
+    }
+
+    // A question at the end of the turn came after "done", so it goes first.
+    let asked = unread_reply.is_some_and(|reply| reply.question.is_some());
+    if let Some(report) = report {
+        let label = match report_age {
+            Some(age) => format!("{} {}", report.outcome, humanize_age(age)),
+            None => report.outcome.to_string(),
+        };
+        let detail = Some(report.text.as_str());
+        if report.outcome == ReportOutcome::Blocked {
+            let color = styles::agent_status_color(&AgentStatus::WaitingInput);
+            return AgentLine {
+                symbol: AgentStatus::WaitingInput.symbol(),
+                symbol_color: color,
+                label,
+                label_style: Style::default().fg(color).add_modifier(Modifier::BOLD),
+                detail,
+            };
+        }
+        if !asked {
+            let unread = unread_reply.is_some();
+            return AgentLine {
+                symbol: if unread {
+                    styles::UNREAD_SYMBOL
+                } else {
+                    ctx.agent_status.symbol()
+                },
+                symbol_color: if unread { styles::UNREAD } else { status_color },
+                label,
+                label_style: Style::default().fg(styles::TEXT),
+                detail,
+            };
+        }
     }
 
     if let Some(reply) = unread_reply {
@@ -857,6 +895,38 @@ mod tests {
         let rows = card_rows(&app, 50, 6);
         assert_eq!(rows[1], "▶ ○ idle");
         assert_eq!(rows[2], "");
+    }
+
+    #[test]
+    fn a_report_shows_its_outcome_and_text_but_not_over_a_later_question() {
+        use crate::types::{IssueReport, ReportOutcome};
+        let mut app = app_with_status(crate::types::AgentStatusInfo {
+            status: AgentStatus::Idle,
+            replied_at: Some(100_000),
+            ..Default::default()
+        });
+        app.project_mut().live.polled_at = 99 + 12 * 60;
+        let mut report = IssueReport {
+            outcome: ReportOutcome::Done,
+            text: "PR is open".into(),
+            at: 99_000,
+        };
+        app.project_mut().issues[0].report = Some(report.clone());
+        let rows = card_rows(&app, 50, 6);
+        assert_eq!(rows[1], "▶ ○ done 12m ago");
+        assert_eq!(rows[2], "    PR is open");
+
+        seen_at(&mut app, 50);
+        assert_eq!(card_rows(&app, 50, 6)[1], "▶ ◉ done 12m ago");
+
+        let live = &mut app.project_mut().live;
+        let info = live.agent_statuses.get_mut("bork-bork-1").unwrap();
+        info.reply = Some("Shall I merge?".into());
+        assert_eq!(card_rows(&app, 50, 6)[2], "    Shall I merge?");
+
+        report.outcome = ReportOutcome::Blocked;
+        app.project_mut().issues[0].report = Some(report);
+        assert_eq!(card_rows(&app, 50, 6)[1], "▶ ◈ blocked 12m ago");
     }
 
     #[test]
