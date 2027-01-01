@@ -511,16 +511,10 @@ pub fn select_window(session: &str, window_name: &str) -> Result<(), AppError> {
 }
 
 /// Open a session as a tmux popup overlay (95% of the screen).
-/// This blocks until the user detaches or the popup closes.
+/// This blocks until the user detaches or the popup closes. Only works
+/// inside tmux, use [`attach`] elsewhere.
 pub fn open_popup(session: &str, title: &str) -> Result<(), AppError> {
-    let target = exact_target(session);
-    if !is_inside_tmux() {
-        // Fallback: just attach directly
-        let _ = tmux_run(&["attach", "-t", &target], session);
-        return Ok(());
-    }
-
-    let attach_cmd = format!("tmux attach -t {}", shell_escape(&target));
+    let attach_cmd = format!("tmux attach -t {}", shell_escape(&exact_target(session)));
     let popup_title = popup_border_title(title, runs_in_wrapper_session());
 
     tmux_run(
@@ -537,6 +531,11 @@ pub fn open_popup(session: &str, title: &str) -> Result<(), AppError> {
         ],
         session,
     )
+}
+
+/// Show a session in the whole terminal, until the user detaches.
+pub fn attach(session: &str) -> Result<(), AppError> {
+    tmux_run(&["attach", "-t", &exact_target(session)], session)
 }
 
 /// The popup's border title. Ctrl+q is only bound in the wrapper session's

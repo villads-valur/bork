@@ -4003,24 +4003,52 @@ fn show_agent_session(
         return Ok(());
     }
 
-    let display_name = app.project().display_name().to_string();
     let _guard = SuspendGuard::new(suspended);
+    if external::tmux::is_inside_tmux() {
+        // tmux draws the popup over the pane and repaints the pane when it
+        // closes, so the board keeps its terminal. Leaving raw mode would
+        // echo keys pressed before the popup is up, and let Ctrl+c kill bork.
+        let _ = external::tmux::open_popup(session_name, title);
+        drop_pending_input();
+        return Ok(());
+    }
+    hand_over_terminal(terminal, app.project().display_name(), || {
+        let _ = external::tmux::attach(session_name);
+    })
+}
+
+/// Drops the keys that reached the board while a popup was opening. They
+/// were meant for the session. A resize dropped with them is not lost: the
+/// next draw asks the terminal for its size.
+fn drop_pending_input() {
+    while matches!(event::poll(Duration::ZERO), Ok(true)) {
+        if event::read().is_err() {
+            return;
+        }
+    }
+}
+
+/// Gives the whole terminal to `run`, then takes it back for the board.
+fn hand_over_terminal<T>(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    display_name: &str,
+    run: impl FnOnce() -> T,
+) -> anyhow::Result<T> {
     pop_kitty_flags(terminal.backend_mut());
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
 
-    let _ = external::tmux::open_popup(session_name, title);
+    let result = run();
 
     enable_raw_mode()?;
     execute!(
         terminal.backend_mut(),
         EnterAlternateScreen,
-        SetTitle(format!("bork: {}", display_name))
+        SetTitle(format!("bork: {display_name}"))
     )?;
     push_kitty_flags(terminal.backend_mut());
     repaint_from_scratch(terminal)?;
-
-    Ok(())
+    Ok(result)
 }
 
 /// The status bar line for switching the Rex app to `session_name`.
@@ -4059,26 +4087,14 @@ fn open_external_editor(
         app.set_error(format!("Couldn't write {}: {error}", temp_path.display()));
         return Ok(None);
     }
-    let display_name = app.project().display_name().to_string();
 
-    pop_kitty_flags(terminal.backend_mut());
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-
-    let edited = external::run::status(
-        StdCommand::new(&editor_cmd)
-            .args(&editor_args)
-            .arg(&temp_path),
-    );
-
-    enable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        EnterAlternateScreen,
-        SetTitle(format!("bork: {}", display_name))
-    )?;
-    push_kitty_flags(terminal.backend_mut());
-    repaint_from_scratch(terminal)?;
+    let edited = hand_over_terminal(terminal, app.project().display_name(), || {
+        external::run::status(
+            StdCommand::new(&editor_cmd)
+                .args(&editor_args)
+                .arg(&temp_path),
+        )
+    })?;
 
     let result = match edited {
         Ok(()) => fs::read_to_string(&temp_path).ok(),
