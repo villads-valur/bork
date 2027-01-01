@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 use crate::agent_state::{AgentSnapshot, AgentState};
 use crate::config;
 use crate::ops;
-use crate::types::{AgentStatus, Column};
+use crate::types::{AgentStatus, Column, IssueKind};
 
-const POLL_INTERVAL: Duration = Duration::from_secs(1);
+const POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 /// How long an agent may sit at its prompt, or not report at all, after it
 /// starts: it is loading, and its first prompt is on the way.
@@ -56,7 +56,9 @@ impl Cursor {
             .map(str::trim)
             .filter(|part| !part.is_empty())
             .map(|part| match part.split_once('=') {
-                Some((id, stop)) if stop.contains('@') => Ok((id.to_lowercase(), stop.to_string())),
+                Some((id, stop)) if stop.contains('@') => {
+                    Ok((ops::issue_id_key(id), stop.to_string()))
+                }
                 _ => anyhow::bail!(
                     "'{part}' isn't a cursor; pass --after what the last wait printed"
                 ),
@@ -94,16 +96,19 @@ fn stop_of(agent: &AgentState, now_ms: u64) -> Option<String> {
 
 pub fn wait(project_root: &Path, opts: &WaitOptions) -> anyhow::Result<WaitReport> {
     let config = config::load_config_from(project_root);
-    let cursor = opts.after.as_deref().map(Cursor::parse).transpose()?;
+    let cursor = Cursor::parse(opts.after.as_deref().unwrap_or_default())?;
 
     // A typo should fail now, not be waited on. Later, a deleted card only
     // drops out.
     let issues = config::load_state(project_root).issues;
-    for id in opts.ids.iter().chain(&opts.linked) {
+    for id in &opts.ids {
         let issue = ops::find_issue(&issues, id)?;
-        if opts.ids.contains(id) && issue.kind == crate::types::IssueKind::NonAgentic {
+        if issue.kind == IssueKind::NonAgentic {
             anyhow::bail!("{} is a todo card, which has no agent", issue.id);
         }
+    }
+    if let Some(anchor) = &opts.linked {
+        ops::find_issue(&issues, anchor)?;
     }
 
     // Reread every time, so cards spawned during the wait join a --linked one.
@@ -121,7 +126,7 @@ pub fn wait(project_root: &Path, opts: &WaitOptions) -> anyhow::Result<WaitRepor
                 let in_group = linked.as_ref().is_some_and(|(anchor, group)| {
                     matches!(issue.column, Column::InProgress | Column::CodeReview)
                         && !ops::same_issue_id(anchor, &issue.id)
-                        && group.contains(&issue.id.to_lowercase())
+                        && group.contains(&ops::issue_id_key(&issue.id))
                 });
                 named || in_group
             })
@@ -133,12 +138,7 @@ pub fn wait(project_root: &Path, opts: &WaitOptions) -> anyhow::Result<WaitRepor
             })
             .collect()
     };
-    wait_until_stopped(
-        observe,
-        cursor.unwrap_or_default(),
-        opts.timeout,
-        POLL_INTERVAL,
-    )
+    wait_until_stopped(observe, cursor, opts.timeout, POLL_INTERVAL)
 }
 
 fn wait_until_stopped(
@@ -157,40 +157,36 @@ fn wait_until_stopped(
 
         let now_ms = crate::clock::unix_now_millis();
         let mut stops = HashMap::new();
-        for watched in &agents {
-            let key = watched.id.to_lowercase();
-            match stop_of(&watched.agent, now_ms) {
-                Some(stop) => {
-                    stops.insert(key, stop);
-                }
+        let mut reported = cursor.clone();
+        let mut stopped = Vec::new();
+        let mut others = Vec::new();
+        for watched in agents {
+            let key = ops::issue_id_key(&watched.id);
+            let Some(stop) = stop_of(&watched.agent, now_ms) else {
                 // Working again, so its next stop is news whatever it is.
-                None => {
-                    cursor.0.remove(&key);
-                }
+                cursor.0.remove(&key);
+                reported.0.remove(&key);
+                others.push(watched);
+                continue;
+            };
+            // Only a stop that two polls agree on: a question is reported by
+            // two hooks in a row, and an agent can be idle for a moment
+            // between turns.
+            let settled = previous.get(&key) == Some(&stop);
+            if settled && cursor.0.get(&key) != Some(&stop) {
+                reported.0.insert(key.clone(), stop.clone());
+                stopped.push(watched);
+            } else {
+                others.push(watched);
             }
+            stops.insert(key, stop);
         }
 
-        // Only a stop that two polls agree on: a question is reported by two
-        // hooks in a row, and an agent can be idle for a moment between turns.
-        let is_news = |watched: &Watched| {
-            let key = watched.id.to_lowercase();
-            stops.get(&key).is_some_and(|stop| {
-                previous.get(&key) == Some(stop) && cursor.0.get(&key) != Some(stop)
-            })
-        };
-        let timed_out = Instant::now() >= deadline;
-        if timed_out || agents.iter().any(is_news) {
-            let (stopped, others): (Vec<_>, Vec<_>) = agents.into_iter().partition(is_news);
-            for watched in &stopped {
-                let key = watched.id.to_lowercase();
-                if let Some(stop) = stops.remove(&key) {
-                    cursor.0.insert(key, stop);
-                }
-            }
+        if !stopped.is_empty() || Instant::now() >= deadline {
             return Ok(WaitReport {
                 stopped,
                 others,
-                cursor,
+                cursor: reported,
             });
         }
         previous = stops;

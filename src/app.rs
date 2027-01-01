@@ -1153,7 +1153,6 @@ impl Project {
         self.live.active_sessions.contains(session_name)
     }
 
-    /// What the agent status rules read, from the last polls.
     fn session_facts(&self) -> SessionFacts<'_> {
         SessionFacts {
             active: &self.live.active_sessions,
@@ -2200,17 +2199,8 @@ impl Project {
     /// What a waiting agent asks: its question, or the tool call it wants
     /// approved.
     pub fn agent_prompt(&self, issue: &Issue) -> Option<&str> {
-        let waiting = matches!(
-            self.resolved_agent_status(issue),
-            AgentStatus::WaitingInput
-                | AgentStatus::WaitingPermission
-                | AgentStatus::WaitingApproval
-        );
-        if !waiting {
-            return None;
-        }
         let session = issue.session_name(&self.config.project_name);
-        self.live.agent_statuses.get(&session)?.prompt.as_deref()
+        self.session_facts().prompt(&session, issue.agent_kind)
     }
 
     pub fn can_browse_github(&self) -> bool {

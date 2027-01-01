@@ -19,7 +19,7 @@ use crate::types::{AgentStatus, Issue};
 const ENTER_DELAY: Duration = Duration::from_millis(500);
 /// How long an idle agent gets to report that it started on the message.
 const START_TIMEOUT: Duration = Duration::from_secs(5);
-const POLL_INTERVAL: Duration = Duration::from_millis(200);
+const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
@@ -40,7 +40,7 @@ pub fn tell(
     sender: Option<&str>,
 ) -> anyhow::Result<Delivery> {
     let config = config::load_config_from(project_root);
-    agent::name_is_this_projects(&config.project_name, &config.project_root)?;
+    crate::global_config::ensure_name_free(&config.project_name, &config.project_root)?;
     let state = config::load_state(project_root);
     let issue = ops::find_issue(&state.issues, issue_id)?;
     if sender.is_some_and(|sender| ops::same_issue_id(sender, &issue.id)) {
@@ -60,7 +60,7 @@ pub fn tell(
     if !agent::provider(issue.agent_kind).reports_status() {
         return Ok(Delivery::Unconfirmed);
     }
-    if before.status != AgentStatus::Idle {
+    if matches!(before.status, AgentStatus::Busy | AgentStatus::Unknown) {
         return Ok(Delivery::Queued);
     }
     if reported_since(&config, issue, &before) {
@@ -111,7 +111,6 @@ fn ready_agent(config: &AppConfig, issue: &Issue) -> anyhow::Result<AgentState> 
     }
 }
 
-/// Why the agent can't take a message now.
 fn refusal(state: &AgentState) -> Option<String> {
     match state.status {
         AgentStatus::Idle | AgentStatus::Busy | AgentStatus::Error => None,

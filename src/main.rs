@@ -74,6 +74,7 @@ use ratatui::{
     Terminal,
 };
 
+use agent_state::AgentStatusCache;
 use app::{App, Project, ProjectId};
 use global_config::ReloadResult;
 use handler::{ActionResult, PostAction};
@@ -317,81 +318,6 @@ fn spawn_update_check_worker(
         Stop::flag(shutdown),
         |_| Some(update::check_for_update()),
     )
-}
-
-/// A cached agent status file: its last-seen (mtime, size) and parsed contents.
-/// Directory mtime is deliberately not used as a key because rewriting an
-/// existing status file in place leaves the directory mtime unchanged.
-#[derive(Clone)]
-struct CachedStatus {
-    mtime: Option<SystemTime>,
-    size: u64,
-    info: AgentStatusInfo,
-}
-
-/// Per-file cache for `read_agent_statuses`. Each poller thread owns one so the
-/// unchanged JSON files it sees every tick are not reread or reparsed. Keyed on
-/// the full file path, so a single cache can serve many project directories.
-#[derive(Default)]
-struct AgentStatusCache {
-    files: HashMap<PathBuf, CachedStatus>,
-}
-
-impl AgentStatusCache {
-    fn read(&mut self, status_dir: &Path) -> HashMap<String, AgentStatusInfo> {
-        let mut statuses = HashMap::new();
-        let mut seen: HashSet<PathBuf> = HashSet::new();
-        let entries = match std::fs::read_dir(status_dir) {
-            Ok(e) => e,
-            Err(_) => {
-                // Directory gone/unreadable: drop any cached entries under it so
-                // stale statuses do not linger.
-                self.files
-                    .retain(|path, _| path.parent() != Some(status_dir));
-                return statuses;
-            }
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().is_none_or(|e| e != "json") {
-                continue;
-            }
-            let Some(session_name) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            seen.insert(path.clone());
-
-            let meta = entry.metadata().ok();
-            let mtime = meta.as_ref().and_then(|m| m.modified().ok());
-            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-
-            if let Some(cached) = self.files.get(&path) {
-                if cached.mtime == mtime && cached.size == size {
-                    statuses.insert(session_name.to_string(), cached.info.clone());
-                    continue;
-                }
-            }
-
-            let Ok(contents) = std::fs::read_to_string(&path) else {
-                continue;
-            };
-            if let Ok(info) = serde_json::from_str::<AgentStatusInfo>(&contents) {
-                self.files.insert(
-                    path.clone(),
-                    CachedStatus {
-                        mtime,
-                        size,
-                        info: info.clone(),
-                    },
-                );
-                statuses.insert(session_name.to_string(), info);
-            }
-        }
-        // Drop cache entries for files that were removed from this directory.
-        self.files
-            .retain(|path, _| path.parent() != Some(status_dir) || seen.contains(path));
-        statuses
-    }
 }
 
 fn spawn_git_status_worker(
@@ -1104,6 +1030,7 @@ enum IssueCommand {
         id: String,
 
         /// The message, or `-` to read it from stdin
+        #[arg(allow_hyphen_values = true)]
         message: String,
     },
 
@@ -4255,6 +4182,18 @@ mod tests {
 
     fn parse_cli(args: &[&str]) -> Result<Cli, clap::Error> {
         Cli::try_parse_from(std::iter::once("bork").chain(args.iter().copied()))
+    }
+
+    #[test]
+    fn a_message_can_start_with_a_dash() {
+        let cli = parse_cli(&["issue", "tell", "bork-1", "- merge main\n- rerun"]).unwrap();
+        let Some(Command::Issue {
+            command: IssueCommand::Tell { message, .. },
+        }) = cli.command
+        else {
+            panic!("expected issue tell");
+        };
+        assert_eq!(message, "- merge main\n- rerun");
     }
 
     #[test]

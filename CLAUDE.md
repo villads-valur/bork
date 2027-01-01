@@ -71,7 +71,7 @@ src/
 ├── app/board_filter.rs # BoardFilter: which cards a project's board shows (search, linked issues, needs-you)
 ├── app/overlay.rs    # Overlay: what is open over the board (help, sidebar, prompt, dialog, pickers, search) and its data
 ├── agent_config.rs   # Agent preferences from layered config + PATH detection
-├── agent_state.rs    # What an issue's agent is doing: the status rules (`SessionFacts`), shared by the board and the CLI (`AgentSnapshot`)
+├── agent_state.rs    # What an issue's agent is doing: reads the status files (`AgentStatusCache`) and resolves them (`SessionFacts`), for the board and the CLI (`AgentSnapshot`)
 ├── agent_wait.rs     # `bork issue wait`: block until an agent stops, with a cursor of the stops already reported
 ├── agent_tell.rs     # `bork issue tell`: type a message into a running agent, or refuse when it isn't at its message box
 ├── toml_lite.rs      # Shared minimal TOML reader and writer (`upsert`, `quote`) for config files

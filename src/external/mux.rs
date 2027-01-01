@@ -212,7 +212,6 @@ pub fn paste_to_agent(session: &str, text: &str) -> Result<(), AppError> {
     }
 }
 
-/// Press Enter in the pane a session's agent was started in.
 pub fn press_enter(session: &str) -> Result<(), AppError> {
     match backend() {
         Backend::Tmux => tmux::press_enter(session),
@@ -221,7 +220,7 @@ pub fn press_enter(session: &str) -> Result<(), AppError> {
 }
 
 /// Whether the agent's pane is at a shell under Rex, whose session poll
-/// doesn't report exited agents. Under tmux the poll already does.
+/// doesn't report exited agents. Under tmux it does.
 pub fn agent_pane_at_a_shell(session: &str) -> bool {
     match backend() {
         Backend::Tmux => false,

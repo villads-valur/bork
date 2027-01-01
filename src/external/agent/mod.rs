@@ -541,7 +541,7 @@ fn setup_result(status: std::process::ExitStatus) -> Result<(), AppError> {
 /// is a successful no-op.
 /// A session is found by its name alone, so one named after a project that
 /// another registered project is also called may be the other project's.
-pub fn name_is_this_projects(project_name: &str, project_root: &Path) -> Result<(), AppError> {
+fn name_is_this_projects(project_name: &str, project_root: &Path) -> Result<(), AppError> {
     crate::global_config::ensure_name_free(project_name, project_root)
         .map_err(|err| AppError::Launch(format!("{err:#}")))
 }

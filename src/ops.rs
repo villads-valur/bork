@@ -293,17 +293,12 @@ struct IssueView<'a> {
 impl<'a> IssueView<'a> {
     fn new(issue: &'a Issue, agent: Option<AgentState>) -> Self {
         let agent_status = agent.as_ref().map(|agent| agent.status);
-        let (agent_asks, agent_session) = match agent {
-            Some(agent) if agent.status != AgentStatus::Stopped => {
-                (agent.asks, Some(agent.session))
-            }
-            _ => (None, None),
-        };
+        let live = agent.filter(|agent| agent.status != AgentStatus::Stopped);
         Self {
             issue,
             agent_status,
-            agent_asks,
-            agent_session,
+            agent_asks: live.as_ref().and_then(|agent| agent.asks.clone()),
+            agent_session: live.map(|agent| agent.session),
         }
     }
 }

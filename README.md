@@ -242,7 +242,7 @@ bork issue tell bork-3 "Use the existing client instead"
 
 `wait` prints the command for the next wait. Its `--after` value names the stops already reported, so an agent that is still idle isn't reported twice and a stop between two waits isn't missed. An idle agent has ended its turn, which doesn't mean its work is done. After `--timeout` (30m by default) `wait` exits with code 124.
 
-`tell` refuses when the agent isn't running, or when it is at a permission prompt or a question, where the message could be taken as the answer. A message sent by another agent says which issue it came from. Cursor reports no status, so `wait` sees it as idle and `tell` can't confirm that a message arrived.
+`tell` refuses when the agent isn't running, or when it is at a permission prompt or a question, where the message could be taken as the answer. A message sent by another agent says which issue it came from. Under Rex, `wait` doesn't notice an agent that exits. Cursor reports no status, so `wait` sees it as idle and `tell` can't confirm that a message arrived.
 
 **Model per issue:** `--model <name>` on `create`, `start` and `update` is saved on the issue and passed to the agent as `--model <name>` on every launch and resume, e.g. `bork issue start "Review PR 42" --agent claude --model sonnet`. It replaces any `--model`/`-m` in `[agent.<name>].args`. Model names are agent-specific, so changing an issue's agent clears it. OpenCode's TUI has no `--model` flag, so `--model` on an opencode issue is an error. `bork issue update <id> --model ""` clears it.
 

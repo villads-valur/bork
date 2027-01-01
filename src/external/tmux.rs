@@ -223,28 +223,37 @@ fn childless_first_panes(stdout: &str, parents: &HashSet<u32>) -> HashSet<String
     if parents.is_empty() {
         return HashSet::new();
     }
-    // The agent runs in the pane the session was created with.
-    let mut first_panes: HashMap<&str, ((u32, u32), u32)> = HashMap::new();
+    first_panes(stdout)
+        .into_iter()
+        .filter_map(|(session, pid)| Some((session, pid.parse().ok()?)))
+        .filter(|(_, pid)| !parents.contains(pid))
+        .map(|(session, _)| session.to_string())
+        .collect()
+}
+
+/// The pane each session was created with, where its agent runs. Reads lines
+/// of `session, window index, pane index, <field>` and gives that field.
+fn first_panes(stdout: &str) -> HashMap<&str, &str> {
+    let mut first: HashMap<&str, ((u32, u32), &str)> = HashMap::new();
     for line in stdout.lines() {
         let mut fields = line.split('\t');
-        let (Some(session), Some(window), Some(pane), Some(pid)) =
+        let (Some(session), Some(window), Some(pane), Some(field)) =
             (fields.next(), fields.next(), fields.next(), fields.next())
         else {
             continue;
         };
-        let (Ok(window), Ok(pane), Ok(pid)) = (window.parse(), pane.parse(), pid.parse()) else {
+        let (Ok(window), Ok(pane)) = (window.parse(), pane.parse()) else {
             continue;
         };
-        let position = (window, pane);
-        let first = first_panes.entry(session).or_insert((position, pid));
-        if position < first.0 {
-            *first = (position, pid);
+        let candidate = ((window, pane), field);
+        let lowest = first.entry(session).or_insert(candidate);
+        if candidate.0 < lowest.0 {
+            *lowest = candidate;
         }
     }
-    first_panes
+    first
         .into_iter()
-        .filter(|(_, (_, pid))| !parents.contains(pid))
-        .map(|(session, _)| session.to_string())
+        .map(|(session, (_, field))| (session, field))
         .collect()
 }
 
@@ -417,29 +426,16 @@ pub fn press_enter(session: &str) -> Result<(), AppError> {
     tmux_run(&["send-keys", "-t", &pane, "Enter"], session)
 }
 
-/// Id (`%3`) of the pane `session` was created with, where its agent runs.
-/// The session's own target is whichever window was last open.
+/// Id (`%3`) of the agent's pane. The session's own target is whichever
+/// window was last open.
 fn agent_pane(session: &str) -> Result<String, AppError> {
-    let format = "#{window_index}\t#{pane_index}\t#{pane_id}";
-    let stdout = tmux_stdout(&[
-        "list-panes",
-        "-s",
-        "-t",
-        &exact_target(session),
-        "-F",
-        format,
-    ])
-    .map_err(|error| tmux_error(error, "list-panes", session))?;
-    stdout
-        .lines()
-        .filter_map(|line| {
-            let mut fields = line.split('\t');
-            let window: u32 = fields.next()?.parse().ok()?;
-            let pane: u32 = fields.next()?.parse().ok()?;
-            Some(((window, pane), fields.next()?.to_string()))
-        })
-        .min()
-        .map(|(_, id)| id)
+    let format = "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_id}";
+    let target = exact_target(session);
+    let stdout = tmux_stdout(&["list-panes", "-s", "-t", &target, "-F", format])
+        .map_err(|error| tmux_error(error, "list-panes", session))?;
+    first_panes(&stdout)
+        .get(session)
+        .map(|id| id.to_string())
         .ok_or_else(|| AppError::Tmux(format!("session '{session}' has no pane")))
 }
 

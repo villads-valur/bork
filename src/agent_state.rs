@@ -1,20 +1,97 @@
 //! What each issue's agent is doing. The board and the CLI
 //! (`bork issue list`, `show`, `wait`, `tell`) resolve it with the same rules
-//! here, so they never disagree.
+//! here. Under Rex the board also knows the statuses agents report to their
+//! terminal. Those build up in its own process, so the CLI has only the hooks'.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use crate::config::{self, AppConfig};
 use crate::external::agent;
 use crate::external::mux::{self, SessionPoll};
 use crate::types::{AgentKind, AgentStatus, AgentStatusInfo, Issue, IssueKind};
-use crate::AgentStatusCache;
 
 /// How long a Busy agent may go without a hook before its card says the
 /// status is unknown. Tool calls report as they start and end, so only a
 /// single very long run, or a turn that ended without a stop event, gets
 /// here.
 pub const BUSY_UNKNOWN_AFTER_SECS: u64 = 30 * 60;
+
+/// A cached agent status file: its last-seen (mtime, size) and parsed contents.
+/// Directory mtime is deliberately not used as a key because rewriting an
+/// existing status file in place leaves the directory mtime unchanged.
+#[derive(Clone)]
+struct CachedStatus {
+    mtime: Option<SystemTime>,
+    size: u64,
+    info: AgentStatusInfo,
+}
+
+/// Per-file cache of the agent status files. Each poller thread owns one so the
+/// unchanged JSON files it sees every tick are not reread or reparsed. Keyed on
+/// the full file path, so a single cache can serve many project directories.
+#[derive(Default)]
+pub struct AgentStatusCache {
+    files: HashMap<PathBuf, CachedStatus>,
+}
+
+impl AgentStatusCache {
+    pub fn read(&mut self, status_dir: &Path) -> HashMap<String, AgentStatusInfo> {
+        let mut statuses = HashMap::new();
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        let entries = match std::fs::read_dir(status_dir) {
+            Ok(e) => e,
+            Err(_) => {
+                // Directory gone/unreadable: drop any cached entries under it so
+                // stale statuses do not linger.
+                self.files
+                    .retain(|path, _| path.parent() != Some(status_dir));
+                return statuses;
+            }
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.extension().is_none_or(|e| e != "json") {
+                continue;
+            }
+            let Some(session_name) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            seen.insert(path.clone());
+
+            let meta = entry.metadata().ok();
+            let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+            let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+
+            if let Some(cached) = self.files.get(&path) {
+                if cached.mtime == mtime && cached.size == size {
+                    statuses.insert(session_name.to_string(), cached.info.clone());
+                    continue;
+                }
+            }
+
+            let Ok(contents) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            if let Ok(info) = serde_json::from_str::<AgentStatusInfo>(&contents) {
+                self.files.insert(
+                    path.clone(),
+                    CachedStatus {
+                        mtime,
+                        size,
+                        info: info.clone(),
+                    },
+                );
+                statuses.insert(session_name.to_string(), info);
+            }
+        }
+        // Drop cache entries for files that were removed from this directory.
+        self.files
+            .retain(|path, _| path.parent() != Some(status_dir) || seen.contains(path));
+        statuses
+    }
+}
 
 /// One poll of the sessions and the status files, as the rules read it.
 pub struct SessionFacts<'a> {
@@ -63,6 +140,17 @@ impl<'a> SessionFacts<'a> {
             return AgentStatus::Unknown;
         }
         AgentStatus::Idle
+    }
+
+    /// What a waiting agent asks: its question, or the tool call it wants
+    /// approved.
+    pub fn prompt(&self, session: &str, kind: AgentKind) -> Option<&'a str> {
+        match self.resolve(session, kind) {
+            AgentStatus::WaitingInput
+            | AgentStatus::WaitingPermission
+            | AgentStatus::WaitingApproval => self.reported(session)?.prompt.as_deref(),
+            _ => None,
+        }
     }
 
     /// What the session's agent last reported. A status written before the
@@ -120,8 +208,7 @@ impl AgentSnapshot {
         // session it belongs to, never older.
         let poll = mux::poll_sessions();
         let status_dir = config::agent_status_dir(&config.project_root);
-        let mut statuses = AgentStatusCache::default().read(&status_dir);
-        mux::overlay_native_statuses(&mut statuses);
+        let statuses = AgentStatusCache::default().read(&status_dir);
         Self {
             project_name: config.project_name.clone(),
             poll,
@@ -146,13 +233,11 @@ impl AgentSnapshot {
         let info = facts
             .reported(&session)
             .filter(|_| status != AgentStatus::Stopped);
-        let asks = info.and_then(|info| match status {
-            AgentStatus::WaitingInput
-            | AgentStatus::WaitingPermission
-            | AgentStatus::WaitingApproval => info.prompt.clone(),
-            AgentStatus::Idle => info.reply.clone(),
-            _ => None,
-        });
+        let asks = if status == AgentStatus::Idle {
+            info.and_then(|info| info.reply.clone())
+        } else {
+            facts.prompt(&session, issue.agent_kind).map(str::to_string)
+        };
         Some(AgentState {
             status,
             asks,
