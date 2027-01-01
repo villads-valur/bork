@@ -421,6 +421,19 @@ pub fn send_keys(target: &str, keys: &str) -> Result<(), AppError> {
     Ok(())
 }
 
+/// Type `text` in the agent's pane without sending it. Each line break would
+/// send what is typed so far, so they become spaces.
+pub fn type_to_agent(session: &str, text: &str) -> Result<(), AppError> {
+    let text = text.replace('\n', " ");
+    resolve_pane(session)?.run(&["send"], &["--", &text])?;
+    Ok(())
+}
+
+pub fn press_enter(session: &str) -> Result<(), AppError> {
+    resolve_pane(session)?.run(&["send-key"], &["enter"])?;
+    Ok(())
+}
+
 /// File in bork's global config dir holding the board's Rex session ID, for
 /// the `bork_board` action in the user's Rex config to switch back to.
 pub const BOARD_SESSION_FILE: &str = "rex-board-session";

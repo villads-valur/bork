@@ -16,12 +16,8 @@ const MESSAGE_TTL: Duration = Duration::from_secs(3);
 /// session that refuses to die is re-reported by the poller every ~2s; without
 /// this cap the cleanup loop would spawn a kill thread indefinitely.
 const MAX_CLEANUP_ATTEMPTS: u32 = 5;
-/// How long a Busy agent may go without a hook before its card says the
-/// status is unknown. Tool calls report as they start and end, so only a
-/// single very long run, or a turn that ended without a stop event, gets
-/// here.
-const BUSY_UNKNOWN_AFTER_SECS: u64 = 30 * 60;
 
+use crate::agent_state::SessionFacts;
 use crate::attention::Attention;
 use crate::config::{AppConfig, AppState, DEFAULT_REVIEW_PROMPT};
 use crate::event_hooks::HookSnapshots;
@@ -1157,68 +1153,21 @@ impl Project {
         self.live.active_sessions.contains(session_name)
     }
 
+    /// What the agent status rules read, from the last polls.
+    fn session_facts(&self) -> SessionFacts<'_> {
+        SessionFacts {
+            active: &self.live.active_sessions,
+            exited: &self.live.exited_sessions,
+            created: &self.live.session_created,
+            statuses: &self.live.agent_statuses,
+            polled_at: self.live.polled_at,
+        }
+    }
+
     pub fn resolved_agent_status(&self, issue: &Issue) -> AgentStatus {
         let session_name = issue.session_name(&self.config.project_name);
-        let live = &self.live;
-
-        if !live.active_sessions.contains(&session_name) {
-            return AgentStatus::Stopped;
-        }
-        // The pane is back at its shell, so whatever the agent last
-        // reported is over.
-        if live.exited_sessions.contains(&session_name) {
-            return AgentStatus::Exited;
-        }
-
-        if let Some(info) = self.reported_status(&session_name) {
-            // Claude hooks older than bork 0ad6424 wrote these after you'd
-            // already answered (and on every idle reminder), without an
-            // activity. Agents keep the hooks they started with, so such
-            // files linger; only the current hooks name the open prompt.
-            let legacy_waiting = matches!(
-                info.status,
-                AgentStatus::WaitingInput | AgentStatus::WaitingApproval
-            ) && info.activity.as_deref().is_none_or(str::is_empty);
-            if legacy_waiting {
-                return AgentStatus::Idle;
-            }
-            if self.quiet_busy_secs(&session_name, info).is_some() {
-                return AgentStatus::Unknown;
-            }
-            return info.status;
-        }
-
-        // A live session that hasn't reported. Where the session's age is
-        // known and the agent has status hooks, that is unknown, not idle.
-        let reports = crate::external::agent::provider(issue.agent_kind).reports_status();
-        if live.session_created.contains_key(&session_name) && reports {
-            return AgentStatus::Unknown;
-        }
-        AgentStatus::Idle
-    }
-
-    /// What the session's agent last reported. A status written before the
-    /// session existed was left by an earlier session with the same name.
-    fn reported_status(&self, session_name: &str) -> Option<&AgentStatusInfo> {
-        let created = self.live.session_created.get(session_name).copied();
-        self.live
-            .agent_statuses
-            .get(session_name)
-            .filter(|info| created.is_none_or(|created| info.updated_at / 1000 >= created))
-    }
-
-    /// How long a Busy agent has gone without a hook, once that is too long
-    /// to take its word for it: it may be on a long run, or its turn ended
-    /// without a stop event. Only where the session poll gives session
-    /// facts: Rex reports a status once, when it changes, so a long turn is
-    /// silent there.
-    fn quiet_busy_secs(&self, session_name: &str, info: &AgentStatusInfo) -> Option<u64> {
-        if info.status != AgentStatus::Busy || !self.live.session_created.contains_key(session_name)
-        {
-            return None;
-        }
-        let quiet = self.live.polled_at.saturating_sub(info.updated_at / 1000);
-        (quiet >= BUSY_UNKNOWN_AFTER_SECS).then_some(quiet)
+        self.session_facts()
+            .resolve(&session_name, issue.agent_kind)
     }
 
     /// How many seconds ago the card's agent last said it was busy, when
@@ -1228,8 +1177,8 @@ impl Project {
             return None;
         }
         let session_name = issue.session_name(&self.config.project_name);
-        let info = self.reported_status(&session_name)?;
-        self.quiet_busy_secs(&session_name, info)
+        let facts = self.session_facts();
+        facts.quiet_busy_secs(&session_name, facts.reported(&session_name)?)
     }
 
     pub fn resolved_activity<'a>(&'a self, issue: &'a Issue) -> Option<&'a str> {

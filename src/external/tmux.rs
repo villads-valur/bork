@@ -397,6 +397,52 @@ pub fn send_keys(session: &str, keys: &str) -> Result<(), AppError> {
     )
 }
 
+/// Paste `text` in the agent's pane without sending it. A bracketed paste
+/// (`-p`) keeps line breaks from sending the message in pieces.
+pub fn paste_to_agent(session: &str, text: &str) -> Result<(), AppError> {
+    let pane = agent_pane(session)?;
+    // Someone scrolled back: keys would move the copy mode cursor. Fails
+    // harmlessly when the pane isn't in a mode.
+    let _ = tmux_run(&["copy-mode", "-q", "-t", &pane], session);
+    let buffer = format!("bork-tell-{}", std::process::id());
+    tmux_run(&["set-buffer", "-b", &buffer, "--", text], session)?;
+    tmux_run(
+        &["paste-buffer", "-d", "-p", "-b", &buffer, "-t", &pane],
+        session,
+    )
+}
+
+pub fn press_enter(session: &str) -> Result<(), AppError> {
+    let pane = agent_pane(session)?;
+    tmux_run(&["send-keys", "-t", &pane, "Enter"], session)
+}
+
+/// Id (`%3`) of the pane `session` was created with, where its agent runs.
+/// The session's own target is whichever window was last open.
+fn agent_pane(session: &str) -> Result<String, AppError> {
+    let format = "#{window_index}\t#{pane_index}\t#{pane_id}";
+    let stdout = tmux_stdout(&[
+        "list-panes",
+        "-s",
+        "-t",
+        &exact_target(session),
+        "-F",
+        format,
+    ])
+    .map_err(|error| tmux_error(error, "list-panes", session))?;
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            let window: u32 = fields.next()?.parse().ok()?;
+            let pane: u32 = fields.next()?.parse().ok()?;
+            Some(((window, pane), fields.next()?.to_string()))
+        })
+        .min()
+        .map(|(_, id)| id)
+        .ok_or_else(|| AppError::Tmux(format!("session '{session}' has no pane")))
+}
+
 pub fn create_command_window(
     session: &str,
     name: &str,
@@ -604,7 +650,7 @@ fn tmux() -> Command {
 }
 
 #[cfg(test)]
-pub(super) fn tmux_available() -> bool {
+pub(crate) fn tmux_available() -> bool {
     static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AVAILABLE.get_or_init(|| tmux_stdout(&["-V"]).is_ok())
 }
@@ -726,7 +772,7 @@ pub(super) fn capture_pane(target: &str) -> String {
 /// Kills a test's session when dropped, so a failed assertion doesn't leave
 /// it on the test server.
 #[cfg(test)]
-pub(super) struct KillOnDrop<'a>(pub &'a str);
+pub(crate) struct KillOnDrop<'a>(pub &'a str);
 
 #[cfg(test)]
 impl Drop for KillOnDrop<'_> {
@@ -916,6 +962,31 @@ mod tests {
                 "should be harmless: {stderr}"
             );
         }
+    }
+
+    #[test]
+    fn a_message_goes_to_the_agents_pane_and_waits_for_enter() {
+        if !tmux_available() {
+            eprintln!("skipping: tmux is not installed");
+            return;
+        }
+        let session = format!("bork-tell-{}", std::process::id());
+        let cwd = std::env::temp_dir();
+        create_session(&session, &cwd).unwrap();
+        let _cleanup = KillOnDrop(&session);
+        // The user is looking at another window of the session.
+        create_window(&session, "other", &cwd).unwrap();
+        select_window(&session, "other").unwrap();
+
+        paste_to_agent(&session, "echo told-$((40 + 2))").unwrap();
+        let first = format!("{session}:0");
+        wait_for_history(&first, 50, "the pasted text", |h| h.contains("echo told-"));
+        assert!(!capture_pane_history(&first, 50).contains("told-42"));
+
+        press_enter(&session).unwrap();
+        wait_for_history(&first, 50, "the output", |h| h.contains("told-42"));
+        let other = capture_pane_history(&format!("{session}:other"), 50);
+        assert!(!other.contains("told-"), "{other}");
     }
 
     #[test]

@@ -203,6 +203,33 @@ pub fn send_keys(session: &str, keys: &str) -> Result<(), AppError> {
     }
 }
 
+/// Put `text` in the message box of a session's agent, without sending it.
+/// It goes to the pane the agent was started in, whichever window is open.
+pub fn paste_to_agent(session: &str, text: &str) -> Result<(), AppError> {
+    match backend() {
+        Backend::Tmux => tmux::paste_to_agent(session, text),
+        Backend::Rex => rex::type_to_agent(session, text),
+    }
+}
+
+/// Press Enter in the pane a session's agent was started in.
+pub fn press_enter(session: &str) -> Result<(), AppError> {
+    match backend() {
+        Backend::Tmux => tmux::press_enter(session),
+        Backend::Rex => rex::press_enter(session),
+    }
+}
+
+/// Whether the agent's pane is at a shell under Rex, whose session poll
+/// doesn't report exited agents. Under tmux the poll already does.
+pub fn agent_pane_at_a_shell(session: &str) -> bool {
+    match backend() {
+        Backend::Tmux => false,
+        Backend::Rex => rex::pane_current_command(session)
+            .is_some_and(|command| crate::external::process::is_shell(&command)),
+    }
+}
+
 pub fn pane_current_command(target: &str) -> Option<String> {
     match backend() {
         Backend::Tmux => tmux::pane_current_command(target),

@@ -17,12 +17,16 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use crate::agent_config;
+use crate::agent_state::{AgentSnapshot, AgentState};
 use crate::clock::unix_now;
 use crate::config::{self, AppConfig, AppState};
 use crate::external::agent;
-use crate::types::{AgentKind, AgentMode, Column, DeletedIssue, Issue, IssueDraft, IssueKind};
+use crate::types::{
+    AgentKind, AgentMode, AgentStatus, Column, DeletedIssue, Issue, IssueDraft, IssueKind,
+};
 use crate::ui::styles::truncate;
 use crate::worktree;
+use serde::Serialize;
 
 thread_local! {
     /// Project roots this thread is inside a [`with_state`] call for.
@@ -237,8 +241,7 @@ pub fn rolled_up_groups(issues: &[Issue]) -> RolledUpGroups {
 
 pub fn list_issues(project_root: &Path, opts: &ListOptions) -> anyhow::Result<String> {
     let state = config::load_state(project_root);
-    // Loaded only for its warnings about a broken config file.
-    config::load_config_from(project_root);
+    let config = config::load_config_from(project_root);
 
     let component = opts
         .linked
@@ -256,15 +259,53 @@ pub fn list_issues(project_root: &Path, opts: &ListOptions) -> anyhow::Result<St
         })
         .collect();
 
+    let agents = AgentSnapshot::take(&config);
     if opts.json {
-        return Ok(serde_json::to_string_pretty(&issues)?);
+        let views: Vec<IssueView> = issues
+            .iter()
+            .map(|issue| IssueView::new(issue, agents.agent(issue)))
+            .collect();
+        return Ok(serde_json::to_string_pretty(&views)?);
     }
 
     if issues.is_empty() {
         return Ok("No issues found.".to_string());
     }
 
-    Ok(format_issue_table(&issues))
+    Ok(format_issue_table(&issues, &agents))
+}
+
+/// An issue as `--json` prints it: its stored fields, and what its agent is
+/// doing now.
+#[derive(Serialize)]
+struct IssueView<'a> {
+    #[serde(flatten)]
+    issue: &'a Issue,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_status: Option<AgentStatus>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_asks: Option<String>,
+    /// The live session the agent runs in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    agent_session: Option<String>,
+}
+
+impl<'a> IssueView<'a> {
+    fn new(issue: &'a Issue, agent: Option<AgentState>) -> Self {
+        let agent_status = agent.as_ref().map(|agent| agent.status);
+        let (agent_asks, agent_session) = match agent {
+            Some(agent) if agent.status != AgentStatus::Stopped => {
+                (agent.asks, Some(agent.session))
+            }
+            _ => (None, None),
+        };
+        Self {
+            issue,
+            agent_status,
+            agent_asks,
+            agent_session,
+        }
+    }
 }
 
 /// Deleted issues that can still be restored, newest first.
@@ -324,16 +365,22 @@ fn format_table<const N: usize>(headers: &[&str; N], rows: &[[String; N]]) -> St
     out.trim_end().to_string()
 }
 
-fn format_issue_table(issues: &[&Issue]) -> String {
-    let headers = ["ID", "TITLE", "COLUMN", "AGENT", "MODE", "WORKTREE"];
+fn format_issue_table(issues: &[&Issue], agents: &AgentSnapshot) -> String {
+    let headers = [
+        "ID", "TITLE", "COLUMN", "STATUS", "AGENT", "MODE", "WORKTREE",
+    ];
 
-    let rows: Vec<[String; 6]> = issues
+    let rows: Vec<[String; 7]> = issues
         .iter()
         .map(|i| {
             [
                 i.id.clone(),
                 truncate(&i.title, 40),
                 i.column.to_string(),
+                agents
+                    .agent(i)
+                    .map(|agent| agent.status.to_string())
+                    .unwrap_or_default(),
                 i.agent_kind.to_string(),
                 i.agent_mode.to_string(),
                 i.worktree.clone().unwrap_or_default(),
@@ -864,9 +911,11 @@ pub fn unlink_issues(project_root: &Path, a: &str, b: &str) -> anyhow::Result<(S
 pub fn show_issue(project_root: &Path, issue_id: &str, json: bool) -> anyhow::Result<String> {
     let state = config::load_state(project_root);
     let issue = find_issue(&state.issues, issue_id)?;
+    let config = config::load_config_from(project_root);
+    let view = IssueView::new(issue, AgentSnapshot::take(&config).agent(issue));
 
     if json {
-        return Ok(serde_json::to_string_pretty(issue)?);
+        return Ok(serde_json::to_string_pretty(&view)?);
     }
 
     let mut out = String::new();
@@ -875,6 +924,15 @@ pub fn show_issue(project_root: &Path, issue_id: &str, json: bool) -> anyhow::Re
     let _ = writeln!(out, "Kind:     {}", issue.kind);
     let _ = writeln!(out, "Column:   {}", issue.column);
     let _ = writeln!(out, "Agent:    {}", issue.agent_kind);
+    if let Some(status) = view.agent_status {
+        let _ = writeln!(out, "Status:   {status}");
+    }
+    if let Some(asks) = &view.agent_asks {
+        let _ = writeln!(out, "Asks:     {asks}");
+    }
+    if let Some(session) = &view.agent_session {
+        let _ = writeln!(out, "Session:  {session}");
+    }
     let _ = writeln!(out, "Mode:     {}", issue.agent_mode);
     if let Some(ref model) = issue.model {
         let _ = writeln!(out, "Model:    {}", model);
@@ -2724,6 +2782,8 @@ mod tests {
         let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
         assert_eq!(parsed["id"], "test-1");
         assert_eq!(parsed["title"], "JSON me");
+        assert_eq!(parsed["agent_status"], "Stopped");
+        assert!(parsed.get("agent_session").is_none());
     }
 
     #[test]

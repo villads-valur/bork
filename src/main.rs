@@ -3,6 +3,9 @@
 mod output;
 
 mod agent_config;
+mod agent_state;
+mod agent_tell;
+mod agent_wait;
 mod app;
 mod attention;
 mod backup;
@@ -615,6 +618,9 @@ Start here (for AI agents):
   bork worktree <id> <slug>      Create the git worktree for an issue and run
                                  its setup script (--base <branch> to pick its
                                  base branch)
+  bork issue wait <id>...        Wait until an agent asks something, finishes its
+                                 turn, fails or exits
+  bork issue tell <id> \"<text>\"  Send a message to an issue's running agent
   bork issue move <id> done      Finish an issue, keeping its worktree
   bork issue archive <id>        Kill session + teardown + remove worktree,
                                  only when the user asks for that
@@ -1086,6 +1092,38 @@ enum IssueCommand {
     Show {
         /// Issue ID (e.g. bork-1)
         id: String,
+
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Send a message to an issue's running agent
+    Tell {
+        /// Issue ID (e.g. bork-1)
+        id: String,
+
+        /// The message, or `-` to read it from stdin
+        message: String,
+    },
+
+    /// Wait until an agent asks something, finishes its turn, fails or exits
+    Wait {
+        /// Issue IDs to wait on. Returns when the first of them stops
+        #[arg(required_unless_present = "linked")]
+        ids: Vec<String>,
+
+        /// Wait on the issues linked to this one that are in progress or in review
+        #[arg(long)]
+        linked: Option<String>,
+
+        /// What the last wait printed, to skip the stops it already reported
+        #[arg(long)]
+        after: Option<String>,
+
+        /// Give up after this long (e.g. 90s, 15m, 2h), with exit code 124
+        #[arg(long, default_value = "30m", value_parser = agent_wait::parse_timeout)]
+        timeout: Duration,
 
         /// Output as JSON
         #[arg(long)]
@@ -1926,6 +1964,47 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
         IssueCommand::Show { id, json } => {
             let output = ops::show_issue(&project_root, &id, json)?;
             println!("{}", output);
+            Ok(())
+        }
+        IssueCommand::Tell { id, message } => {
+            let message = if message == "-" {
+                io::read_to_string(io::stdin())?
+            } else {
+                message
+            };
+            let sender = session_issue_id();
+            let delivery = agent_tell::tell(&project_root, &id, &message, sender.as_deref())?;
+            let outcome = match delivery {
+                agent_tell::Delivery::Started => "and its agent started on it",
+                agent_tell::Delivery::Queued => {
+                    "whose agent is busy and reads it when it gets to it"
+                }
+                agent_tell::Delivery::Unconfirmed => {
+                    "whose agent doesn't report its status, so check that it arrived"
+                }
+            };
+            println!("Sent to {id}, {outcome}");
+            Ok(())
+        }
+        IssueCommand::Wait {
+            ids,
+            linked,
+            after,
+            timeout,
+            json,
+        } => {
+            let opts = agent_wait::WaitOptions {
+                ids,
+                linked,
+                after,
+                timeout,
+            };
+            let report = agent_wait::wait(&project_root, &opts)?;
+            println!("{}", agent_wait::format_report(&report, &opts, json)?);
+            if report.stopped.is_empty() {
+                // As `timeout` does, so a script can tell it from a failure.
+                std::process::exit(124);
+            }
             Ok(())
         }
         IssueCommand::Move {
