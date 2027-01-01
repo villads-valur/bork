@@ -27,8 +27,6 @@ pub enum Delivery {
     Started,
     /// The agent was already working. It reads the message when it gets to it.
     Queued,
-    /// This agent doesn't report its status, so bork can't tell.
-    Unconfirmed,
 }
 
 /// Sends `message` to the agent of `issue_id`. `sender` is the issue whose
@@ -57,17 +55,19 @@ pub fn tell(
         .map_err(|error| error.context("The message was typed but not sent"))?;
     mux::press_enter(&before.session)?;
 
-    if !agent::provider(issue.agent_kind).reports_status() {
-        return Ok(Delivery::Unconfirmed);
-    }
     if matches!(before.status, AgentStatus::Busy | AgentStatus::Unknown) {
         return Ok(Delivery::Queued);
     }
     if reported_since(&config, issue, &before) {
         return Ok(Delivery::Started);
     }
-    // Nothing at all from the agent, so the first Enter was lost and there is
-    // no new prompt for this one to answer.
+    // Nothing at all from the agent: the first Enter was lost, or the agent
+    // exited on it without a word.
+    let now = ready_agent(&config, issue)
+        .map_err(|error| error.context("The message was typed, but may not have been read"))?;
+    if now.reported_at != before.reported_at {
+        return Ok(Delivery::Started);
+    }
     mux::press_enter(&before.session)?;
     if reported_since(&config, issue, &before) {
         return Ok(Delivery::Started);
@@ -102,7 +102,17 @@ fn ready_agent(config: &AppConfig, issue: &Issue) -> anyhow::Result<AgentState> 
     let Some(mut state) = AgentSnapshot::take(config).agent(issue) else {
         anyhow::bail!("{} is a todo card, which has no agent", issue.id);
     };
-    if mux::agent_pane_at_a_shell(&state.session) {
+    if !agent::provider(issue.agent_kind).reports_status() {
+        anyhow::bail!(
+            "{} runs {}, which doesn't report when it is at a permission prompt, so a message \
+             could be taken as the answer. Type it in session {} yourself",
+            issue.id,
+            issue.agent_kind,
+            state.session
+        );
+    }
+    // The snapshot overlooks an exit this soon after the launch.
+    if refusal(&state).is_none() && mux::agent_pane_at_a_shell(&state.session) {
         state.status = AgentStatus::Exited;
     }
     match refusal(&state) {
@@ -159,7 +169,7 @@ mod tests {
     use super::*;
     use crate::external::tmux;
     use crate::test_support::{test_issue, wait_until};
-    use crate::types::Column;
+    use crate::types::{AgentKind, Column};
 
     fn state(status: AgentStatus) -> AgentState {
         AgentState {
@@ -193,62 +203,143 @@ mod tests {
         assert!(refusal(&silent).is_some());
     }
 
-    /// A stand-in agent that takes the message but ignores the first Enter
-    /// after it, and reports working once it sees another.
+    /// A project with one card, whose session is at its shell and last
+    /// reported idle.
+    struct Scene {
+        dir: tempfile::TempDir,
+        issue: String,
+        session: String,
+    }
+
+    impl Scene {
+        fn new(name: &str, kind: AgentKind) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let project = format!("{name}{}", std::process::id());
+            let issue = format!("{project}-1");
+            let session = format!("{project}-{issue}");
+            std::fs::create_dir_all(config::agent_status_dir(root)).unwrap();
+            std::fs::write(
+                root.join(".bork/config.toml"),
+                format!("project_name = \"{project}\"\n"),
+            )
+            .unwrap();
+            let mut card = test_issue(&issue, Column::InProgress);
+            card.agent_kind = kind;
+            let state = config::AppState {
+                issues: vec![card],
+                ..Default::default()
+            };
+            config::save_state(&state, root).unwrap();
+
+            mux::create_session(&session, root).unwrap();
+            let scene = Self {
+                dir,
+                issue,
+                session,
+            };
+            let now = crate::clock::unix_now_millis() + 1000;
+            std::fs::write(
+                scene.status_file(),
+                format!(r#"{{"status":"Idle","updated_at":{now}}}"#),
+            )
+            .unwrap();
+            scene
+        }
+
+        fn status_file(&self) -> std::path::PathBuf {
+            config::agent_status_dir(self.dir.path()).join(format!("{}.json", self.session))
+        }
+
+        /// Runs a stand-in agent that prints "ready", then does `script`.
+        fn run_agent(&self, script: &str) {
+            let script = format!("echo ready\n{script}\n");
+            std::fs::write(self.dir.path().join("agent.sh"), script).unwrap();
+            mux::send_keys(&self.session, "sh agent.sh").unwrap();
+            wait_until(
+                || "the stand-in agent".into(),
+                || self.screen().contains("ready"),
+            );
+        }
+
+        fn screen(&self) -> String {
+            mux::capture_pane_history(&self.session, 20)
+        }
+
+        fn tell(&self, message: &str) -> anyhow::Result<Delivery> {
+            tell(self.dir.path(), &self.issue, message, Some("x-9"))
+        }
+    }
+
+    impl Drop for Scene {
+        fn drop(&mut self) {
+            drop(tmux::KillOnDrop(&self.session));
+        }
+    }
+
+    fn no_tmux() -> bool {
+        let missing = !tmux::tmux_available();
+        if missing {
+            eprintln!("skipping: tmux is not installed");
+        }
+        missing
+    }
+
     #[test]
     fn a_message_whose_enter_got_lost_is_sent_again() {
-        if !tmux::tmux_available() {
-            eprintln!("skipping: tmux is not installed");
+        if no_tmux() {
             return;
         }
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let project = format!("tell{}", std::process::id());
-        let session = format!("{project}-{project}-1");
-        let status_dir = config::agent_status_dir(root);
-        std::fs::create_dir_all(&status_dir).unwrap();
-        let write = |path: std::path::PathBuf, text: String| std::fs::write(path, text).unwrap();
-        write(
-            root.join(".bork/config.toml"),
-            format!("project_name = \"{project}\"\n"),
-        );
-        let state = config::AppState {
-            issues: vec![test_issue(&format!("{project}-1"), Column::InProgress)],
-            ..Default::default()
-        };
-        config::save_state(&state, root).unwrap();
+        let scene = Scene::new("tell-lost", AgentKind::Claude);
+        scene.run_agent(&format!(
+            "read -r message\nread -r enter\n\
+             printf '%s' \"$message\" > received\n\
+             echo '{{\"status\":\"Busy\",\"updated_at\":9999999999999}}' > '{}'\nsleep 30",
+            scene.status_file().display()
+        ));
 
-        mux::create_session(&session, root).unwrap();
-        let _cleanup = tmux::KillOnDrop(&session);
-        let status_file = status_dir.join(format!("{session}.json"));
-        write(
-            status_file.clone(),
-            format!(
-                r#"{{"status":"Idle","updated_at":{}}}"#,
-                crate::clock::unix_now_millis() + 1000
-            ),
-        );
-        write(
-            root.join("agent.sh"),
-            format!(
-                "echo ready\nread -r message\nread -r enter\n\
-                 printf '%s' \"$message\" > received\n\
-                 echo '{{\"status\":\"Busy\",\"updated_at\":9999999999999}}' > '{}'\nsleep 30\n",
-                status_file.display()
-            ),
-        );
-        mux::send_keys(&session, "sh agent.sh").unwrap();
-        wait_until(
-            || "the stand-in agent".into(),
-            || mux::capture_pane_history(&session, 20).contains("ready"),
-        );
-
-        let delivery = tell(root, &format!("{project}-1"), "merge main", Some("x-9")).unwrap();
-        assert_eq!(delivery, Delivery::Started);
+        assert_eq!(scene.tell("merge main").unwrap(), Delivery::Started);
         assert_eq!(
-            std::fs::read_to_string(root.join("received")).unwrap(),
+            std::fs::read_to_string(scene.dir.path().join("received")).unwrap(),
             "Message from the agent on x-9, not the user: merge main"
         );
+    }
+
+    #[test]
+    fn nothing_is_typed_into_the_shell_of_an_agent_that_exited_right_after_its_launch() {
+        if no_tmux() {
+            return;
+        }
+        let scene = Scene::new("tell-exited", AgentKind::Claude);
+
+        let error = format!("{:#}", scene.tell("merge main").unwrap_err());
+        assert!(error.contains("has exited"), "{error}");
+        assert!(!scene.screen().contains("merge main"), "{}", scene.screen());
+    }
+
+    #[test]
+    fn an_agent_that_exits_on_the_message_gets_no_second_enter() {
+        if no_tmux() {
+            return;
+        }
+        let scene = Scene::new("tell-exits", AgentKind::Claude);
+        scene.run_agent("read -r message");
+
+        let error = format!("{:#}", scene.tell("merge main").unwrap_err());
+        assert!(error.contains("has exited"), "{error}");
+    }
+
+    #[test]
+    fn an_agent_that_never_reports_its_prompts_takes_no_message() {
+        if no_tmux() {
+            return;
+        }
+        let scene = Scene::new("tell-cursor", AgentKind::Cursor);
+        scene.run_agent("read -r message");
+
+        let error = scene.tell("merge main").unwrap_err().to_string();
+        assert!(error.contains("permission prompt"), "{error}");
+        assert!(!scene.screen().contains("merge main"), "{}", scene.screen());
     }
 
     #[test]

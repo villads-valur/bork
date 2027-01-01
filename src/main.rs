@@ -1906,9 +1906,6 @@ fn run_issue_command(command: IssueCommand) -> anyhow::Result<()> {
                 agent_tell::Delivery::Queued => {
                     "whose agent is busy and reads it when it gets to it"
                 }
-                agent_tell::Delivery::Unconfirmed => {
-                    "whose agent doesn't report its status, so check that it arrived"
-                }
             };
             println!("Sent to {id}, {outcome}");
             Ok(())

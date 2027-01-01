@@ -233,10 +233,13 @@ impl AgentSnapshot {
         let info = facts
             .reported(&session)
             .filter(|_| status != AgentStatus::Stopped);
-        let asks = if status == AgentStatus::Idle {
-            info.and_then(|info| info.reply.clone())
-        } else {
-            facts.prompt(&session, issue.agent_kind).map(str::to_string)
+        let asks = match status {
+            AgentStatus::Idle => info.and_then(|info| info.reply.clone()),
+            // OpenCode puts what it wants approved in `activity`.
+            AgentStatus::WaitingPermission => {
+                info.and_then(|info| info.prompt.clone().or_else(|| info.activity.clone()))
+            }
+            _ => facts.prompt(&session, issue.agent_kind).map(str::to_string),
         };
         Some(AgentState {
             status,
@@ -293,6 +296,17 @@ mod tests {
         assert_eq!(state.status, AgentStatus::WaitingInput);
         assert_eq!(state.asks.as_deref(), Some("Red or blue?"));
         assert_eq!(state.session_age_secs, Some(60));
+    }
+
+    #[test]
+    fn a_permission_without_a_prompt_asks_for_its_activity() {
+        let state = snapshot(Some(AgentStatusInfo {
+            activity: Some("Run git push".into()),
+            ..info(AgentStatus::WaitingPermission, 150)
+        }))
+        .agent(&test_issue("bork-1", Column::InProgress))
+        .unwrap();
+        assert_eq!(state.asks.as_deref(), Some("Run git push"));
     }
 
     #[test]

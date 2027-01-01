@@ -413,7 +413,7 @@ pub fn paste_to_agent(session: &str, text: &str) -> Result<(), AppError> {
     // Someone scrolled back: keys would move the copy mode cursor. Fails
     // harmlessly when the pane isn't in a mode.
     let _ = tmux_run(&["copy-mode", "-q", "-t", &pane], session);
-    let buffer = format!("bork-tell-{}", std::process::id());
+    let buffer = format!("bork-tell-{}-{session}", std::process::id());
     tmux_run(&["set-buffer", "-b", &buffer, "--", text], session)?;
     tmux_run(
         &["paste-buffer", "-d", "-p", "-b", &buffer, "-t", &pane],
